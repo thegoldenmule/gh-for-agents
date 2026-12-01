@@ -38,6 +38,7 @@ import {
   type RequiredSources,
   requiredChecks,
   satisfies,
+  withoutIgnoredBaselines,
 } from '../ci/wait/expected.ts';
 import {
   fetchBaseline,
@@ -164,7 +165,7 @@ async function requiredSources(
  * with ci wait's aging rule (machine.ts observe): a missing baseline check ages to `absent` only once
  * everything else has settled (nothing pending, no required or config check missing) for EXPECT_GRACE_MS
  * of CI time. When that holds, every baseline check is reported or absent, so the baseline is not read
- * (the quiet read); otherwise it is read through the shared `baseline:v2:` cache.
+ * (the quiet read); otherwise it is read through the shared `baseline:v3:` cache.
  */
 async function expectedSet(o: CiSummaryOptions, graceOver: boolean): Promise<ExpectedCheck[]> {
   const checks = o.ci.checks;
@@ -202,7 +203,7 @@ async function expectedSet(o: CiSummaryOptions, graceOver: boolean): Promise<Exp
     });
   });
   const defs = buildExpectedSet({ ...input, baseline });
-  return expectedState(defs, checks, o.agedOut ?? []);
+  return expectedState(withoutIgnoredBaselines(defs, o.ci.ignored), checks, o.agedOut ?? []);
 }
 
 /**
@@ -372,7 +373,12 @@ export async function buildCiSummary(o: CiSummaryOptions): Promise<CiSummaryResu
   const at = settledAt(s.checks);
   const graceOver = at !== null && o.clock.now() - at >= EXPECT_GRACE_MS;
   const expected = o.expectedDefs
-    ? boundExpected(await withFreshRequired(o, o.expectedDefs), s.checks, o.agedOut, graceOver)
+    ? boundExpected(
+        await withFreshRequired(o, withoutIgnoredBaselines(o.expectedDefs, s.ignored)),
+        s.checks,
+        o.agedOut,
+        graceOver,
+      )
     : await expectedSet(o, graceOver);
   const summary = snapshotSummary(s, { expected, eta: pending.length > 0 ? await etaOf(o, pending) : null });
   const red = s.checks.filter(isRed);

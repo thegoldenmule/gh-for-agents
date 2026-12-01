@@ -55,3 +55,6 @@ export function job(id: number, name: string, o: Partial<ActionsJob> = {}): Acti
     ...o,
   };
 }
+
+/** Baseline entries for status contexts and check runs without workflow metadata. */
+export const unscoped = (...names: string[]) => names.map((name) => ({ name, workflow: null }));

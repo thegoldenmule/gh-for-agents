@@ -40,18 +40,20 @@ export interface ConfigExpectedEntry {
   paths?: readonly string[] | undefined;
 }
 
-/** Check names observed on one commit, for one baseline source. `names: null` = not available. */
+export type BaselineCheck = Pick<Check, 'name' | 'workflow'>;
+
+/** Checks observed on one commit, for one baseline source. `checks: null` = not available. */
 export interface BaselineCandidate {
   source: BaselineSource;
   sha: string | null;
-  names: readonly string[] | null;
+  checks: readonly BaselineCheck[] | null;
 }
 
 export interface Baseline {
   source: BaselineSource;
   sha: string;
   confidence: BaselineConfidence;
-  names: string[];
+  checks: BaselineCheck[];
 }
 
 /** An expected check before matching against the reported checks. */
@@ -104,12 +106,13 @@ export function previousHeadCandidates(prCommits: readonly string[], headSha: st
   return before.slice(-max).reverse();
 }
 
-/** The first candidate, in BASELINE_ORDER, with a non-empty name list. */
+/** The first candidate, in BASELINE_ORDER, with a non-empty check list. */
 export function pickBaseline(candidates: readonly BaselineCandidate[]): Baseline | null {
   for (const source of BASELINE_ORDER) {
     for (const c of candidates) {
-      if (c.source !== source || c.sha === null || !c.names || c.names.length === 0) continue;
-      return { source, sha: c.sha, confidence: BASELINE_CONFIDENCE[source], names: uniq(c.names) };
+      if (c.source !== source || c.sha === null || !c.checks || c.checks.length === 0) continue;
+      const checks = new Map(c.checks.map((check) => [JSON.stringify([check.name, check.workflow]), check]));
+      return { source, sha: c.sha, confidence: BASELINE_CONFIDENCE[source], checks: [...checks.values()] };
     }
   }
   return null;
@@ -132,15 +135,22 @@ const overlaps = (a: ExpectedDef, name: string, workflow: string | null): boolea
 export function buildExpectedSet(i: BuildExpectedInput): ExpectedDef[] {
   const out: ExpectedDef[] = [];
   const add = (name: string, workflow: string | null, source: ExpectedSource): void => {
-    if (out.some((d) => overlaps(d, name, workflow))) return;
+    // A status context and a workflow job can share a name in the same baseline. Keep both identities.
+    if (out.some((d) => overlaps(d, name, workflow) && (d.source !== 'baseline' || d.workflow === workflow))) return;
     if (ignoreRuleFor({ name, workflow }, i.ignore ?? [])) return;
     if (i.consider && !i.consider({ name, workflow })) return;
     out.push({ name, workflow, source });
   };
   for (const n of i.required) add(n, null, 'required');
   for (const e of i.config) add(e.name, e.workflow ?? null, 'config');
-  for (const n of i.baseline?.names ?? []) add(n, null, 'baseline');
+  for (const c of i.baseline?.checks ?? []) add(c.name, c.workflow, 'baseline');
   return out;
+}
+
+/** A name-only baseline can come from a status context or a saved wait. An ignored head check accounts for it. */
+export function withoutIgnoredBaselines(defs: readonly ExpectedDef[], ignored: readonly string[]) {
+  if (ignored.length === 0) return defs;
+  return defs.filter((d) => d.source !== 'baseline' || d.workflow !== null || !ignored.includes(d.name));
 }
 
 /** `defs` plus each required name not already there (ci.ignore still applies): it never removes one. */

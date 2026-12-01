@@ -12,6 +12,7 @@ import { type BaselineStats, baselineStats, type JobSamples, needsPullRequestSam
 import {
   type Baseline,
   type BaselineCandidate,
+  type BaselineCheck,
   type BranchRule,
   pickBaseline,
   type RequiredSources,
@@ -141,7 +142,7 @@ export const BASELINE_NAME_PAGES = 5;
 export const BASELINE_NAMES_QUERY =
   'query($owner:String!,$name:String!,$oid:GitObjectID!,$after:String){repository(owner:$owner,name:$name){' +
   'object(oid:$oid){... on Commit{statusCheckRollup{contexts(first:100,after:$after){' +
-  'pageInfo{hasNextPage endCursor} nodes{__typename ... on CheckRun{name} ... on StatusContext{context}}}}}}}}';
+  'pageInfo{hasNextPage endCursor} nodes{__typename ... on CheckRun{name checkSuite{workflowRun{workflow{name}}}} ... on StatusContext{context}}}}}}}}';
 
 const RollupNames = z.object({
   repository: z
@@ -153,7 +154,17 @@ const RollupNames = z.object({
               contexts: z.object({
                 pageInfo: z.object({ hasNextPage: z.boolean(), endCursor: z.string().nullish() }),
                 nodes: z.array(
-                  z.object({ name: z.string().nullish(), context: z.string().nullish() }).loose().nullable(),
+                  z
+                    .object({
+                      name: z.string().nullish(),
+                      context: z.string().nullish(),
+                      checkSuite: z
+                        .object({
+                          workflowRun: z.object({ workflow: z.object({ name: z.string() }) }).nullish(),
+                        })
+                        .nullish(),
+                    })
+                    .nullable(),
                 ),
               }),
             })
@@ -164,9 +175,9 @@ const RollupNames = z.object({
     .nullable(),
 });
 
-/** Every check name registered on a commit: its statusCheckRollup's check runs and status contexts. */
-export async function fetchCheckNames(o: { gh: Gh; repo: RepoRef; sha: string }): Promise<string[]> {
-  const out = new Set<string>();
+/** Check runs and status contexts registered on a commit, with the workflow when GitHub supplies it. */
+async function fetchBaselineChecks(o: { gh: Gh; repo: RepoRef; sha: string }): Promise<BaselineCheck[]> {
+  const out: BaselineCheck[] = [];
   let after: string | null = null;
   for (let page = 0; page < BASELINE_NAME_PAGES; page++) {
     const d: z.output<typeof RollupNames> = await o.gh.graphql(
@@ -178,12 +189,13 @@ export async function fetchCheckNames(o: { gh: Gh; repo: RepoRef; sha: string })
     const contexts = d.repository?.object?.statusCheckRollup?.contexts;
     for (const n of contexts?.nodes ?? []) {
       const name = n?.name ?? n?.context;
-      if (name) out.add(name);
+      const workflow = n?.checkSuite?.workflowRun?.workflow.name ?? null;
+      if (name) out.push({ name, workflow });
     }
     if (!contexts?.pageInfo.hasNextPage || !contexts.pageInfo.endCursor) break;
     after = contexts.pageInfo.endCursor;
   }
-  return [...out];
+  return out;
 }
 
 /** The PR's commit SHAs, oldest first (bounded to 300). */
@@ -250,7 +262,7 @@ const CachedBaseline = z
     source: z.enum(['previous-head', 'last-merged-pr', 'base-head']),
     sha: z.string(),
     confidence: z.enum(['high', 'medium', 'low']),
-    names: z.array(z.string()),
+    checks: z.array(z.object({ name: z.string(), workflow: z.string().nullable() })),
   })
   .nullable();
 
@@ -274,14 +286,14 @@ export async function fetchBaseline(o: {
   previousOnly?: boolean;
   cache?: JsonCache;
 }): Promise<Baseline | null> {
-  // v2: names from the rollup. A pre-rollup entry (REST names, reviewer apps included) is never reused.
-  const key = `baseline:v2:${o.previousOnly ? 'commit:' : ''}${o.base}:${o.headSha}`;
+  // v3 retains the workflow for each check. Older cache entries contain only names.
+  const key = `baseline:v3:${o.previousOnly ? 'commit:' : ''}${o.base}:${o.headSha}`;
   const hit = o.cache?.get(key, CachedBaseline);
   if (hit !== undefined) return hit;
   const tried: BaselineCandidate[] = [];
   const attempt = async (source: BaselineCandidate['source'], sha: string | null): Promise<Baseline | null> => {
     if (sha === null || sha === o.headSha) return null;
-    tried.push({ source, sha, names: await fetchCheckNames({ gh: o.gh, repo: o.repo, sha }) });
+    tried.push({ source, sha, checks: await fetchBaselineChecks({ gh: o.gh, repo: o.repo, sha }) });
     return pickBaseline(tried);
   };
   let found: Baseline | null = null;

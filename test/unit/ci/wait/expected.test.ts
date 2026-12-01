@@ -11,10 +11,11 @@ import {
   previousHeadCandidates,
   requiredChecks,
   rulesRequiredContexts,
+  withoutIgnoredBaselines,
 } from '../../../../src/ci/wait/expected.ts';
 import { CiSection } from '../../../../src/config/sections/ci.ts';
 import { ExpectedCheck } from '../../../../src/schemas/ci.ts';
-import { check, passed } from './_data.ts';
+import { check, passed, unscoped } from './_data.ts';
 
 const reqRule = (contexts: string[], source = 'Repository') => ({
   type: 'required_status_checks',
@@ -69,19 +70,19 @@ test('config: a path-filtered entry is skipped when no changed file matches', ()
 });
 
 test('baseline: confidence order is previous head, then last merged PR, then base head', () => {
-  const prev = { source: 'previous-head' as const, sha: 'p', names: ['a', 'b'] };
-  const merged = { source: 'last-merged-pr' as const, sha: 'm', names: ['a', 'c'] };
-  const base = { source: 'base-head' as const, sha: 'h', names: ['d'] };
+  const prev = { source: 'previous-head' as const, sha: 'p', checks: unscoped('a', 'b') };
+  const merged = { source: 'last-merged-pr' as const, sha: 'm', checks: unscoped('a', 'c') };
+  const base = { source: 'base-head' as const, sha: 'h', checks: unscoped('d') };
   assert.deepEqual(pickBaseline([base, merged, prev]), {
     source: 'previous-head',
     sha: 'p',
     confidence: 'high',
-    names: ['a', 'b'],
+    checks: unscoped('a', 'b'),
   });
   assert.equal(pickBaseline([base, merged])?.confidence, 'medium');
-  assert.deepEqual(pickBaseline([base]), { source: 'base-head', sha: 'h', confidence: 'low', names: ['d'] });
+  assert.deepEqual(pickBaseline([base]), { source: 'base-head', sha: 'h', confidence: 'low', checks: unscoped('d') });
   // Empty or unavailable sources are skipped.
-  assert.equal(pickBaseline([{ ...prev, names: [] }, { ...merged, names: null }, base])?.source, 'base-head');
+  assert.equal(pickBaseline([{ ...prev, checks: unscoped() }, { ...merged, checks: null }, base])?.source, 'base-head');
   assert.equal(pickBaseline([]), null);
 });
 
@@ -100,7 +101,12 @@ test('expected set: required beats config beats baseline; ignored and filtered c
       { name: 'lint', workflow: 'Lint' },
       { name: 'deploy-preview', workflow: 'Preview' },
     ],
-    baseline: { source: 'base-head', sha: 'h', confidence: 'low', names: ['build', 'notify-discord', 'unit', 'e2e'] },
+    baseline: {
+      source: 'base-head',
+      sha: 'h',
+      confidence: 'low',
+      checks: unscoped('build', 'notify-discord', 'unit', 'e2e'),
+    },
     ignore: ['notify-*'],
     consider: (c) => c.name !== 'e2e',
   });
@@ -112,11 +118,25 @@ test('expected set: required beats config beats baseline; ignored and filtered c
   ]);
 });
 
+test('a workflow-scoped ignore drops only that workflow’s baseline jobs, even when names coincide', () => {
+  const ci = { name: 'unit', workflow: 'CI' };
+  const side = { name: 'unit', workflow: 'Side workflow' };
+  const defs = buildExpectedSet({
+    required: [],
+    config: [],
+    baseline: { source: 'previous-head', sha: 'p', confidence: 'high', checks: [side, ci] },
+    ignore: [{ name: '**', workflow: 'Side workflow', reason: 'advisory' }],
+  });
+  assert.deepEqual(defs, [{ ...ci, source: 'baseline' }]);
+  const afterIgnore = withoutIgnoredBaselines(defs, [side.name]);
+  assert.deepEqual(expectedState(afterIgnore, []), [{ ...ci, source: 'baseline', state: 'missing' }]);
+});
+
 test('expected state: reported, missing, and absent once the caller ages a baseline check out', () => {
   const defs = buildExpectedSet({
     required: ['build'],
     config: [{ name: 'lint', workflow: 'Lint' }],
-    baseline: { source: 'previous-head', sha: 'p', confidence: 'high', names: ['unit', 'docs'] },
+    baseline: { source: 'previous-head', sha: 'p', confidence: 'high', checks: unscoped('unit', 'docs') },
   });
   const checks = [check('build'), check('lint', { workflow: 'Other' }), passed('unit')];
   const out = expectedState(defs, checks, ['docs', 'build']);
@@ -163,7 +183,7 @@ test('a baseline check within its grace keeps the phase partial; aged out, it no
   const defs = buildExpectedSet({
     required: [],
     config: [],
-    baseline: { source: 'base-head', sha: 'h', confidence: 'low', names: ['main-only'] },
+    baseline: { source: 'base-head', sha: 'h', confidence: 'low', checks: unscoped('main-only') },
   });
   const checks = [passed('build')];
   assert.equal(expectedPhase(checks, expectedState(defs, checks)), 'partial');

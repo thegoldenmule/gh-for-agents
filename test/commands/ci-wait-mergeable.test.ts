@@ -374,6 +374,36 @@ test('red CI not shared with main: red with CI_RED, and next points at ci why', 
   assert.deepEqual(r.json.results[0].next, ['ghx ci why o/r#7', 'ghx pr status o/r#7']);
 });
 
+test('a workflow-scoped ignore clears the baseline on the first mergeable wait tick (#17)', async () => {
+  const build = done(running(81, 'build'), 0);
+  const side = done(running(82, 'side-job', { runId: 601, workflow: 'Side workflow' }), 0);
+  const legacy = { ...side, id: 83, name: 'legacy-status' };
+  const sim = new GitHubSim(
+    new FakeClock(),
+    {
+      pr: { state: 'open', head: H },
+      checks: { [H]: [build, side, legacy], [OLD]: [build, side] },
+      statuses: { [OLD]: [{ context: legacy.name, state: 'success' }] },
+    },
+    {
+      prCommits: [OLD, H],
+      config: {
+        version: 1,
+        components: { app: {} },
+        ci: { ignore: [{ name: '**', workflow: side.workflow, reason: 'advisory' }] },
+      },
+    },
+  );
+  mirrorPr(sim, () => ['MERGEABLE', 'CLEAN']);
+  const r = await wait(sim, ['o/r#7', '--until', 'mergeable']);
+  assert.equal(r.exitCode, EXIT.OK, r.stdout);
+  const result = r.json.results[0];
+  assert.equal(result.ci.counts.ignored, 2);
+  assert.deepEqual(result.ci.expectedMissing, []);
+  assert.equal(result.merge.ready, true);
+  assert.ok(result.elapsedSec < 90, `${result.elapsedSec}s: ignored jobs must not consume the baseline grace`);
+});
+
 test('the gate uses the wait’s aged-out baselines: a missing baseline check does not hold it at CI_PENDING', async () => {
   // OLD (the previous head) ran `e2e`, which never runs on H: the wait ages it out (02 §11.3). H's check
   // reports a completion time ahead of when it was observed, so pr status's own 90 s grace has not passed

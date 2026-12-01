@@ -6,7 +6,7 @@
     "--hostname",
     "github.com",
     "-f",
-    "query=query($owner:String!,$name:String!,$oid:GitObjectID!,$after:String){repository(owner:$owner,name:$name){object(oid:$oid){... on Commit{statusCheckRollup{contexts(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{__typename ... on CheckRun{name} ... on StatusContext{context}}}}}}}}",
+    "query=query($owner:String!,$name:String!,$oid:GitObjectID!,$after:String){repository(owner:$owner,name:$name){object(oid:$oid){... on Commit{statusCheckRollup{contexts(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{__typename ... on CheckRun{name checkSuite{workflowRun{workflow{name}}}} ... on StatusContext{context}}}}}}}}",
     "-f",
     "name=powerhouse",
     "-f",

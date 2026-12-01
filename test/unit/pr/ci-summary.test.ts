@@ -9,6 +9,7 @@ import type { CiSnapshot } from '../../../src/ci/snapshot.ts';
 import { buildCiSummary, type CiSummaryConfig, PR_CI_CACHE_NS } from '../../../src/pr/ci-summary.ts';
 import type { Check } from '../../../src/schemas/ci.ts';
 import { ciEnv, httpReply, ok, repoOf } from '../ci/_helpers.ts';
+import { evaluate } from '../policy/_helpers.ts';
 
 const REPO = repoOf('o/r');
 const HEAD = 'a'.repeat(40);
@@ -57,7 +58,7 @@ const forbidden = () => ({
 
 const path = (argv: readonly string[]) => argv.find((a) => a.startsWith('repos/'))?.split('?')[0];
 
-async function facts(checks: Check[], config: Partial<CiSummaryConfig>, env = ciEnv()) {
+async function facts(checks: Check[], config: Partial<CiSummaryConfig>, env = ciEnv(), ignored: string[] = []) {
   const r = await buildCiSummary({
     gh: env.gh,
     artifacts: env.artifacts,
@@ -66,7 +67,7 @@ async function facts(checks: Check[], config: Partial<CiSummaryConfig>, env = ci
     ref: 'o/r#7',
     number: 7,
     base: 'main',
-    ci: snapshot(checks),
+    ci: { ...snapshot(checks), ignored },
     config: { ignore: [], ...config },
     compareMain: false,
     warn: env.warn,
@@ -213,4 +214,37 @@ test('settled long ago with every required check reported: baseline checks age o
   assert.equal(r.summary.state, 'green');
   assert.deepEqual(r.summary.expectedMissing, []);
   assert.ok(!env.fake.calls.some((c) => isRollupNames(c.argv) || path(c.argv) === 'repos/o/r/pulls/7/commits'));
+});
+
+test('pr status resolves an ignored name-only baseline before grace, preserving same-name CI gates (#17)', async () => {
+  const env = coldWorld();
+  const side = 'Side workflow';
+  const config = { ignore: [{ name: '**', workflow: side, reason: 'advisory' }] };
+  const build = check({ name: 'build', completedAt: new Date(env.clock.now()).toISOString() });
+  const ignored = ['integration'];
+  // The baseline has no workflow metadata. The head rollup put integration in ci.ignored.
+  const { summary } = await facts([check(), build], config, env, ignored);
+  const pending = (ci: typeof summary) =>
+    evaluate({
+      ci,
+      snapshot: { head: { ref: 'feat/x', repo: 'o/r', sha: HEAD, crossRepository: false } },
+    }).plan.checks.find((row) => row.code === 'CI_PENDING')?.status;
+  assert.deepEqual(summary.ignored, ignored);
+  assert.deepEqual(summary.expectedMissing, []);
+  assert.equal(pending(summary), 'pass');
+  assert.ok(
+    env.fake.calls.some((c) => isRollupNames(c.argv)),
+    'the baseline was read within grace',
+  );
+
+  const missing = await facts(
+    [check(), build],
+    { ...config, expected: [{ name: 'integration', workflow: 'CI' }] },
+    env,
+    ignored,
+  );
+  assert.deepEqual(missing.summary.expectedMissing, [
+    { name: 'integration', workflow: 'CI', source: 'config', state: 'missing' },
+  ]);
+  assert.equal(pending(missing.summary), 'fail');
 });

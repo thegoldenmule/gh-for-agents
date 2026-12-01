@@ -9,6 +9,7 @@ import {
   fetchRequiredSources,
 } from '../../../../src/ci/wait/fetch.ts';
 import { ciEnv, notFound, ok, repoOf } from '../_helpers.ts';
+import { unscoped } from './_data.ts';
 
 const repo = repoOf('o/r');
 const HEAD = 'a'.repeat(40);
@@ -43,9 +44,17 @@ test('branch paths keep slashes and encode the rest', () => {
 });
 
 /** The commit's statusCheckRollup names (GraphQL: the one canonical check set). */
-function names(env: ReturnType<typeof ciEnv>, sha: string, runs: string[], statuses: string[] = []) {
+function names(
+  env: ReturnType<typeof ciEnv>,
+  sha: string,
+  runs: (string | { name: string; workflow: string })[],
+  statuses: string[] = [],
+) {
   env.fake.on(
-    (a) => a.includes('graphql') && a.includes(`oid=${sha}`),
+    (a) =>
+      a.includes('graphql') &&
+      a.includes(`oid=${sha}`) &&
+      a.some((arg) => arg.includes('checkSuite{workflowRun{workflow{name}}}')),
     ok({
       data: {
         repository: {
@@ -54,7 +63,15 @@ function names(env: ReturnType<typeof ciEnv>, sha: string, runs: string[], statu
               contexts: {
                 pageInfo: { hasNextPage: false, endCursor: null },
                 nodes: [
-                  ...runs.map((name) => ({ __typename: 'CheckRun', name })),
+                  ...runs.map((run) =>
+                    typeof run === 'string'
+                      ? { __typename: 'CheckRun', name: run, checkSuite: null }
+                      : {
+                          __typename: 'CheckRun',
+                          name: run.name,
+                          checkSuite: { workflowRun: { workflow: { name: run.workflow } } },
+                        },
+                  ),
                   ...statuses.map((context) => ({ __typename: 'StatusContext', context })),
                 ],
               },
@@ -69,13 +86,15 @@ function names(env: ReturnType<typeof ciEnv>, sha: string, runs: string[], statu
 test('baseline: the first previous head with registered checks wins (names = check runs + statuses)', async () => {
   const env = ciEnv();
   names(env, 'p1', []);
-  names(env, 'p2', ['build', 'unit'], ['ci/circleci']);
+  const ci = { name: 'build', workflow: 'CI' };
+  const side = { name: 'build', workflow: 'Side workflow' };
+  names(env, 'p2', [ci, ci, side, 'unit'], ['ci/circleci']);
   const b = await fetchBaseline({ gh: env.gh, repo, base: 'main', headSha: HEAD, previousHeads: ['p1', 'p2', 'p3'] });
   assert.deepEqual(b, {
     source: 'previous-head',
     sha: 'p2',
     confidence: 'high',
-    names: ['build', 'unit', 'ci/circleci'],
+    checks: [ci, side, ...unscoped('unit', 'ci/circleci')],
   });
   env.fake.expectNoCall(has('commits/p3/'));
   env.fake.expectNoCall(has('repos/o/r/pulls?'));
@@ -106,7 +125,7 @@ test('baseline: falls back to the last merged PR, then the base head, and caches
     cache,
   };
   const b = await fetchBaseline(opts);
-  assert.deepEqual(b, { source: 'base-head', sha: 'basehead', confidence: 'low', names: ['build'] });
+  assert.deepEqual(b, { source: 'base-head', sha: 'basehead', confidence: 'low', checks: unscoped('build') });
   const calls = env.fake.calls.length;
   assert.deepEqual(await fetchBaseline(opts), b);
   assert.equal(env.fake.calls.length, calls, 'second lookup is a cache hit');
@@ -125,7 +144,7 @@ test('baseline names come from the rollup only: REST-only reviewer apps never be
   env.fake.on(has('commits/p1/status'), ok({ state: 'success', statuses: [] }));
   names(env, 'p1', ['build']);
   const b = await fetchBaseline({ gh: env.gh, repo, base: 'main', headSha: HEAD, previousHeads: ['p1'] });
-  assert.deepEqual(b?.names, ['build']);
+  assert.deepEqual(b?.checks, unscoped('build'));
   env.fake.expectNoCall(has('check-runs'));
 });
 
@@ -156,17 +175,17 @@ test('baseline names page through a rollup of more than 100 contexts', async () 
     previousHeads: ['p1'],
     previousOnly: true,
   });
-  assert.deepEqual(b?.names, ['a', 'b', 'c']);
+  assert.deepEqual(b?.checks, unscoped('a', 'b', 'c'));
 });
 
-test('baseline cache: an entry under the pre-rollup key is not reused', async () => {
+test('baseline cache: an entry under the name-only key is not reused', async () => {
   const env = ciEnv();
   const cache = createJsonCache({ dir: await env.artifacts.pathFor('cache', 'wait-expected', repo), clock: env.clock });
-  const stale = { source: 'previous-head', sha: 'p1', confidence: 'high', names: ['copilot-pull-request-reviewer'] };
-  cache.set(`baseline:main:${HEAD}`, stale, 24 * 60 * 60_000);
+  // A cached miss is valid under both schemas, so this also verifies that the key changed.
+  cache.set(`baseline:v2:main:${HEAD}`, null, 24 * 60 * 60_000);
   names(env, 'p1', ['build']);
   const b = await fetchBaseline({ gh: env.gh, repo, base: 'main', headSha: HEAD, previousHeads: ['p1'], cache });
-  assert.deepEqual(b?.names, ['build']);
+  assert.deepEqual(b?.checks, unscoped('build'));
 });
 
 test('last merged PR skips the PR itself and unmerged PRs; none gives null', async () => {

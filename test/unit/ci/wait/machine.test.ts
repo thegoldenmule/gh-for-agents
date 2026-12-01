@@ -46,8 +46,8 @@ function tick(
   c = cfg(),
   diagnosis: (c: Check) => FailingJob | undefined = noDiag,
 ) {
-  const o = observe(s, { checks, ignored: 0, eta: null, now: T0 + sec * SEC }, c);
-  const d = decide(o.state, { checks, now: T0 + sec * SEC }, { cfg: c, diagnosis, stalled: [] });
+  const o = observe(s, { checks, ignored: [], eta: null, now: T0 + sec * SEC }, c);
+  const d = decide(o.state, { checks, ignored: [], now: T0 + sec * SEC }, { cfg: c, diagnosis, stalled: [] });
   return { ...o, decision: d };
 }
 
@@ -165,13 +165,20 @@ test('settled green', () => {
 test('a stall ends the wait only while nothing more decisive applies', () => {
   const s = fresh();
   const stalled = [{ name: 'test', state: 'running' as const, forSec: 2000, thresholdSec: 1140, basis: 'p90+15m' }];
-  const o = observe(s, { checks: [check('test')], ignored: 0, eta: null, now: T0 }, cfg());
-  const d = decide(o.state, { checks: [check('test')], now: T0 }, { cfg: cfg(), diagnosis: noDiag, stalled });
+  const o = observe(s, { checks: [check('test')], ignored: [], eta: null, now: T0 }, cfg());
+  const d = decide(
+    o.state,
+    { checks: [check('test')], ignored: [], now: T0 },
+    { cfg: cfg(), diagnosis: noDiag, stalled },
+  );
   assert.equal(d?.outcome, 'stalled');
   assert.deepEqual(d?.stalled, stalled);
   const red = [failed('lint', 3), check('test')];
-  const o2 = observe(s, { checks: red, ignored: 0, eta: null, now: T0 }, cfg());
-  assert.equal(decide(o2.state, { checks: red, now: T0 }, { cfg: cfg(), diagnosis: noDiag, stalled })?.outcome, 'red');
+  const o2 = observe(s, { checks: red, ignored: [], eta: null, now: T0 }, cfg());
+  assert.equal(
+    decide(o2.state, { checks: red, ignored: [], now: T0 }, { cfg: cfg(), diagnosis: noDiag, stalled })?.outcome,
+    'red',
+  );
 });
 
 test('mergeable mode hands a settled CI outcome to the gate', () => {
@@ -217,18 +224,18 @@ test('an open source (a run still going) never settles, waits with no checks, an
   const now = T0 + 10 * 60 * SEC;
   const opts = { cfg: cfg('settled'), diagnosis: noDiag, stalled: [] };
   // Every listed job done, but the run is not: running, not settled.
-  const ob = observe(fresh(), { checks: [passed('build')], ignored: 0, eta: null, now, open: true }, cfg('settled'));
+  const ob = observe(fresh(), { checks: [passed('build')], ignored: [], eta: null, now, open: true }, cfg('settled'));
   assert.equal(ob.phase, 'running');
-  assert.equal(decide(ob.state, { checks: [passed('build')], now, open: true }, opts), null);
-  assert.equal(decide(ob.state, { checks: [passed('build')], now }, opts)?.outcome, 'green');
+  assert.equal(decide(ob.state, { checks: [passed('build')], ignored: [], now, open: true }, opts), null);
+  assert.equal(decide(ob.state, { checks: [passed('build')], ignored: [], now }, opts)?.outcome, 'green');
   // No jobs yet, well past the grace: still waiting, not no-checks.
-  const empty = observe(fresh(), { checks: [], ignored: 0, eta: null, now, open: true }, cfg());
+  const empty = observe(fresh(), { checks: [], ignored: [], eta: null, now, open: true }, cfg());
   assert.equal(empty.phase, 'registering');
-  assert.equal(decide(empty.state, { checks: [], now, open: true }, opts), null);
-  assert.equal(decide(empty.state, { checks: [], now }, opts)?.outcome, 'no-checks');
+  assert.equal(decide(empty.state, { checks: [], ignored: [], now, open: true }, opts), null);
+  assert.equal(decide(empty.state, { checks: [], ignored: [], now }, opts)?.outcome, 'no-checks');
   // first-failure returns on a red job while the run goes on.
   const red = [failed('unit', 5)];
-  const d = decide(fresh(), { checks: red, now, open: true }, { ...opts, cfg: cfg() });
+  const d = decide(fresh(), { checks: red, ignored: [], now, open: true }, { ...opts, cfg: cfg() });
   assert.equal(d?.outcome, 'red');
   assert.equal(d?.settled, false);
 });
@@ -239,12 +246,12 @@ test('a rejected workflow run (an Actions check with a run and no job) is red at
   for (const until of ['first-failure', 'settled', 'mergeable'] as const) {
     const st = observe(
       fresh(),
-      { checks: [rejected, running], ignored: 0, eta: null, now: T0 + SEC },
+      { checks: [rejected, running], ignored: [], eta: null, now: T0 + SEC },
       cfg(until),
     ).state;
     const d = decide(
       st,
-      { checks: [rejected, running], now: T0 + SEC },
+      { checks: [rejected, running], ignored: [], now: T0 + SEC },
       { cfg: cfg(until), diagnosis: noDiag, stalled: [] },
     );
     assert.equal(d?.outcome, 'red', until);
@@ -254,7 +261,7 @@ test('a rejected workflow run (an Actions check with a run and no job) is red at
     // Already reported: a re-run returns it again instead of waiting on.
     const again = decide(
       markReported(st, [rejected]),
-      { checks: [rejected, running], now: T0 + SEC },
+      { checks: [rejected, running], ignored: [], now: T0 + SEC },
       {
         cfg: cfg(until),
         diagnosis: noDiag,

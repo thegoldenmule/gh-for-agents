@@ -586,7 +586,11 @@ export class GitHubSim {
       const nodes = [
         ...(st.checks[oid] ?? [])
           .filter((j) => j.rollup !== false)
-          .map((j) => ({ __typename: 'CheckRun', name: j.name })),
+          .map((j) => ({
+            __typename: 'CheckRun',
+            name: j.name,
+            checkSuite: { workflowRun: { workflow: { name: j.workflow ?? 'CI' } } },
+          })),
         ...(st.statuses?.[oid] ?? []).map((s) => ({ __typename: 'StatusContext', context: s.context })),
       ];
       return ok({

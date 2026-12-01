@@ -997,7 +997,7 @@ export async function* runWait(
       st.baselines,
       now,
     );
-    const ob = observe(st.machine, { checks, ignored: ignored.length, eta: estimate.eta, now, open }, cfg);
+    const ob = observe(st.machine, { checks, ignored, eta: estimate.eta, now, open }, cfg);
     st.machine = ob.state;
     st.settledAt = settledAt(checks);
     r.last = { checks, ignored, expected: ob.expected };
@@ -1023,7 +1023,7 @@ export async function* runWait(
     await ensureTimeouts(r, st, checks);
     const stalled = await stalls(r, st, checks, ob.expected);
     const diagnosis = (c: Check) => (c.jobId === null ? undefined : st.diagnoses[String(c.jobId)]);
-    const d = decide(st.machine, { checks, now: clock.now(), open }, { cfg, diagnosis, stalled });
+    const d = decide(st.machine, { checks, ignored, now: clock.now(), open }, { cfg, diagnosis, stalled });
     r.lastDecision = d;
     // The gate's settled clock counts only while CI stays settled: a tick that does not reach the gate (a
     // ci rerun in progress, new checks registering) restarts it, here and on disk.

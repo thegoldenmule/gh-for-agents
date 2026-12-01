@@ -9,7 +9,7 @@ import type { Bucket, Check, CiCounts, ExpectedCheck, FailingJob, Outcome, Stall
 import { isInvalidRunCheck, WORKFLOW_INVALID_REASON } from '../invalid-runs.ts';
 import { countChecks, isRed } from '../summary.ts';
 import type { Eta } from './eta.ts';
-import { type CiPhase, type ExpectedDef, expectedPhase, expectedState } from './expected.ts';
+import { type CiPhase, type ExpectedDef, expectedPhase, expectedState, withoutIgnoredBaselines } from './expected.ts';
 
 export const WAIT_DEFAULTS = {
   /** `registering` → `no-checks` (02 §11.3). */
@@ -59,7 +59,7 @@ export interface MachineState {
 export interface Observation {
   /** Considered checks for the bound SHA (ignore and --check applied). */
   checks: readonly Check[];
-  ignored: number;
+  ignored: readonly string[];
   eta: Eta | null;
   /** Epoch ms. */
   now: number;
@@ -126,18 +126,9 @@ export const failureKey = (c: Pick<Check, 'kind' | 'workflow' | 'name' | 'jobId'
   c.jobId !== null ? `job:${c.jobId}` : `check:${checkKey(c)}@${c.completedAt ?? ''}`;
 
 /** The stored (unfiltered) expected set narrowed to the considered checks. */
-export function consideredDefs(state: Pick<MachineState, 'expected'>, cfg?: Pick<MachineConfig, 'consider'>) {
-  const keep = cfg?.consider;
-  return keep ? state.expected.filter((e) => keep(e)) : state.expected;
-}
-
-/** The expected set with this state's aged-out baseline checks. */
-export function currentExpected(
-  state: MachineState,
-  checks: readonly Check[],
-  cfg?: Pick<MachineConfig, 'consider'>,
-): ExpectedCheck[] {
-  return expectedState(consideredDefs(state, cfg), checks, state.agedOut);
+function consideredDefs(state: MachineState, ignored: readonly string[], cfg: MachineConfig) {
+  const defs = withoutIgnoredBaselines(state.expected, ignored);
+  return cfg.consider ? defs.filter(cfg.consider) : defs;
 }
 
 export interface ObserveResult {
@@ -182,7 +173,7 @@ export function observe(prev: MachineState, obs: Observation, cfg: MachineConfig
   // Baseline aging (02 §11.3): once everything else has settled, a missing baseline check gets
   // --expect-grace to register, then counts as `absent`.
   let agedOut = prev.agedOut;
-  const defs = consideredDefs(prev, cfg);
+  const defs = consideredDefs(prev, obs.ignored, cfg);
   const before = expectedState(defs, checks, agedOut);
   const othersSettled =
     !obs.open &&
@@ -212,7 +203,13 @@ export function observe(prev: MachineState, obs: Observation, cfg: MachineConfig
   let lastEventAt = prev.lastEventAt;
   if (events.length > 0) lastEventAt = now;
   else if (now - prev.lastEventAt >= cfg.progressEveryMs && prev.phase !== null) {
-    events.push({ type: 'progress', ...t, headSha, counts: countChecks([...checks], obs.ignored), eta: obs.eta });
+    events.push({
+      type: 'progress',
+      ...t,
+      headSha,
+      counts: countChecks([...checks], obs.ignored.length),
+      eta: obs.eta,
+    });
     lastEventAt = now;
   }
 
@@ -276,7 +273,7 @@ export function redOutcome(
  */
 export function decide(
   state: MachineState,
-  obs: Pick<Observation, 'checks' | 'now' | 'open'>,
+  obs: Pick<Observation, 'checks' | 'ignored' | 'now' | 'open'>,
   o: {
     cfg: MachineConfig;
     diagnosis: (c: Check) => FailingJob | undefined;
@@ -295,7 +292,8 @@ export function decide(
   if (red.some(isInvalidRunCheck)) {
     return { outcome: 'red', reason: WORKFLOW_INVALID_REASON, settled: true, ...none, failing: red };
   }
-  const phase = openPhase(expectedPhase([...checks], currentExpected(state, checks, o.cfg)), obs.open, checks);
+  const expected = expectedState(consideredDefs(state, obs.ignored, o.cfg), checks, state.agedOut);
+  const phase = openPhase(expectedPhase(checks, expected), obs.open, checks);
   const settled = phase === 'settled';
   if (o.cfg.until === 'first-failure' && !settled) {
     const reported = new Set(state.reported);

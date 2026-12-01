@@ -21,7 +21,7 @@ import { createGateClocks, GATE_MIN_HOLD_MS, type GateClock, gateVerdict } from 
 import { detectStalls, stallConfig } from '../../../../src/ci/wait/stall.ts';
 import { ciConfigFingerprint } from '../../../../src/ci/wait/state.ts';
 import { boundExpected } from '../../../../src/pr/ci-summary.ts';
-import { MIN, passed, T0 } from './_data.ts';
+import { MIN, passed, T0, unscoped } from './_data.ts';
 
 const H = 'a'.repeat(40);
 const PATHS = ['.goreleaser.yaml', 'release/**', '.github/workflows/snapshot.yml'];
@@ -89,8 +89,8 @@ const clock = (o: Partial<GateClock> = {}): GateClock => ({
 test('the wait machine settles (gate: true) on the set it bound', () => {
   const cfg = { until: 'mergeable' as const, ...WAIT_DEFAULTS };
   let st = initialState({ target: 'o/r#27', boundSha: H, boundAt: T0, expected: defsFrom(headConfig) });
-  st = observe(st, { checks, ignored: 0, eta: null, now: T0 + 10 * MIN }, cfg).state;
-  const d = decide(st, { checks, now: T0 + 10 * MIN }, { cfg, diagnosis: () => undefined, stalled: [] });
+  st = observe(st, { checks, ignored: [], eta: null, now: T0 + 10 * MIN }, cfg).state;
+  const d = decide(st, { checks, ignored: [], now: T0 + 10 * MIN }, { cfg, diagnosis: () => undefined, stalled: [] });
   assert.equal(d?.outcome, 'green');
   assert.equal(d?.gate, true);
 });
@@ -129,7 +129,7 @@ test('boundExpected without agedOut applies the grace rule to missing baseline c
   const defs = buildExpectedSet({
     required: [],
     config: [{ name: 'lint', workflow: 'CI' }],
-    baseline: { source: 'previous-head', sha: H, confidence: 'high', names: ['lint', 'gone'] },
+    baseline: { source: 'previous-head', sha: H, confidence: 'high', checks: unscoped('lint', 'gone') },
   });
   const state = (graceOver: boolean, cs = checks) =>
     boundExpected(defs, cs, undefined, graceOver).find((e) => e.name === 'gone')?.state;
@@ -202,7 +202,7 @@ test('ci.ignore with the exact name drops the expectation from every source, and
   const viaBaseline = buildExpectedSet({
     required: [],
     config: [],
-    baseline: { source: 'previous-head', sha: H, confidence: 'high', names: ['packaging snapshot', 'lint'] },
+    baseline: { source: 'previous-head', sha: H, confidence: 'high', checks: unscoped('packaging snapshot', 'lint') },
     ignore: ['packaging snapshot'],
   });
   assert.deepEqual(
