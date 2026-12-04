@@ -84,6 +84,9 @@ test('merge_group outside the on: keys never counts', () => {
 test('a quoted # is not a comment', () => {
   assert.deepEqual(workflowEvents('on: {"a#b": {}, merge_group: {}}\n'), ['a#b', 'merge_group']);
   assert.deepEqual(workflowEvents('on: {"a\\"#b": {}, merge_group: {}}\n'), ['a\\"#b', 'merge_group']);
+  // An escaped quote does not close the scalar, so the ` #` after it is still inside it, not a comment.
+  yes('on: {"a\\" #b": {}, merge_group: {}}\n', 'escaped quote before a spaced #');
+  assert.deepEqual(workflowEvents('on: {"a\\" #b": {}, merge_group: {}}\n'), ['a\\" #b', 'merge_group']);
 });
 
 test('a scalar or flow value on the line after on:', () => {
@@ -97,8 +100,8 @@ test('a scalar or flow value on the line after on:', () => {
 });
 
 test('a UTF-8 byte order mark before on: on the first line', () => {
-  yes('﻿on: [push, merge_group]\n', 'flow');
-  yes('﻿on:\n  merge_group:\n', 'block');
+  yes('\uFEFFon: [push, merge_group]\n', 'flow');
+  yes('\uFEFFon:\n  merge_group:\n', 'block');
 });
 
 test('an apostrophe inside an unquoted value does not open a quote', () => {

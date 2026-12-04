@@ -107,7 +107,7 @@ function flowText(lines: readonly string[], from: number, first: string): string
  */
 export function workflowEvents(yaml: string): string[] {
   const lines = yaml
-    .replace(/^﻿/, '')
+    .replace(/^\uFEFF/, '')
     .split(/\r?\n/)
     .map(stripComment)
     .filter((l) => l.trim() !== '' && l.trim() !== '---');
