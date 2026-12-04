@@ -419,6 +419,30 @@ test('--flaky with every red job of the run a candidate reruns the run with reru
   assert.deepEqual(r.json.skipped, []);
 });
 
+test('a PR target keeps ci.ignore in ci why and ci rerun: an ignored advisory failure is neither red nor rerun (#16)', async () => {
+  const ignore = [{ name: '**', workflow: 'Advisory review', reason: 'advisory' }];
+  const w = world(
+    [
+      { id: 102, runId: 500, name: 'build', conclusion: 'success' },
+      red(201, 'review', { runId: 600, workflow: 'Advisory review', workflowId: 6 }),
+    ],
+    { config: config({ ignore }) },
+  );
+  const why = await runInProcess(['ci', 'why', `${SLUG}#7`, '--no-compare-main'], {
+    gh: scene(w),
+    env: { GHX_ARTIFACT_DIR: mkdtempSync(join(scratchDir(), 'why-')) },
+  });
+  assert.equal(why.exitCode, EXIT.OK, why.stdout);
+  assert.deepEqual(why.json.ci.ignored, ['review'], why.stdout);
+  assert.deepEqual(why.json.ci.failing, []);
+  assert.deepEqual(why.json.failing, []);
+  const fake = scene(w);
+  const r = await rerun(fake);
+  assert.equal(r.exitCode, EXIT.STATE, r.stdout);
+  assert.equal(r.json.error.code, 'NO_FAILED_RUNS');
+  assert.deepEqual(posts(fake), []);
+});
+
 // --- run:<id>: one workflow run, without a PR (main) ---
 
 async function rerunRun(fake: FakeGh, target: string, args: string[] = []) {

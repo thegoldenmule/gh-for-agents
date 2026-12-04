@@ -134,7 +134,8 @@ export default defineCommand({
     'Diagnoses the failing checks on a PR head, one workflow run (run:<id>; --run is the same), one job ' +
     "(job:<id>), or a branch head (branch:<name>: every workflow's newest run on the branch's head commit) in one " +
     'call. Logs come from the jobs API, so a finished job is diagnosed while the rest of its run is still going. ' +
-    'Full logs are written to files (logPath). Green jobs whose ci.keySteps step was skipped are listed in suspicious.',
+    'Full logs are written to files (logPath). Green jobs whose ci.keySteps step was skipped are listed in suspicious. ' +
+    'ci.ignore does not apply to a named run or job (run:<id>, --run, job:<id>): its ignored jobs are diagnosed too.',
   kind: 'read',
   input: Input,
   positionals: ['target'],
@@ -186,7 +187,8 @@ export default defineCommand({
       });
     }
     const ci = (await ctx.config({ ref: repo })).config.ci;
-    const s = await readSubject(ctx, resolved, target, ci.ignore);
+    // A named run (run:<id>, --run, or a job's run) overrides ci.ignore, as ci wait run:<id> does (#16).
+    const s = await readSubject(ctx, resolved, target, target.kind === 'run' ? [] : ci.ignore);
 
     const red = s.checks.filter(isRed);
     const patterns = (input.job ?? []).map(wildcard);
