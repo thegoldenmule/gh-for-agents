@@ -3,14 +3,14 @@
 // that `needs` others, or a rerun's new attempt, come later. ci.ignore does not apply to a named run (#16).
 // Also: targets ci wait refuses before any call, and the no-checks of a PR that conflicts with its base.
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { ciConfigFingerprint } from '../../src/ci/wait/state.ts';
 import { EXIT } from '../contract/exit-table.ts';
 import { FakeClock } from '../helpers/fake-clock.ts';
 import { fakeGit } from '../helpers/fake-git.ts';
-import { runInProcess } from '../helpers/harness.ts';
+import { runInProcess, scratchDir } from '../helpers/harness.ts';
 import { endpoint, GitHubSim, type SimJob, type SimState, sha, wait } from './ci-wait-world.ts';
 import { httpReply } from './ci-why-world.ts';
 
@@ -235,37 +235,42 @@ function flakyAdvisoryRun() {
   );
 }
 
-/** Run `ghx …argv` in-process against the sim (ci why, ci rerun). */
-function ghx(sim: GitHubSim, argv: string[], artifacts: string) {
+/** Run `ghx …argv` in-process against the sim (ci why, ci rerun), with its own artifact dir. */
+function ghx(sim: GitHubSim, argv: string[]) {
   return runInProcess(argv, {
     proc: sim.runner(),
     git: fakeGit({}),
     clock: sim.clock,
-    env: { GHX_ARTIFACT_DIR: artifacts, CLAUDE_CODE_SESSION_ATTENDED: '1' },
+    env: { GHX_ARTIFACT_DIR: mkdtempSync(join(scratchDir(), 'ghx-')), CLAUDE_CODE_SESSION_ATTENDED: '1' },
   });
 }
 
-test('run:<id>: the ci rerun next suggests for an ignored flaky job reruns it (not NO_FAILED_RUNS)', async () => {
-  const sim = flakyAdvisoryRun();
-  sim.override(
+/** 201 for every rerun POST. */
+function acceptReruns(sim: GitHubSim): GitHubSim {
+  return sim.override(
     (a) => a.includes('POST') && /\/rerun(-failed-jobs)?$/.test(endpoint(a) ?? ''),
     () => ({ status: 201, exitCode: 0, stdout: httpReply('HTTP/2.0 201 Created', '{}'), stderr: '' }),
   );
-  const w = await wait(sim, [`run:${RUN}`, '-R', 'o/r']);
+}
+
+test('run:<id>: next suggests ci rerun run:<id> --flaky for an ignored flaky job', async () => {
+  const w = await wait(flakyAdvisoryRun(), [`run:${RUN}`, '-R', 'o/r']);
   assert.equal(w.exitCode, EXIT.CI_RED, w.stdout);
-  const suggested = (w.json.results[0].next as string[]).find((n) => n.startsWith('ghx ci rerun '));
-  assert.equal(suggested, `ghx ci rerun run:${RUN} -R o/r --flaky`, w.stdout);
-  const r = await ghx(sim, suggested.split(' ').slice(1), w.artifacts);
+  assert.ok(w.json.results[0].next.includes(`ghx ci rerun run:${RUN} -R o/r --flaky`), w.stdout);
+});
+
+test('ci rerun run:<id> --flaky reruns an ignored flaky job (not NO_FAILED_RUNS)', async () => {
+  const sim = acceptReruns(flakyAdvisoryRun());
+  const r = await ghx(sim, ['ci', 'rerun', `run:${RUN}`, '-R', 'o/r', '--flaky']);
   assert.equal(r.exitCode, EXIT.OK, r.stdout);
-  const posts = sim.mutations().map((a) => endpoint(a));
-  assert.equal(posts.length, 1, JSON.stringify(posts));
-  assert.match(posts[0] ?? '', new RegExp(`^repos/o/r/actions/(runs/${RUN}/rerun-failed-jobs|jobs/2/rerun)$`));
+  assert.deepEqual(
+    sim.mutations().map((a) => endpoint(a)),
+    [`repos/o/r/actions/runs/${RUN}/rerun-failed-jobs`],
+  );
 });
 
 test('ci why run:<id> diagnoses the run’s failing job even when ci.ignore matches it', async () => {
-  const sim = flakyAdvisoryRun();
-  const w = await wait(sim, [`run:${RUN}`, '-R', 'o/r']);
-  const r = await ghx(sim, ['ci', 'why', `run:${RUN}`, '-R', 'o/r', '--no-compare-main'], w.artifacts);
+  const r = await ghx(flakyAdvisoryRun(), ['ci', 'why', `run:${RUN}`, '-R', 'o/r', '--no-compare-main']);
   assert.equal(r.exitCode, EXIT.OK, r.stdout);
   assert.equal(r.json.ci.state, 'red', r.stdout);
   assert.deepEqual(r.json.ci.ignored, []);
