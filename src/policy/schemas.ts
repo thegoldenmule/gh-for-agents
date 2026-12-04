@@ -55,7 +55,7 @@ export const MergeState = z.object({
   ready: z
     .boolean()
     .describe(
-      'What pr merge would decide now; with a merge queue whose method merge.allowedMethods has, a preview of landing with that method',
+      'What pr merge would decide now; with a required merge queue whose method merge.allowedMethods has, a preview of landing with that method',
     ),
   blockers: z.array(Violation),
   waivers: z.array(Violation),

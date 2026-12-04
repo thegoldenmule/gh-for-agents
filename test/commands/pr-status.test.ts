@@ -120,11 +120,12 @@ test('a base branch with a merge queue: merge.queue says so, with the method and
   assert.equal(a.json.merge.method, 'rebase');
   assert.deepEqual(a.json.merge.blockers, []);
 
-  const queued = install(undefined, {
-    pr: workedPr(queueFields({ entry: { state: 'AWAITING_CHECKS', position: 2 } })),
-    config: { ...CONFIG, merge: { method: 'merge', allowedMethods: ['merge', 'rebase'] } },
-  });
-  const b = await run(['pr', 'status', REF, '--brief'], queued);
+  const queuedPr = () =>
+    install(undefined, {
+      pr: workedPr(queueFields({ entry: { state: 'AWAITING_CHECKS', position: 2 } })),
+      config: { ...CONFIG, merge: { method: 'merge', allowedMethods: ['merge', 'rebase'] } },
+    });
+  const b = await run(['pr', 'status', REF, '--brief'], queuedPr());
   assert.equal(b.exitCode, EXIT.OK, b.stdout);
   assert.deepEqual(b.json.merge.queue, {
     required: true,
@@ -138,6 +139,12 @@ test('a base branch with a merge queue: merge.queue says so, with the method and
   // Already queued, with merge.method merge as the default: no "pass --method rebase" blocker.
   assert.equal(b.json.merge.ready, true);
   assert.deepEqual(b.json.merge.blockers, []);
+  // --brief leaves out merge.method; the full read shows the queue's method, not the merge default.
+  const c = await run(['pr', 'status', REF], queuedPr());
+  assert.equal(c.exitCode, EXIT.OK, c.stdout);
+  assert.equal(c.json.merge.ready, true);
+  assert.equal(c.json.merge.method, 'rebase');
+  assert.deepEqual(c.json.merge.blockers, []);
 });
 
 test('a merge queue whose method merge.allowedMethods lacks: pr status still reports METHOD_NOT_ALLOWED', async () => {

@@ -696,15 +696,37 @@ test('previewQueueMethod (pr status): an allowed queue method counts as the requ
     );
     assert.equal(mergeStateOf(snapshot(s), e).method, 'rebase');
   }
-  // Without the flag (pr merge, pr land, pr check) the explicit --method is still required.
+  // Without the flag (pr merge, pr land, pr check) the explicit --method is still required, even when the
+  // queue's method is merge.method itself.
+  const rebaseDefault = config({ merge: { method: 'rebase', allowedMethods: ['merge', 'rebase'] } });
   for (const scope of [undefined, 'repository-gate'] as const) {
-    const e = evaluate({ config: rebase, snapshot: queued(), ...(scope ? { scope } : {}) });
+    const e = evaluate({ config: rebaseDefault, snapshot: queued(), ...(scope ? { scope } : {}) });
     assert.deepEqual(
       e.plan.blockers.map((b) => b.code),
       ['METHOD_NOT_ALLOWED'],
       scope ?? 'full',
     );
+    assert.match(e.plan.blockers[0]?.message ?? '', /rebase needs an explicit --method rebase/, scope ?? 'full');
   }
+  // A queue that is not required is not the merge path: no preview, the default method needs --method.
+  const optional = evaluate({
+    config: rebaseDefault,
+    previewQueueMethod: true,
+    snapshot: { ...queued(), mergeQueue: { ...QUEUE, required: false, entry: null } },
+  });
+  assert.deepEqual(
+    optional.plan.blockers.map((b) => b.code),
+    ['METHOD_NOT_ALLOWED'],
+  );
+  assert.match(optional.plan.blockers[0]?.message ?? '', /rebase needs an explicit --method rebase/);
+  // A merge queue that merges with merge is previewed too, over a squash default.
+  const mergeQueue = evaluate({
+    config: config({ merge: { method: 'squash', allowedMethods: ['merge', 'squash'] } }),
+    previewQueueMethod: true,
+    snapshot: { ...queued(), mergeQueue: { ...QUEUE, method: 'merge', entry: null } },
+  });
+  assert.equal(mergeQueue.ready, true);
+  assert.equal(mergeQueue.plan.method, 'merge');
   // A queue method outside merge.allowedMethods is not previewed: the default method is refused as before.
   const notAllowed = evaluate({ previewQueueMethod: true, snapshot: queued() });
   assert.equal(notAllowed.plan.method, 'merge');
