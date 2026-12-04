@@ -13,16 +13,18 @@
 //   (seen live).
 // - A drop for failed_checks names the merge group's Actions runs: the event's beforeCommit is the merge
 //   group commit the queue tested (the PR head's own checks can be green), so its merge_group runs go in
-//   details.runIds and the hint names ghx ci why run:<id>. Best effort: no commit, no run or a failed
-//   lookup leaves runIds out, and the error is MERGE_QUEUE_DROPPED (exit 9) all the same.
+//   details.runIds and the hint names ghx ci why run:<id> -R <repo>. Best effort: beforeCommit is read
+//   once, after the drop (never in the poll); no commit, no run, a failed lookup or an interrupt during it
+//   leaves runIds out, and the error is MERGE_QUEUE_DROPPED (exit 9) all the same.
 // Field, enum and mutation names were read from the live schema (GraphQL introspection), not from memory.
 import { z } from 'zod';
 import { listRunsForSha } from '../../ci/github.ts';
 import type { Context } from '../../core/command.ts';
 import { rethrowControlFlow } from '../../core/control-flow.ts';
 import { GhxError } from '../../core/errors.ts';
+import { isAbort } from '../../core/signals.ts';
 import { GhFailure } from '../../gh/index.ts';
-import type { RepoRef } from '../../gh/types.ts';
+import { type RepoRef, repoSlug } from '../../gh/types.ts';
 import { ENQUEUE_MUTATION } from '../../policy/merge.ts';
 import type { MergePlan } from '../../policy/schemas.ts';
 import { RawQueueEntry } from '../snapshot/query.ts';
@@ -55,7 +57,38 @@ export const QUEUE_QUERY =
   'pullRequest(number:$number){state headRefOid mergedAt mergeCommit{oid} isInMergeQueue ' +
   'mergeQueueEntry{state position enqueuedAt} ' +
   'timelineItems(last:1,itemTypes:[REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename ' +
-  '... on RemovedFromMergeQueueEvent{createdAt reason actor{login} beforeCommit{oid}}}}}}}';
+  '... on RemovedFromMergeQueueEvent{createdAt reason actor{login}}}}}}}';
+
+/**
+ * The merge group commit of the last removal, read once on a failed_checks drop and never in the poll: a
+ * schema without RemovedFromMergeQueueEvent.beforeCommit (an older GHES) then only loses the run IDs.
+ */
+export const REMOVAL_COMMIT_QUERY =
+  'query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){' +
+  'pullRequest(number:$number){' +
+  'timelineItems(last:1,itemTypes:[REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename ' +
+  '... on RemovedFromMergeQueueEvent{createdAt beforeCommit{oid}}}}}}}';
+
+const RemovalCommitData = z.object({
+  repository: z
+    .object({
+      pullRequest: z
+        .object({
+          timelineItems: z.object({
+            nodes: z.array(
+              z
+                .looseObject({
+                  createdAt: z.string().optional(),
+                  beforeCommit: z.looseObject({ oid: z.string() }).nullable().optional(),
+                })
+                .nullable(),
+            ),
+          }),
+        })
+        .nullable(),
+    })
+    .nullable(),
+});
 
 const QueueData = z.object({
   repository: z
@@ -75,7 +108,6 @@ const QueueData = z.object({
                   createdAt: z.string().optional(),
                   reason: z.string().nullable().optional(),
                   actor: z.looseObject({ login: z.string() }).nullable().optional(),
-                  beforeCommit: z.looseObject({ oid: z.string() }).nullable().optional(),
                 })
                 .nullable(),
             ),
@@ -104,13 +136,7 @@ export interface QueueRead {
   mergeCommit: string | null;
   entry: QueueEntry | null;
   /** The last time the PR was removed from a queue (GitHub's timeline); null when it never was. */
-  removed: {
-    at: string;
-    reason: string | null;
-    by: string | null;
-    /** The merge group commit the queue tested when it removed the PR (not the PR head); null if none. */
-    beforeCommit: string | null;
-  } | null;
+  removed: { at: string; reason: string | null; by: string | null } | null;
 }
 
 export interface QueueTarget {
@@ -144,14 +170,7 @@ export async function readQueue(o: QueueTarget): Promise<QueueRead> {
     // isInMergeQueue and the entry are read together; either one says the PR is in the queue.
     entry:
       entryOf(pr.mergeQueueEntry) ?? (pr.isInMergeQueue ? { state: 'QUEUED', position: 0, enqueuedAt: null } : null),
-    removed: ev?.createdAt
-      ? {
-          at: ev.createdAt,
-          reason: ev.reason ?? null,
-          by: ev.actor?.login ?? null,
-          beforeCommit: ev.beforeCommit?.oid ?? null,
-        }
-      : null,
+    removed: ev?.createdAt ? { at: ev.createdAt, reason: ev.reason ?? null, by: ev.actor?.login ?? null } : null,
   };
 }
 
@@ -251,40 +270,82 @@ function removalOf(last: QueueEntry | null, read: QueueRead): QueueRead['removed
   return read.removed && !(Date.parse(read.removed.at) < since) ? read.removed : null;
 }
 
-/** Run conclusions that fail a merge group (a cancelled run is more likely one the drop cut short). */
-const RED_RUN = ['failure', 'timed_out', 'startup_failure'];
+/**
+ * How a merge group run ranks for the hint: red first, then runs not done or not passed (the failing run
+ * is often still in progress when the drop is confirmed; a cancelled one may be the drop cutting it
+ * short), then runs that passed or were skipped.
+ */
+function runRank(conclusion: string | null): number {
+  if (['failure', 'timed_out', 'startup_failure'].includes(conclusion ?? '')) return 0;
+  if (['success', 'neutral', 'skipped'].includes(conclusion ?? '')) return 2;
+  return 1;
+}
+
+interface GroupRun {
+  id: number;
+  conclusion: string | null;
+}
+
+/** The commit the removal `ev` tested, from a one-off read of the same timeline event; null if none. */
+async function removalCommit(o: QueueWaitOptions, ev: NonNullable<QueueRead['removed']>, timeoutMs: number) {
+  const data = await o.ctx.gh.graphql(
+    REMOVAL_COMMIT_QUERY,
+    { owner: o.repo.owner, name: o.repo.name, number: o.number },
+    RemovalCommitData,
+    { repo: o.repo, timeoutMs, retry: 'none' },
+  );
+  const node = data.repository?.pullRequest?.timelineItems.nodes.at(-1);
+  // A newer removal than the one confirmed is not this drop's.
+  return node?.createdAt === ev.at ? (node.beforeCommit?.oid ?? null) : null;
+}
 
 /**
  * The Actions runs of the merge group a failed_checks removal tested (its beforeCommit, event
- * merge_group), failed ones first. [] when there is no commit, no such run, no time left before the
- * wait's return, or the lookup failed: the drop is reported either way. Aborts still propagate.
+ * merge_group), ranked by runRank. Best effort, within DROP_RUNS_LOOKUP_MS for both reads and not past
+ * that much after the wait's return: [] when there is no commit, no such run, no time, or the lookup
+ * failed, including when the command is interrupted meanwhile (the drop is then still what is reported).
  */
-async function mergeGroupRuns(o: QueueWaitOptions, ev: QueueRead['removed']): Promise<number[]> {
-  const sha = ev?.beforeCommit;
-  if (!sha || ev.reason?.toLowerCase() !== 'failed_checks') return [];
-  const left = Math.min(DROP_RUNS_LOOKUP_MS, o.returnAt + DROP_RUNS_LOOKUP_MS - o.ctx.clock.monotonic());
-  if (!(left > 0)) return [];
+async function mergeGroupRuns(o: QueueWaitOptions, ev: QueueRead['removed']): Promise<GroupRun[]> {
+  if (ev?.reason?.toLowerCase() !== 'failed_checks') return [];
+  const { clock } = o.ctx;
+  const by = Math.min(clock.monotonic() + DROP_RUNS_LOOKUP_MS, o.returnAt + DROP_RUNS_LOOKUP_MS);
+  const left = () => Math.floor(by - clock.monotonic());
   try {
+    if (left() <= 0) return [];
+    const sha = await removalCommit(o, ev, left());
+    if (!sha || left() <= 0) return [];
     const runs = await listRunsForSha(
       { gh: o.ctx.gh, repo: o.repo, headSha: sha, event: 'merge_group' },
-      { timeoutMs: left, retry: 'none' },
+      { timeoutMs: left(), retry: 'none' },
     );
-    const group = runs.filter((r) => r.head_sha === sha && r.event === 'merge_group');
-    const red = group.filter((r) => RED_RUN.includes(r.conclusion ?? ''));
-    return [...red, ...group.filter((r) => !red.includes(r))].map((r) => r.id);
+    return runs
+      .filter((r) => r.head_sha === sha && r.event === 'merge_group')
+      .map((r) => ({ id: r.id, conclusion: r.conclusion }))
+      .sort((a, b) => runRank(a.conclusion) - runRank(b.conclusion));
   } catch (e) {
+    // An interrupt or deadline here must not turn the drop into "interrupted, still queued".
+    if (o.ctx.signal.aborted || isAbort(e)) return [];
     rethrowControlFlow(e);
     return [];
   }
+}
+
+/** The hint's lead for the merge group's runs ('' for none): ci why only when the first did not pass. */
+function runsHint(o: QueueTarget, runs: readonly GroupRun[]): string {
+  const first = runs[0];
+  if (!first) return '';
+  if (runRank(first.conclusion) === 2) return "Its merge group's runs are in details.runIds. ";
+  const others = runs.length > 1 ? ' (all its runs: details.runIds)' : '';
+  return `See why its merge group failed: ghx ci why run:${first.id} -R ${repoSlug(o.repo)}${others}. `;
 }
 
 async function droppedError(o: QueueWaitOptions, last: QueueEntry | null, read: QueueRead): Promise<GhxError> {
   const ev = removalOf(last, read);
   const why = ev?.reason ? `: ${ev.reason}` : '';
   const by = ev?.by ? ` by ${ev.by}` : '';
-  const runIds = await mergeGroupRuns(o, ev);
-  const others = runIds.length > 1 ? ' (all its runs: details.runIds)' : '';
-  const run = runIds.length ? `See why its merge group failed: ghx ci why run:${runIds[0]}${others}. ` : '';
+  const runs = await mergeGroupRuns(o, ev);
+  const runIds = runs.map((r) => r.id);
+  const run = runsHint(o, runs);
   return new GhxError('MERGE_QUEUE_DROPPED', `${o.ref} was removed from the merge queue${by} without merging${why}.`, {
     hint:
       `${run}See what blocks it: ghx pr status ${o.ref} (the checks of its merge group failed, it conflicts ` +

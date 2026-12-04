@@ -119,6 +119,10 @@ export interface GraphqlOptions {
   /** Must equal the query's operation type; a mismatch is INTERNAL. */
   mutates?: boolean;
   notFound?: NotFoundCode;
+  /** Per attempt, as GhCall.timeoutMs. */
+  timeoutMs?: number;
+  /** As GhCall.retry. */
+  retry?: RetryPolicy | 'none';
 }
 
 export interface Gh {
@@ -547,6 +551,8 @@ function buildGh(deps: GhDeps, shared: GhShared): Gh {
       args,
       ...(stdin !== undefined ? { stdin } : {}),
       ...(opts.notFound ? { notFound: opts.notFound } : {}),
+      ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+      ...(opts.retry !== undefined ? { retry: opts.retry } : {}),
       // 03 §3.4: a 200 with partial errors exits 1 but still carries data; transient errors are retried.
       accept: (x) => {
         const p = parseIncludeOutput(x.stdout);

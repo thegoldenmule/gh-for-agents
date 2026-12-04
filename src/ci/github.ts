@@ -136,8 +136,9 @@ export async function listRunJobs(o: {
 }
 
 /**
- * GET repos/{o}/{r}/actions/runs?head_sha=… (one page, newest first): every run on one commit, or only
- * those of one trigger with `event` (e.g. merge_group).
+ * GET repos/{o}/{r}/actions/runs?head_sha=… (newest first): the runs on one commit, or only those of one
+ * trigger with `event` (e.g. merge_group). One page of per_page 20, never more: a commit with more runs
+ * is cut to its newest 20.
  */
 export async function listRunsForSha(
   o: { gh: Gh; repo: RepoRef; headSha: string; event?: string },
