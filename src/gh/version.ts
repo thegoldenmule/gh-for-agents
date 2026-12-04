@@ -39,3 +39,10 @@ export function versionAtLeast(v: GhVersion, min: string): boolean {
  * (cli/cli#11544) and `gh pr checks --json` in v2.50.0 (cli/cli#9079), per the cli/cli release notes.
  */
 export const MIN_GH_VERSION = '2.81.0';
+
+/**
+ * The first gh whose `gh api` takes `--allow-escape-sequences`: v2.97.0, the same release that began
+ * refusing a raw (non-JSON) body carrying terminal escape sequences (cli/cli pkg/cmd/api/api.go at
+ * v2.96.0 has neither). Older gh rejects the flag as unknown, so job-log capture passes it only from here.
+ */
+export const MIN_GH_ALLOW_ESCAPE_SEQUENCES = '2.97.0';

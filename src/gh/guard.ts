@@ -27,7 +27,15 @@ const API_VALUE_FLAGS = new Set([
 ]);
 
 /** Boolean flags of `gh api`. Any flag in neither set makes the parse ambiguous, which is denied. */
-const API_BOOL_FLAGS = new Set(['-i', '--include', '--paginate', '--slurp', '--silent', '--verbose']);
+const API_BOOL_FLAGS = new Set([
+  '-i',
+  '--include',
+  '--paginate',
+  '--slurp',
+  '--silent',
+  '--verbose',
+  '--allow-escape-sequences',
+]);
 
 const READ_SUBCOMMANDS: Readonly<Record<string, readonly string[]>> = {
   pr: ['view', 'list', 'checks', 'diff'],
