@@ -83,6 +83,29 @@ test('merge_group outside the on: keys never counts', () => {
 
 test('a quoted # is not a comment', () => {
   assert.deepEqual(workflowEvents('on: {"a#b": {}, merge_group: {}}\n'), ['a#b', 'merge_group']);
+  assert.deepEqual(workflowEvents('on: {"a\\"#b": {}, merge_group: {}}\n'), ['a\\"#b', 'merge_group']);
+});
+
+test('a scalar or flow value on the line after on:', () => {
+  yes('on:\n  [push, merge_group]\njobs: {}\n', 'flow sequence');
+  yes('on:\n  {push: {}, merge_group: {}}\n', 'flow mapping');
+  yes('on:\n  [push,\n   merge_group]\n', 'flow sequence over several lines');
+  yes('on:\n  merge_group\njobs: {}\n', 'bare scalar');
+  yes("on:\n  'merge_group'\n", 'quoted scalar');
+  no('on:\n  [push, pull_request]\njobs:\n  merge_group: {}\n', 'absent from the flow value');
+  assert.deepEqual(workflowEvents('on:\n  push\n'), ['push']);
+});
+
+test('a UTF-8 byte order mark before on: on the first line', () => {
+  yes('﻿on: [push, merge_group]\n', 'flow');
+  yes('﻿on:\n  merge_group:\n', 'block');
+});
+
+test('an apostrophe inside an unquoted value does not open a quote', () => {
+  yes("on:\n  push:\n    paths: [docs/what's-new.md]\n  merge_group:\n", 'block mapping after it');
+  yes("on: {push: {paths: [docs/what's-new.md]}, merge_group: {}}\n", 'flow mapping');
+  yes("on: [push, merge_group] # it's here\n", 'a comment with an apostrophe');
+  assert.deepEqual(workflowEvents("on: {push: {paths: [it's, a#b]}, merge_group: {}} # c\n"), ['push', 'merge_group']);
 });
 
 test('an anchor on on: is skipped; an alias or block scalar gives no events', () => {
@@ -90,4 +113,6 @@ test('an anchor on on: is skipped; an alias or block scalar gives no events', ()
   yes('on: &t\n  merge_group:\n', 'anchored block mapping');
   assert.deepEqual(workflowEvents('on: *triggers\n'), []);
   assert.deepEqual(workflowEvents('on: |\n  merge_group\n'), []);
+  assert.deepEqual(workflowEvents('on:\n  ? merge_group\n'), []);
+  assert.deepEqual(workflowEvents('on: !!map {merge_group: {}}\n'), []);
 });

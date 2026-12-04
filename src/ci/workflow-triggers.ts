@@ -1,23 +1,39 @@
 // The events a workflow file's top-level `on:` key names: a line scanner, not a YAML parser (zod is the
 // only runtime dependency). It reads the trigger keys in the forms GitHub documents: a scalar
 // (`on: push`), a flow sequence (`on: [push, merge_group]`), a flow mapping (`on: {push: {}}`), and a
-// block mapping or sequence under `on:`. Only the keys directly under `on` count, so an
-// `if: github.event_name == 'merge_group'` in a job, a job named `merge_group`, or a comment never does.
+// block mapping or sequence under `on:`. The scalar and flow forms may also start on the line after
+// `on:`. Only the keys directly under `on` count, so an `if: github.event_name == 'merge_group'` in a
+// job, a job named `merge_group`, or a comment never does.
+//
+// Not supported (rare in workflow files; each reads as no events, never as a false trigger): an alias
+// (`on: *triggers`), an explicit key (`? merge_group`), a tag (`on: !!map …`), a block scalar
+// (`on: |`), a top-level mapping that is itself indented, and a document after the first.
 
 const indentOf = (line: string): number => line.length - line.trimStart().length;
 
+/** A quote opens only at the start of a token, so the apostrophe in `docs/what's-new.md` is a plain character. */
+const opensQuote = (s: string, i: number): boolean => i === 0 || /[\s[{,:]/.test(s[i - 1] ?? '');
+
+/** The characters of `s` outside quoted scalars, with their indices. */
+function* unquoted(s: string): Generator<[string, number]> {
+  let quote: string | null = null;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i] as string;
+    if (quote) {
+      if (quote === '"' && c === '\\') i++;
+      else if (c === quote) quote = null;
+    } else if ((c === '"' || c === "'") && opensQuote(s, i)) {
+      quote = c;
+    } else {
+      yield [c, i];
+    }
+  }
+}
+
 /** Drop a `#` comment: one at the start of the line or after whitespace, outside quotes. */
 function stripComment(line: string): string {
-  let quote: string | null = null;
-  for (let i = 0; i < line.length; i++) {
-    const c = line[i];
-    if (quote) {
-      if (c === quote) quote = null;
-    } else if (c === '"' || c === "'") {
-      quote = c;
-    } else if (c === '#' && (i === 0 || /\s/.test(line[i - 1] ?? ''))) {
-      return line.slice(0, i).trimEnd();
-    }
+  for (const [c, i] of unquoted(line)) {
+    if (c === '#' && (i === 0 || /\s/.test(line[i - 1] ?? ''))) return line.slice(0, i).trimEnd();
   }
   return line.trimEnd();
 }
@@ -31,7 +47,7 @@ const unquote = (v: string): string => {
 
 /** The key of a `key: value` / `key:` entry (quoted keys allowed), or null when the text is not one. */
 function keyOf(entry: string): string | null {
-  const m = /^("[^"]*"|'[^']*'|[^\s"'{}[\],:#][^:]*?)\s*:(?:\s|$)/.exec(`${entry.trim()} `);
+  const m = /^("(?:[^"\\]|\\.)*"|'[^']*'|[^\s"'{}[\],:#][^:]*?)\s*:(?:\s|$)/.exec(`${entry.trim()} `);
   return m?.[1] ? unquote(m[1]) : null;
 }
 
@@ -41,37 +57,24 @@ const ON_KEY = /^("on"|'on'|on)\s*:(?:\s+(.*))?$/;
 function splitFlow(body: string): string[] {
   const parts: string[] = [];
   let depth = 0;
-  let quote: string | null = null;
-  let cur = '';
-  for (const c of body) {
-    if (quote) {
-      if (c === quote) quote = null;
-    } else if (c === '"' || c === "'") {
-      quote = c;
-    } else if (c === '[' || c === '{') {
-      depth++;
-    } else if (c === ']' || c === '}') {
-      depth--;
-    } else if (c === ',' && depth === 0) {
-      parts.push(cur);
-      cur = '';
-      continue;
+  let from = 0;
+  for (const [c, i] of unquoted(body)) {
+    if (c === '[' || c === '{') depth++;
+    else if (c === ']' || c === '}') depth--;
+    else if (c === ',' && depth === 0) {
+      parts.push(body.slice(from, i));
+      from = i + 1;
     }
-    cur += c;
   }
-  parts.push(cur);
+  parts.push(body.slice(from));
   return parts.map((p) => p.trim()).filter(Boolean);
 }
 
 /** Whether a flow collection's brackets close (quotes respected). */
 function balanced(text: string): boolean {
   let depth = 0;
-  let quote: string | null = null;
-  for (const c of text) {
-    if (quote) {
-      if (c === quote) quote = null;
-    } else if (c === '"' || c === "'") quote = c;
-    else if (c === '[' || c === '{') depth++;
+  for (const [c] of unquoted(text)) {
+    if (c === '[' || c === '{') depth++;
     else if (c === ']' || c === '}') depth--;
   }
   return depth <= 0;
@@ -84,9 +87,18 @@ function inlineEvents(value: string): string[] {
   if (v.startsWith('{')) {
     return splitFlow(v.slice(1, v.lastIndexOf('}'))).map((entry) => keyOf(entry) ?? unquote(entry));
   }
-  // An alias, tag or block scalar is not a trigger name this scanner can resolve.
-  if (/^[*!|>&]/.test(v)) return [];
+  // An alias, explicit key, tag or block scalar is not a trigger name this scanner can resolve.
+  if (/^[*?!|>&]/.test(v)) return [];
   return [unquote(v)];
+}
+
+/** `lines[from]`, joined with the following lines until its flow collection closes. */
+function flowText(lines: readonly string[], from: number, first: string): string {
+  let text = first;
+  for (let i = from + 1; i < lines.length && /^[[{]/.test(text) && !balanced(text); i++) {
+    text += ` ${(lines[i] as string).trim()}`;
+  }
+  return text;
 }
 
 /**
@@ -95,22 +107,24 @@ function inlineEvents(value: string): string[] {
  */
 export function workflowEvents(yaml: string): string[] {
   const lines = yaml
+    .replace(/^﻿/, '')
     .split(/\r?\n/)
     .map(stripComment)
     .filter((l) => l.trim() !== '' && l.trim() !== '---');
-  const start = lines.findIndex((l) => indentOf(l) === 0 && ON_KEY.test(l));
+  // ON_KEY is anchored at column 0, so only the top-level key matches.
+  const start = lines.findIndex((l) => ON_KEY.test(l));
   if (start < 0) return [];
   // An anchor (`on: &triggers …`) names the value without changing it.
   const inline = ON_KEY.exec(lines[start] as string)?.[2]
     ?.trim()
     .replace(/^&\S+\s*/, '');
-  if (inline) {
-    // A flow collection may continue over the following lines.
-    let text = inline;
-    for (let i = start + 1; i < lines.length && /^[[{]/.test(text) && !balanced(text); i++) {
-      text += ` ${(lines[i] as string).trim()}`;
-    }
-    return inlineEvents(text);
+  if (inline) return inlineEvents(flowText(lines, start, inline));
+  // A scalar or flow value may start on the next, indented line (`on:\n  [push, merge_group]`).
+  const next = lines[start + 1];
+  if (next !== undefined && indentOf(next) > 0) {
+    const t = next.trim();
+    if (/^[[{]/.test(t)) return inlineEvents(flowText(lines, start + 1, t));
+    if (t !== '-' && !t.startsWith('- ') && keyOf(t) === null) return inlineEvents(t);
   }
   const events: string[] = [];
   let childIndent = -1;
