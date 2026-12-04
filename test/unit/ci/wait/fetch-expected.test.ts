@@ -21,6 +21,7 @@ test('required sources: ruleset and branch summary unioned; …/protection is ne
   assert.deepEqual(r.sources.rules, ['build (ubuntu-latest)', 'lint', 'security/scan']);
   assert.deepEqual(r.sources.branch, ['build (ubuntu-latest)', 'test']);
   assert.equal(r.baseHeadSha, 'c'.repeat(40));
+  assert.equal(r.branchProtected, true);
   assert.deepEqual(env.warnings, []);
   env.fake.expectNoCall(has('/protection'));
   env.fake.expectNoMutations();
@@ -32,6 +33,7 @@ test('required sources: a 404 on rules warns REQUIRED_CHECKS_UNKNOWN and is not 
   env.fake.on(has('repos/o/r/branches/main'), ok({ commit: { sha: HEAD }, protected: false }));
   const r = await fetchRequiredSources({ gh: env.gh, repo, base: 'main', warn: env.warn });
   assert.deepEqual(r.sources, { rules: null, branch: [] });
+  assert.equal(r.branchProtected, false);
   assert.deepEqual(
     env.warnings.map((w) => w.code),
     ['REQUIRED_CHECKS_UNKNOWN'],

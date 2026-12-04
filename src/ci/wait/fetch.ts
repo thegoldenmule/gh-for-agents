@@ -88,6 +88,8 @@ export interface RequiredFetch {
   sources: RequiredSources;
   /** The base branch head (`branches/<base>.commit.sha`): the lowest-confidence baseline source. */
   baseHeadSha: string | null;
+  /** `branches/<base>.protected`; null when the branch could not be read. */
+  branchProtected?: boolean | null;
 }
 
 /**
@@ -128,6 +130,7 @@ export async function fetchRequiredSources(o: {
       branch: branch ? [...new Set([...(rsc?.contexts ?? []), ...(rsc?.checks ?? []).map((c) => c.context)])] : null,
     },
     baseHeadSha: branch?.commit.sha ?? null,
+    branchProtected: branch ? (branch.protected ?? null) : null,
   };
 }
 
