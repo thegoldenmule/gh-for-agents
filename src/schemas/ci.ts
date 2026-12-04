@@ -281,6 +281,17 @@ export const TargetSummary = z.object({
      */
     observed: z.boolean().optional(),
   }),
+  /**
+   * Absent unless true. The run was named explicitly, so its ignored checks count (counts.ignored stays 0).
+   * Judged against the ci.ignore of the wait that observed the run: a replayed or adopted answer keeps it,
+   * since a run target's state fingerprint does not cover ci.ignore (it applies none).
+   */
+  ignoredByConfig: z
+    .literal(true)
+    .optional()
+    .describe(
+      'run:<id> only: ci.ignore matches checks of this run (as of when the run was observed); they were waited on and counted anyway',
+    ),
   diagnosis: z.object({ jobs: z.array(CompactDiagnosis).max(CI_CAPS.compactJobs), partial: z.boolean() }).nullable(),
   stalled: z.array(StalledCheck),
   /** Job ids. */

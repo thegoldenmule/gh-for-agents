@@ -3,7 +3,9 @@
 // observe, diagnose new failures (one diagnoser per SHA, 60 s budget per SHA), detect stalls, decide,
 // save. The loop sleeps until the earliest target is due, never past the unattended self-return.
 // A run target (run:<id>) is one workflow run's jobs: no expected set, and never settled while the run
-// itself is not completed. A PR that settles as no-checks while it conflicts with its base says so.
+// itself is not completed, and ci.ignore does not apply to it: the caller named the run, so its jobs are
+// waited on and counted (ignoredByConfig notes when the rules would have dropped some). PR and branch
+// targets keep ci.ignore. A PR that settles as no-checks while it conflicts with its base says so.
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { type ConfigSource, describeSource, sourceLabel } from '../../config/load.ts';
@@ -30,7 +32,7 @@ import type {
 } from '../../schemas/ci.ts';
 import { matchesGlob } from '../../util/glob.ts';
 import { type JsonCache, repoCache } from '../cache.ts';
-import { normaliseRollup, type WorkflowRunInfo } from '../checks.ts';
+import { type IgnoreRule, ignoreRuleFor, normaliseRollup, type WorkflowRunInfo } from '../checks.ts';
 import {
   compactDiagnosis,
   createDiagnoser,
@@ -216,8 +218,19 @@ interface Run {
   ci: CiConfig;
   /** Where `ci` was read, for the `start` event. */
   configSource: ConfigSource;
-  /** ciConfigFingerprint(ci): a stored state derived under another config is re-derived (bind). */
+  /** The ci.ignore rules this target applies: none for a run target, which the caller named explicitly. */
+  ignore: readonly IgnoreRule[];
+  /**
+   * ciConfigFingerprint of ci with `ignore` (the rules applied): a stored state derived under another
+   * config is re-derived (bind), and a run target's state saved while ci.ignore still applied to it is too.
+   */
   configFingerprint: string;
+  /**
+   * A run target: ci.ignore matches some of its considered checks (TargetSummary.ignoredByConfig). Set when
+   * the run is observed; a replayed or adopted terminal keeps the value it was stored with, even if ci.ignore
+   * changed since, because the run's fingerprint leaves ci.ignore out.
+   */
+  ignoredByConfig: boolean;
   poller: Poller;
   st: WaitState | null;
   /** A state loaded from disk for the latest binding (resume), until the first tick confirms it. */
@@ -356,6 +369,7 @@ export async function* runWait(
     }
     const loadedConfig = await ctx.config({ ref: repo });
     const ci = loadedConfig.config.ci;
+    const ignore = target.kind === 'run' ? [] : ci.ignore;
     const store = await createWaitStore({
       artifacts: ctx.artifacts,
       repo,
@@ -390,7 +404,9 @@ export async function* runWait(
       cache: await repoCache({ artifacts: ctx.artifacts, repo, clock, ns: PR_CI_CACHE_NS }),
       ci,
       configSource: loadedConfig.source,
-      configFingerprint: ciConfigFingerprint(ci),
+      ignore,
+      configFingerprint: ciConfigFingerprint({ ...ci, ignore }),
+      ignoredByConfig: false,
       poller: createPoller({
         gh: ctx.gh,
         repo,
@@ -495,6 +511,7 @@ export async function* runWait(
         expectedMissing: s.expectedMissing.map((e) => e.name),
         observed: ci.observed,
       },
+      ...(r.ignoredByConfig ? { ignoredByConfig: true as const } : {}),
       diagnosis:
         diags.length > 0
           ? { jobs: diags.slice(0, DIAGNOSIS_MAX_JOBS).map(compactDiagnosis), partial: st.diagnosis.partial }
@@ -713,7 +730,7 @@ export async function* runWait(
       required,
       config: configExpected(entries, changed),
       baseline,
-      ignore: r.ci.ignore,
+      ignore: r.ignore,
     });
   }
 
@@ -1000,10 +1017,11 @@ export async function* runWait(
       yield { type: 'branch-advanced', target: r.label, boundSha: st.boundSha, branchHead: head };
     }
 
-    const norm = normaliseRollup(res.nodes, { repo: r.repo, headSha: st.boundSha, ignore: r.ci.ignore });
+    const norm = normaliseRollup(res.nodes, { repo: r.repo, headSha: st.boundSha, ignore: r.ignore });
     Object.assign(r.runs, norm.runs);
     // A rejected workflow run counts whatever --check selects: the checks it would have run never come.
     const checks = norm.checks.filter((c) => consider(c) || isInvalidRunCheck(c));
+    if (r.target.kind === 'run') r.ignoredByConfig = checks.some((c) => ignoreRuleFor(c, r.ci.ignore) !== undefined);
     const ignored = norm.ignored;
     const now = clock.now();
 
