@@ -11,13 +11,20 @@
 //   the timeline). One read is not enough: the entry and the PR state are not updated together. The
 //   timeline event alone never means dropped: GitHub records one with reason "merged" on success too
 //   (seen live).
+// - A drop for failed_checks names the merge group's Actions runs: the event's beforeCommit is the merge
+//   group commit the queue tested (the PR head's own checks can be green), so its merge_group runs go in
+//   details.runIds and the hint names ghx ci why run:<id> -R <repo>. Best effort: beforeCommit is read
+//   once, after the drop (never in the poll); no commit, no run, a failed lookup or an interrupt during it
+//   leaves runIds out, and the error is MERGE_QUEUE_DROPPED (exit 9) all the same.
 // Field, enum and mutation names were read from the live schema (GraphQL introspection), not from memory.
 import { z } from 'zod';
+import { listRunsForSha } from '../../ci/github.ts';
 import type { Context } from '../../core/command.ts';
 import { rethrowControlFlow } from '../../core/control-flow.ts';
 import { GhxError } from '../../core/errors.ts';
+import { isAbort } from '../../core/signals.ts';
 import { GhFailure } from '../../gh/index.ts';
-import type { RepoRef } from '../../gh/types.ts';
+import { type RepoRef, repoSlug } from '../../gh/types.ts';
 import { ENQUEUE_MUTATION } from '../../policy/merge.ts';
 import type { MergePlan } from '../../policy/schemas.ts';
 import { RawQueueEntry } from '../snapshot/query.ts';
@@ -39,6 +46,11 @@ export const MAX_QUEUE_READ_FAILURES = 5;
 export const ENQUEUE_ATTEMPTS = 2;
 /** Per enqueue attempt (the gh layer still caps it at the command deadline). */
 export const ENQUEUE_TIMEOUT_MS = 60_000;
+/**
+ * The one merge group run lookup on a failed_checks drop: its timeout, and how far past the wait's return
+ * it may still run (as the wait's last diagnosis may run past it).
+ */
+export const DROP_RUNS_LOOKUP_MS = 15_000;
 
 export const QUEUE_QUERY =
   'query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){' +
@@ -46,6 +58,37 @@ export const QUEUE_QUERY =
   'mergeQueueEntry{state position enqueuedAt} ' +
   'timelineItems(last:1,itemTypes:[REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename ' +
   '... on RemovedFromMergeQueueEvent{createdAt reason actor{login}}}}}}}';
+
+/**
+ * The merge group commit of the last removal, read once on a failed_checks drop and never in the poll: a
+ * schema without RemovedFromMergeQueueEvent.beforeCommit (an older GHES) then only loses the run IDs.
+ */
+export const REMOVAL_COMMIT_QUERY =
+  'query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){' +
+  'pullRequest(number:$number){' +
+  'timelineItems(last:1,itemTypes:[REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename ' +
+  '... on RemovedFromMergeQueueEvent{createdAt beforeCommit{oid}}}}}}}';
+
+const RemovalCommitData = z.object({
+  repository: z
+    .object({
+      pullRequest: z
+        .object({
+          timelineItems: z.object({
+            nodes: z.array(
+              z
+                .looseObject({
+                  createdAt: z.string().optional(),
+                  beforeCommit: z.looseObject({ oid: z.string() }).nullable().optional(),
+                })
+                .nullable(),
+            ),
+          }),
+        })
+        .nullable(),
+    })
+    .nullable(),
+});
 
 const QueueData = z.object({
   repository: z
@@ -227,14 +270,86 @@ function removalOf(last: QueueEntry | null, read: QueueRead): QueueRead['removed
   return read.removed && !(Date.parse(read.removed.at) < since) ? read.removed : null;
 }
 
-function droppedError(o: QueueTarget, last: QueueEntry | null, read: QueueRead): GhxError {
+/**
+ * How a merge group run ranks for the hint: red first, then runs not done or not passed (the failing run
+ * is often still in progress when the drop is confirmed; a cancelled one may be the drop cutting it
+ * short), then runs that passed or were skipped.
+ */
+function runRank(conclusion: string | null): number {
+  if (['failure', 'timed_out', 'startup_failure'].includes(conclusion ?? '')) return 0;
+  if (['success', 'neutral', 'skipped'].includes(conclusion ?? '')) return 2;
+  return 1;
+}
+
+interface GroupRun {
+  id: number;
+  conclusion: string | null;
+}
+
+/** The commit the removal `ev` tested, from a one-off read of the same timeline event; null if none. */
+async function removalCommit(o: QueueWaitOptions, ev: NonNullable<QueueRead['removed']>, timeoutMs: number) {
+  const data = await o.ctx.gh.graphql(
+    REMOVAL_COMMIT_QUERY,
+    { owner: o.repo.owner, name: o.repo.name, number: o.number },
+    RemovalCommitData,
+    { repo: o.repo, timeoutMs, retry: 'none' },
+  );
+  const node = data.repository?.pullRequest?.timelineItems.nodes.at(-1);
+  // A newer removal than the one confirmed is not this drop's.
+  return node?.createdAt === ev.at ? (node.beforeCommit?.oid ?? null) : null;
+}
+
+/**
+ * The Actions runs of the merge group a failed_checks removal tested (its beforeCommit, event
+ * merge_group), ranked by runRank. Best effort, within DROP_RUNS_LOOKUP_MS for both reads and not past
+ * that much after the wait's return: [] when there is no commit, no such run, no time, or the lookup
+ * failed, including when the command is interrupted meanwhile (the drop is then still what is reported).
+ */
+async function mergeGroupRuns(o: QueueWaitOptions, ev: QueueRead['removed']): Promise<GroupRun[]> {
+  if (ev?.reason?.toLowerCase() !== 'failed_checks') return [];
+  const { clock } = o.ctx;
+  const by = Math.min(clock.monotonic() + DROP_RUNS_LOOKUP_MS, o.returnAt + DROP_RUNS_LOOKUP_MS);
+  const left = () => Math.floor(by - clock.monotonic());
+  try {
+    if (left() <= 0) return [];
+    const sha = await removalCommit(o, ev, left());
+    if (!sha || left() <= 0) return [];
+    const runs = await listRunsForSha(
+      { gh: o.ctx.gh, repo: o.repo, headSha: sha, event: 'merge_group' },
+      { timeoutMs: left(), retry: 'none' },
+    );
+    return runs
+      .filter((r) => r.head_sha === sha && r.event === 'merge_group')
+      .map((r) => ({ id: r.id, conclusion: r.conclusion }))
+      .sort((a, b) => runRank(a.conclusion) - runRank(b.conclusion));
+  } catch (e) {
+    // An interrupt or deadline here must not turn the drop into "interrupted, still queued".
+    if (o.ctx.signal.aborted || isAbort(e)) return [];
+    rethrowControlFlow(e);
+    return [];
+  }
+}
+
+/** The hint's lead for the merge group's runs ('' for none): ci why only when the first did not pass. */
+function runsHint(o: QueueTarget, runs: readonly GroupRun[]): string {
+  const first = runs[0];
+  if (!first) return '';
+  if (runRank(first.conclusion) === 2) return "Its merge group's runs are in details.runIds. ";
+  const others = runs.length > 1 ? ' (all its runs: details.runIds)' : '';
+  return `See why its merge group failed: ghx ci why run:${first.id} -R ${repoSlug(o.repo)}${others}. `;
+}
+
+async function droppedError(o: QueueWaitOptions, last: QueueEntry | null, read: QueueRead): Promise<GhxError> {
   const ev = removalOf(last, read);
   const why = ev?.reason ? `: ${ev.reason}` : '';
   const by = ev?.by ? ` by ${ev.by}` : '';
+  const runs = await mergeGroupRuns(o, ev);
+  const runIds = runs.map((r) => r.id);
+  const run = runsHint(o, runs);
   return new GhxError('MERGE_QUEUE_DROPPED', `${o.ref} was removed from the merge queue${by} without merging${why}.`, {
     hint:
-      `See what blocks it: ghx pr status ${o.ref} (the checks of its merge group failed, it conflicts with ` +
-      `the base, or someone removed it). Fix that, then queue it again: ghx pr land ${o.ref}.`,
+      `${run}See what blocks it: ghx pr status ${o.ref} (the checks of its merge group failed, it conflicts ` +
+      `with the base, or someone removed it). Fix that, then queue it again: ghx pr land ${o.ref}.`,
     details: {
       ref: o.ref,
       headSha: o.head,
@@ -242,6 +357,7 @@ function droppedError(o: QueueTarget, last: QueueEntry | null, read: QueueRead):
       removedBy: ev?.by ?? null,
       removedAt: ev?.at ?? null,
       lastState: last?.state ?? null,
+      ...(runIds.length ? { runIds } : {}),
     },
   });
 }
@@ -292,7 +408,8 @@ export async function waitForQueue(o: QueueWaitOptions): Promise<QueueWait> {
         o.onEntry?.(read.entry);
       } else {
         const mergedEvent = removalOf(last, read)?.reason?.toLowerCase() === 'merged';
-        if (++out >= (mergedEvent ? MERGED_EVENT_CONFIRM_READS : DROP_CONFIRM_READS)) throw droppedError(o, last, read);
+        if (++out >= (mergedEvent ? MERGED_EVENT_CONFIRM_READS : DROP_CONFIRM_READS))
+          throw await droppedError(o, last, read);
       }
     }
     if (clock.monotonic() + QUEUE_POLL_MS > o.returnAt) return { kind: 'pending', entry: last };

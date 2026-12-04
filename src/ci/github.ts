@@ -1,7 +1,7 @@
 // REST shapes for the Actions endpoints the CI core reads (jobs, runs, attempts). Parsed with z.object
 // (unknown keys stripped); enum-like fields stay strings so a new GitHub value is never a parse error.
 import { z } from 'zod';
-import type { Gh } from '../gh/index.ts';
+import type { ApiCallOptions, Gh } from '../gh/index.ts';
 import type { RepoRef } from '../gh/types.ts';
 
 export const ActionsStep = z.object({
@@ -135,12 +135,17 @@ export async function listRunJobs(o: {
   return r.data.jobs;
 }
 
-/** GET repos/{o}/{r}/actions/runs?head_sha=… (one page, newest first): every run on one commit. */
-export async function listRunsForSha(o: { gh: Gh; repo: RepoRef; headSha: string }): Promise<ActionsRun[]> {
-  const r = await o.gh.api(
-    { path: 'repos/{owner}/{repo}/actions/runs', repo: o.repo, fields: { head_sha: o.headSha, per_page: 20 } },
-    RunsPage,
-  );
+/**
+ * GET repos/{o}/{r}/actions/runs?head_sha=… (newest first): the runs on one commit, or only those of one
+ * trigger with `event` (e.g. merge_group). One page of per_page 20, never more: a commit with more runs
+ * is cut to its newest 20.
+ */
+export async function listRunsForSha(
+  o: { gh: Gh; repo: RepoRef; headSha: string; event?: string },
+  call: ApiCallOptions = {},
+): Promise<ActionsRun[]> {
+  const fields = { head_sha: o.headSha, ...(o.event ? { event: o.event } : {}), per_page: 20 };
+  const r = await o.gh.api({ path: 'repos/{owner}/{repo}/actions/runs', repo: o.repo, fields }, RunsPage, call);
   if (r.notModified) throw new Error('unreachable: unconditional request returned 304');
   return r.data.workflow_runs;
 }

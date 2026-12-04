@@ -7,10 +7,14 @@ import { test } from 'node:test';
 import { ciConfigFingerprint } from '../../src/ci/wait/state.ts';
 import { LandSummary } from '../../src/commands/pr/land.ts';
 import { parseConfigText } from '../../src/config/load.ts';
+import { createShutdown, type Shutdown } from '../../src/core/signals.ts';
+import { DROP_RUNS_LOOKUP_MS } from '../../src/pr/merge/queue.ts';
+import type { ProcRequest } from '../../src/proc/runner.ts';
 import { EXIT } from '../contract/exit-table.ts';
 import { FakeClock } from '../helpers/fake-clock.ts';
 import { fakeGit } from '../helpers/fake-git.ts';
 import { runInProcess, scratchDir } from '../helpers/harness.ts';
+import { ok } from '../unit/ci/_helpers.ts';
 import {
   ENQUEUED_AT,
   enqueueReply,
@@ -20,6 +24,7 @@ import {
   isQ1,
   isQ2,
   isQueueRead,
+  isRemovalCommitRead,
   mergeableReply,
   prCommitsReply,
   type QueueEntryFixture,
@@ -28,9 +33,19 @@ import {
   q2Reply,
   queueFields,
   queueReadReply,
+  removalCommitReply,
 } from '../unit/pr/snapshot-fixture.ts';
-import { drive, endpoint, forbidden, GitHubSim, type ProcResultLike, type SimJob, sha } from './ci-wait-world.ts';
-import { httpReply } from './ci-why-world.ts';
+import {
+  drive,
+  endpoint,
+  forbidden,
+  GitHubSim,
+  type ProcResultLike,
+  query,
+  type SimJob,
+  sha,
+} from './ci-wait-world.ts';
+import { httpReply, okJson } from './ci-why-world.ts';
 import { CONFIG } from './pr-status-world.ts';
 
 const H = sha('a');
@@ -124,14 +139,24 @@ const green = (sim: GitHubSim, t: SimJob, at: number, conclusion = 'success') =>
     return s;
   });
 
-async function land(sim: GitHubSim, argv: string[], env: Record<string, string | undefined> = {}) {
+async function land(
+  sim: GitHubSim,
+  argv: string[],
+  env: Record<string, string | undefined> = {},
+  o: { shutdown?: Shutdown; onCall?: (req: ProcRequest) => void } = {},
+) {
   const artifacts = mkdtempSync(join(scratchDir(), 'land-'));
   let done = false;
+  const runner = sim.runner();
   const p = runInProcess(['pr', 'land', ...argv], {
-    proc: sim.runner(),
+    proc: (req) => {
+      o.onCall?.(req);
+      return runner(req);
+    },
     git: fakeGit({}),
     clock: sim.clock,
     env: { GHX_ARTIFACT_DIR: artifacts, CLAUDE_CODE_SESSION_ATTENDED: '1', ...env },
+    ...(o.shutdown ? { shutdown: o.shutdown } : {}),
   }).then((r) => {
     done = true;
     return r;
@@ -410,17 +435,20 @@ const REBASE = { ...CONFIG, merge: { method: 'merge', allowedMethods: ['merge', 
 function queueWorld(
   after: (ms: number) => 'queued' | 'limbo' | 'merged' | 'dropped' | 'pushed',
   o: {
-    removed?: { reason: string | null; actor: { login: string } | null };
+    /** The drop's removal event; beforeCommit is served by the one-off removal commit read only. */
+    removed?: { reason: string | null; actor: { login: string } | null; beforeCommit?: string | null };
     entry?: QueueEntryFixture | null;
     /** The removal event GitHub shows while the PR is out of the queue but not merged yet. */
     limboRemoved?: { reason: string | null; actor: { login: string } | null };
   } = {},
 ) {
-  const q: { entry: QueueEntryFixture | null; at: number | null; enqueues: number } = {
+  const q: { entry: QueueEntryFixture | null; at: number | null; enqueues: number; droppedAt: string | null } = {
     entry: o.entry ?? null,
     at: o.entry ? 0 : null,
     enqueues: 0,
+    droppedAt: null,
   };
+  const { beforeCommit = null, ...removed } = o.removed ?? { reason: null, actor: null };
   const w = world({ config: REBASE, pr: () => queueFields({ entry: q.entry }) });
   const { sim, clock } = w;
   /** Advance the scripted queue to now. */
@@ -447,6 +475,9 @@ function queueWorld(
     const limbo = step() === 'limbo';
     const st = sim.stateAt();
     const removedAt = sim.iso(clock.monotonic()) as string;
+    const dropped = q.at !== null && q.entry === null && !st.pr.merged && o.removed !== undefined;
+    // One removal event: the drop keeps the time of its first read.
+    if (dropped) q.droppedAt ??= removedAt;
     return reply(
       queueReadReply({
         state: st.pr.merged ? 'MERGED' : 'OPEN',
@@ -457,12 +488,16 @@ function queueWorld(
         removed:
           limbo && o.limboRemoved
             ? { createdAt: removedAt, ...o.limboRemoved }
-            : q.at !== null && q.entry === null && !st.pr.merged && o.removed
-              ? { createdAt: removedAt, ...o.removed }
+            : dropped
+              ? { createdAt: q.droppedAt ?? removedAt, ...removed }
               : null,
       }),
     );
   });
+  // The one-off read after a failed_checks drop: the same removal event, with its merge group commit.
+  sim.override(isRemovalCommitRead, () =>
+    reply(removalCommitReply(q.droppedAt ? { createdAt: q.droppedAt, beforeCommit } : null)),
+  );
   return { ...w, q };
 }
 
@@ -537,6 +572,185 @@ test('a merge queue drops the PR: outcome queue-dropped, MERGE_QUEUE_DROPPED (ex
   assert.deepEqual(s.next, ['ghx pr status o/r#7']);
   assert.equal(q.enqueues, 1);
   assert.equal(puts(sim), 0);
+  // Issue #11: no beforeCommit on the event, so no merge group to look up, and no runIds.
+  assert.equal(removalCommitReads(sim).length, 1, 'the commit is read once, after the drop');
+  assert.equal(mergeGroupLookups(sim).length, 0);
+  assert.equal(s.error?.details?.runIds, undefined);
+  assert.doesNotMatch(s.error?.hint ?? '', /ghx ci why/);
+});
+
+// ── Issue #11: a failed_checks drop names the merge group's runs ─────────────
+const MG = sha('f');
+const isGroupLookup = (argv: readonly string[]) =>
+  endpoint(argv) === 'repos/o/r/actions/runs' && query(argv).event === 'merge_group';
+const mergeGroupLookups = (sim: GitHubSim) => sim.calls.filter((c) => isGroupLookup(c.argv));
+const removalCommitReads = (sim: GitHubSim) => sim.calls.filter((c) => isRemovalCommitRead(c.argv));
+const groupRun = (id: number, conclusion: string | null, o: { sha?: string; event?: string } = {}) => ({
+  id,
+  head_sha: o.sha ?? MG,
+  head_branch: 'gh-readonly-queue/main/pr-7-abc',
+  event: o.event ?? 'merge_group',
+  status: conclusion === null ? 'in_progress' : 'completed',
+  conclusion,
+  workflow_id: 5,
+  name: 'CI',
+  created_at: '2026-11-17T10:00:00Z',
+});
+const runsReply =
+  (...runs: ReturnType<typeof groupRun>[]) =>
+  (): ProcResultLike => ({ status: 200, ...okJson({ total_count: runs.length, workflow_runs: runs }) });
+
+/**
+ * A queue that drops the PR for failed checks, whose removal event names the merge group commit MG
+ * (or `beforeCommit`). Asserts what every case shares: MERGE_QUEUE_DROPPED, outcome queue-dropped.
+ */
+async function droppedForChecks(
+  o: {
+    reason?: string;
+    beforeCommit?: string | null;
+    runs?: () => ProcResultLike;
+    /** Replaces the removal commit read (a schema without beforeCommit). */
+    commitRead?: () => ProcResultLike;
+    shutdown?: Shutdown;
+    onCall?: (req: ProcRequest) => void;
+    exitCode?: number;
+  } = {},
+) {
+  const w = queueWorld((ms) => (ms < 2 * MIN ? 'queued' : 'dropped'), {
+    removed: {
+      reason: o.reason ?? 'failed_checks',
+      actor: null,
+      beforeCommit: o.beforeCommit === undefined ? MG : o.beforeCommit,
+    },
+  });
+  if (o.runs) w.sim.override(isGroupLookup, o.runs);
+  if (o.commitRead) w.sim.override(isRemovalCommitRead, o.commitRead);
+  green(w.sim, w.t, 2 * MIN);
+  const r = await land(
+    w.sim,
+    ['o/r#7', '--method', 'rebase'],
+    {},
+    { ...(o.shutdown ? { shutdown: o.shutdown } : {}), ...(o.onCall ? { onCall: o.onCall } : {}) },
+  );
+  assert.equal(r.exitCode, o.exitCode ?? EXIT.STATE, r.stdout);
+  const s = LandSummary.parse(r.json);
+  assert.equal(s.outcome, 'queue-dropped');
+  assert.equal(s.exitCode, EXIT.STATE);
+  assert.equal(s.reason, 'MERGE_QUEUE_DROPPED');
+  assert.equal(s.error?.code, 'MERGE_QUEUE_DROPPED');
+  assert.deepEqual(s.next, ['ghx pr status o/r#7']);
+  assert.equal(puts(w.sim), 0);
+  return { ...w, r, s };
+}
+
+test('issue #11: a failed_checks drop looks up the merge group runs of its beforeCommit: runIds, failed first, and ci why -R in the hint', async () => {
+  const timeouts: (number | undefined)[] = [];
+  const { sim, s } = await droppedForChecks({
+    runs: runsReply(groupRun(801, 'success'), groupRun(802, 'failure'), groupRun(803, 'failure', { sha: H })),
+    onCall: (req) => {
+      if (isRemovalCommitRead([...req.args]) || isGroupLookup(req.args)) timeouts.push(req.timeoutMs);
+    },
+  });
+  assert.equal(removalCommitReads(sim).length, 1, 'beforeCommit is read once, after the drop');
+  const calls = mergeGroupLookups(sim);
+  assert.equal(calls.length, 1, 'one lookup');
+  assert.equal(query(calls[0]?.argv ?? []).head_sha, MG, 'by the merge group commit, not the PR head');
+  assert.deepEqual(s.error?.details?.runIds, [802, 801], 'the failed run first; another commit is not one of them');
+  assert.equal(s.error?.details?.reason, 'failed_checks');
+  assert.match(
+    s.error?.hint ?? '',
+    /See why its merge group failed: ghx ci why run:802 -R o\/r \(all its runs: details\.runIds\)/,
+  );
+  assert.match(s.error?.hint ?? '', /ghx pr status o\/r#7/);
+  // Both reads share the DROP_RUNS_LOOKUP_MS budget (the fake clock stands still between them).
+  assert.deepEqual(timeouts, [DROP_RUNS_LOOKUP_MS, DROP_RUNS_LOOKUP_MS]);
+});
+
+test('issue #11: the failing run still in progress ranks before a green one; ci why names it', async () => {
+  const { s } = await droppedForChecks({ runs: runsReply(groupRun(801, 'success'), groupRun(802, null)) });
+  assert.deepEqual(s.error?.details?.runIds, [802, 801]);
+  assert.match(s.error?.hint ?? '', /See why its merge group failed: ghx ci why run:802 -R o\/r/);
+});
+
+test('issue #11: only green merge group runs: runIds, but the hint never sends ci why to a run that passed', async () => {
+  const { s } = await droppedForChecks({ runs: runsReply(groupRun(801, 'success'), groupRun(804, 'skipped')) });
+  assert.deepEqual(s.error?.details?.runIds, [801, 804]);
+  assert.doesNotMatch(s.error?.hint ?? '', /ghx ci why/);
+  assert.match(s.error?.hint ?? '', /Its merge group's runs are in details\.runIds/);
+});
+
+test('issue #11: no merge_group run on the beforeCommit: MERGE_QUEUE_DROPPED (exit 9) without runIds', async () => {
+  const { sim, s } = await droppedForChecks({ runs: runsReply() });
+  assert.equal(mergeGroupLookups(sim).length, 1);
+  assert.equal(s.error?.details?.runIds, undefined);
+  assert.doesNotMatch(s.error?.hint ?? '', /ghx ci why/);
+  assert.match(s.error?.hint ?? '', /ghx pr status o\/r#7/);
+});
+
+test('issue #11: GitHub gives the removal no beforeCommit (null): no run lookup, no runIds', async () => {
+  const { sim, s } = await droppedForChecks({ beforeCommit: null, runs: runsReply(groupRun(802, 'failure')) });
+  assert.equal(removalCommitReads(sim).length, 1);
+  assert.equal(mergeGroupLookups(sim).length, 0);
+  assert.equal(s.error?.details?.runIds, undefined);
+});
+
+test('issue #11: a schema without beforeCommit (older GHES) fails only the one-off read: no runIds, the queue wait unaffected', async () => {
+  const { sim, s } = await droppedForChecks({
+    runs: runsReply(groupRun(802, 'failure')),
+    commitRead: () =>
+      reply(
+        ok({
+          data: null,
+          errors: [{ message: "Field 'beforeCommit' doesn't exist on type 'RemovedFromMergeQueueEvent'" }],
+        }),
+      ),
+  });
+  assert.equal(removalCommitReads(sim).length, 1, 'tried once, not retried');
+  assert.equal(mergeGroupLookups(sim).length, 0);
+  assert.equal(s.error?.details?.runIds, undefined);
+});
+
+test("issue #11: the one-off read finds a different removal than the drop's (createdAt differs): its beforeCommit is not used", async () => {
+  const { sim, s } = await droppedForChecks({
+    runs: runsReply(groupRun(802, 'failure')),
+    commitRead: () => reply(removalCommitReply({ createdAt: '2026-10-22T13:00:00Z', beforeCommit: MG })),
+  });
+  assert.equal(removalCommitReads(sim).length, 1);
+  assert.equal(mergeGroupLookups(sim).length, 0);
+  assert.equal(s.error?.details?.runIds, undefined);
+});
+
+test('issue #11: the run lookup fails: MERGE_QUEUE_DROPPED (exit 9) without runIds, never another error', async () => {
+  // Upper case as well: the reason is compared without case.
+  const { sim, s } = await droppedForChecks({ reason: 'FAILED_CHECKS', runs: forbidden });
+  assert.equal(mergeGroupLookups(sim).length, 1, 'tried once, not retried');
+  assert.equal(s.error?.details?.reason, 'FAILED_CHECKS');
+  assert.equal(s.error?.details?.runIds, undefined);
+  assert.doesNotMatch(s.error?.hint ?? '', /ghx ci why/);
+});
+
+test('issue #11: a signal during the run lookup still reports the drop (queue-dropped, exit 9 in the summary), never "interrupted, still queued"', async () => {
+  const shutdown = createShutdown();
+  const { r, s } = await droppedForChecks({
+    shutdown,
+    runs: () => {
+      shutdown.trigger('SIGINT');
+      return { status: 200, exitCode: 0, stdout: '', stderr: '', hang: true };
+    },
+    // The process exit is the signal's: the stream runner's rule for any summary after a signal. The
+    // summary itself is the drop (exitCode 9, checked in droppedForChecks), with no re-land advice.
+    exitCode: EXIT.SIGINT,
+  });
+  assert.equal(r.forced, false, 'the summary went out within the grace window');
+  assert.equal(s.error?.details?.runIds, undefined);
+  assert.ok(!s.next.some((n) => n.startsWith('ghx pr land')), 'never "the PR stays queued: land again"');
+});
+
+test('issue #11: a drop for another reason does not look up runs', async () => {
+  const { sim, s } = await droppedForChecks({ reason: 'merge_conflict', runs: runsReply(groupRun(802, 'failure')) });
+  assert.equal(removalCommitReads(sim).length, 0);
+  assert.equal(mergeGroupLookups(sim).length, 0);
+  assert.equal(s.error?.details?.runIds, undefined);
 });
 
 test('a push while queued takes the PR out of the queue: HEAD_MOVED (exit 9), not queue-dropped', async () => {
