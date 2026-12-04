@@ -48,7 +48,7 @@ test('410 (expired): LOGS_UNAVAILABLE warning, not GH_FAILED, and not retried', 
   const env = ciEnv('logs-api');
   const r = await fetchJobLog({ gh: env.gh, artifacts: env.artifacts, repo: repoOf('cli/cli'), jobId: 73871539329 });
   assert.deepEqual(r.ok ? null : r.warning.code, 'LOGS_UNAVAILABLE');
-  assert.equal(env.fake.calls.length, 1);
+  assert.equal(env.fake.calls.filter((c) => c.argv[0] === 'api').length, 1);
 });
 
 test('a GitHub JSON 404 (no such job) is RUN_NOT_FOUND', async () => {
@@ -57,7 +57,9 @@ test('a GitHub JSON 404 (no such job) is RUN_NOT_FOUND', async () => {
   await assert.rejects(fetchJobLog({ gh: env.gh, artifacts: env.artifacts, repo: repoOf('o/r'), jobId: 1 }), (e) =>
     isGhxError(e, 'RUN_NOT_FOUND'),
   );
-  env.fake.expectCalls([['api', '--include', '-X', 'GET', 'repos/o/r/actions/jobs/1/logs']], { exhaustive: true });
+  env.fake.expectCalls([['--version'], ['api', '--include', '-X', 'GET', 'repos/o/r/actions/jobs/1/logs']], {
+    exhaustive: true,
+  });
 });
 
 test('a log over the cap keeps only its tail and warns LOG_TRUNCATED (02 §11.4: 8 MB per log)', async () => {
@@ -88,3 +90,54 @@ test('a log under the cap is kept whole, with no warning', async () => {
   assert.equal(r.log.warning, null);
   assert.equal(r.log.omittedBytes, 0);
 });
+
+// Issue #15: gh 2.97.0+ refuses a raw body carrying terminal escape sequences (HTTP 200, exit 1, no
+// body). logs-api/escapes-allowed answers only the call with --allow-escape-sequences, and
+// logs-api/escapes-refused only the call without it, as a gh 2.97.0+ would.
+const ghVersion = (v: string) => ({ exitCode: 0, stdout: `gh version ${v} (2026-11-01)\n`, stderr: '' });
+const logCalls = (calls: { argv: string[] }[]) => calls.filter((c) => c.argv[0] === 'api').map((c) => c.argv);
+
+test('gh 2.97.0+: the log is fetched with --allow-escape-sequences and the escapes are stripped', async () => {
+  const env = ciEnv('logs-api');
+  env.fake.on(['--version'], ghVersion('2.97.0'));
+  const r = await fetchJobLog({ gh: env.gh, artifacts: env.artifacts, repo: repoOf('o/r'), jobId: 9150 });
+  assert.ok(r.ok);
+  assert.ok(r.log.bytes > 0);
+  const text = readFileSync(r.log.path, 'utf8');
+  assert.ok(!text.includes('\u001b'), 'no escape sequences');
+  assert.ok(text.includes(' FAIL  test/queue.test.ts > drains in order'));
+  assert.deepEqual(logCalls(env.fake.calls), [
+    [
+      'api',
+      '--include',
+      '-X',
+      'GET',
+      '--allow-escape-sequences',
+      '--hostname',
+      'github.com',
+      'repos/o/r/actions/jobs/9150/logs',
+    ],
+  ]);
+});
+
+for (const [label, version] of [
+  ['an older gh (2.96.0)', ghVersion('2.96.0')],
+  ['a failed version probe', { exitCode: 1, stdout: '', stderr: 'gh: broken\n' }],
+  ['an unparsable version', { exitCode: 0, stdout: 'gh dev\n', stderr: '' }],
+] as const) {
+  test(`${label}: no --allow-escape-sequences; a refused body is GH_FAILED, not an empty log`, async () => {
+    const env = ciEnv('logs-api');
+    env.fake.on(['--version'], version);
+    await assert.rejects(
+      fetchJobLog({ gh: env.gh, artifacts: env.artifacts, repo: repoOf('o/r'), jobId: 9150 }),
+      (e) => isGhxError(e, 'GH_FAILED') && /terminal escape sequences/.test(e.message),
+    );
+    assert.deepEqual(logCalls(env.fake.calls), [
+      ['api', '--include', '-X', 'GET', '--hostname', 'github.com', 'repos/o/r/actions/jobs/9150/logs'],
+    ]);
+    const left = readdirSync(join(env.artifacts.root, 'github.com', 'o', 'r', 'logs')).filter((f) =>
+      f.startsWith('job-'),
+    );
+    assert.deepEqual(left, [], 'no partial file');
+  });
+}

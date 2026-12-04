@@ -1,0 +1,17 @@
+{
+  "argv": [
+    "api",
+    "--include",
+    "-X",
+    "GET",
+    "repos/o/r/actions/jobs/9150/logs"
+  ],
+  "exitCode": 1,
+  "stdout": "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nServer: Windows-Azure-Blob/1.0 Microsoft-HTTPAPI/2.0\r\n\r\n",
+  "stderr": "the response contains terminal escape sequences; pass --allow-escape-sequences to output it anyway\n",
+  "meta": {
+    "source": "synthetic",
+    "ghVersion": "2.97.0",
+    "note": "gh 2.97.0+ refuses a raw job log carrying terminal escape sequences unless --allow-escape-sequences is passed (issue #15): without it, HTTP 200, exit 1 and no body"
+  }
+}

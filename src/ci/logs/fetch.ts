@@ -8,13 +8,20 @@
 // - Azure blob 404 (job running or skipped): warning LOGS_NOT_READY; not an error.
 // - 410 (past retention): warning LOGS_UNAVAILABLE; not an error and never retried.
 // - GitHub JSON 404 (no such job): RUN_NOT_FOUND is thrown.
+// - gh exits nonzero after a 200 (it failed mid-body): the GhFailure is thrown, never an empty log.
+//
+// gh 2.97.0+ refuses a raw body carrying terminal escape sequences (exit 1, no body), and job logs
+// carry ANSI colour. On a gh that knows it, the fetch passes --allow-escape-sequences; the escapes are
+// stripped before the log is read. An unknown or older gh version gets the plain call (fail closed).
 //
 // A raw log over LOG_CAP_BYTES (8 MB, 02 §11.4/§12) keeps only its tail, because failures are at the
 // end; the result then carries the warning LOG_TRUNCATED.
 import { rmSync, statSync } from 'node:fs';
 import type { ArtifactStore } from '../../core/artifacts.ts';
+import { rethrowControlFlow } from '../../core/control-flow.ts';
 import { type Gh, GhFailure } from '../../gh/index.ts';
 import type { RepoRef } from '../../gh/types.ts';
+import { MIN_GH_ALLOW_ESCAPE_SEQUENCES, versionAtLeast } from '../../gh/version.ts';
 import { createSegmenter, type LogSegment } from './steps.ts';
 import { stripLogFile } from './strip.ts';
 
@@ -59,9 +66,10 @@ export function jobLogsPath(jobId: number): string {
 export async function fetchJobLog(o: FetchJobLogOptions): Promise<JobLogResult> {
   const raw = await o.artifacts.pathFor('logs', `job-${o.jobId}.raw`, o.repo);
   const path = await o.artifacts.pathFor('logs', `job-${o.jobId}.log`, o.repo);
+  const allowEscapeSequences = await ghAllowsEscapeSequences(o.gh);
   try {
     await o.gh.apiText(
-      { path: jobLogsPath(o.jobId), repo: o.repo, toFile: raw },
+      { path: jobLogsPath(o.jobId), repo: o.repo, toFile: raw, allowEscapeSequences },
       { notFound: 'RUN_NOT_FOUND', ...(o.timeoutMs !== undefined ? { timeoutMs: o.timeoutMs } : {}) },
     );
   } catch (e) {
@@ -113,6 +121,16 @@ export async function fetchJobLog(o: FetchJobLogOptions): Promise<JobLogResult> 
     };
   } finally {
     rmSync(raw, { force: true });
+  }
+}
+
+/** Whether this gh takes `gh api --allow-escape-sequences`. A failed or unparsable version probe is no. */
+async function ghAllowsEscapeSequences(gh: Gh): Promise<boolean> {
+  try {
+    return versionAtLeast(await gh.version(), MIN_GH_ALLOW_ESCAPE_SEQUENCES);
+  } catch (e) {
+    rethrowControlFlow(e);
+    return false;
   }
 }
 
