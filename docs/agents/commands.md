@@ -100,7 +100,7 @@ Wait for CI on a PR, branch or run; one JSON summary, exit code = outcome (run i
 
 read, stream, no deadline.
 
-Run `ghx ci wait <pr>` with the Bash tool and `run_in_background: true`. Then continue other work or end your turn. Do not poll, sleep, or use Monitor for CI. You will be re-invoked when it exits. Its stdout is the full answer and its exit code is the outcome. In a subagent, which cannot end its turn and be woken, run it in the foreground with --foreground (the ghx hook adds it, with the 10-minute Bash timeout): it returns within 9 minutes, and on exit 15 you re-run the identical command, which resumes from the saved state. The summary is never spilled: it is compacted to 16 KB, and --max-bytes and GHX_MAX_BYTES are ignored.
+Run `ghx ci wait <pr>` with the Bash tool and `run_in_background: true`. Then continue other work or end your turn. Do not poll, sleep, or use Monitor for CI. You will be re-invoked when it exits. Its stdout is the full answer and its exit code is the outcome. In a subagent, which cannot end its turn and be woken, run it in the foreground with --foreground (the ghx hook adds it, with the 10-minute Bash timeout): it returns within 9 minutes, and on exit 15 you re-run the identical command, which resumes from the saved state. The summary is never spilled: it is compacted to 16 KB, and --max-bytes and GHX_MAX_BYTES are ignored. ci.ignore does not apply to run:<id>, which names the run: its ignored jobs are waited on and counted (the result notes ignoredByConfig: true), so a failing advisory run gives red (exit 10). PR and branch targets, and the merge gate, keep ci.ignore.
 
 Flags:
 

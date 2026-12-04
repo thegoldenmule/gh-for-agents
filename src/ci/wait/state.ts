@@ -136,7 +136,8 @@ export type WaitState = Omit<z.infer<typeof WaitStateSchema>, 'machine' | 'polle
 
 /**
  * A short hash of the ci config keys the expected set is derived from (`ci.expected`, `ci.ignore`), so a
- * resumed wait knows whether its stored set still matches the config this process read.
+ * resumed wait knows whether its stored set still matches the config this process read. `ignore` is the
+ * rules the target applies: none for a run target, so its state saved while they still applied is re-derived.
  */
 export function ciConfigFingerprint(ci: {
   expected?: readonly unknown[] | undefined;

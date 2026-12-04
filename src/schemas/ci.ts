@@ -281,6 +281,11 @@ export const TargetSummary = z.object({
      */
     observed: z.boolean().optional(),
   }),
+  /** Absent unless true. The run was named explicitly, so its ignored checks count (counts.ignored stays 0). */
+  ignoredByConfig: z
+    .literal(true)
+    .optional()
+    .describe('run:<id> only: ci.ignore matches checks of this run; they were waited on and counted anyway'),
   diagnosis: z.object({ jobs: z.array(CompactDiagnosis).max(CI_CAPS.compactJobs), partial: z.boolean() }).nullable(),
   stalled: z.array(StalledCheck),
   /** Job ids. */
