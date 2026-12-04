@@ -295,6 +295,28 @@ and links `ghx` onto your `PATH`. `pnpm check` runs typecheck, lint and tests;
 `pnpm pack:test` packs and installs the package into a temp prefix. Releases:
 [RELEASING.md](RELEASING.md).
 
+After installing from a checkout, check startup from the working repository's
+normal shell, not the one you installed from:
+
+```sh
+command -v ghx   # the link in your --bin-dir
+ghx version      # runtime.version should be 24 or newer
+```
+
+The hook records the absolute path of the Node that ran the install, but the
+linked `ghx` runs `bin/ghx.js` with whichever `node` that shell's `PATH` finds.
+So the hook can work while `ghx` on `PATH` does not, and a passing `ghx doctor`
+in the installer's shell doesn't prove otherwise. If `ghx version` returns
+`ENV_NODE_UNSUPPORTED` (exit 4), the error names the Node it found. Run the
+checkout with an explicit Node 24 until you fix the shell:
+
+```sh
+/path/to/node24 /path/to/checkout/bin/ghx.js version
+```
+
+Then put Node 24 first on that shell's `PATH` (or make it your version
+manager's default) and rerun the check.
+
 `GHX_HOOK_LOG=<path>` and `GHX_LOG=<path>` turn on two local NDJSON logs, of what
 the hook decided and of each ghx call with the gh calls behind it, for measuring
 ghx against raw gh. Both are off by default and write only to the file you name.
