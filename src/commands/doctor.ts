@@ -496,7 +496,15 @@ export default defineCommand({
       } else if (!ghPresent) {
         for (const name of QUEUE_CHECKS) add(name, false, 'Not evaluated: gh is not available.', 'Fix gh first.');
       } else {
-        checks.push(...(await mergeQueueChecks(ctx.gh, resolved.repo)));
+        const queue = await mergeQueueChecks(ctx.gh, resolved.repo);
+        // The repository does not exist (or is invisible to this token): its config cannot be read either,
+        // so a config "missing" from it is no finding, and exit 2 (repo) must not lose to exit 3 (config).
+        if (queue.some((c) => c.name === 'repo' && !c.ok)) {
+          config = { status: 'skipped', source: null };
+          const at = checks.findIndex((c) => c.name === 'config');
+          if (at >= 0) checks.splice(at, 1);
+        }
+        checks.push(...queue);
       }
     }
 

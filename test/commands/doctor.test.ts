@@ -301,6 +301,25 @@ test('--merge-queue: a 404 on the repository is a repo error (exit 2); another f
   assert.deepEqual(apiPaths(forbidden), ['GET repos/octo/widgets']);
 });
 
+test('--merge-queue --repo with a mistyped repo outside a checkout: exit 2 with repo first, not 3 and ghx init', async () => {
+  const r = await runInProcess(['doctor', '--merge-queue', '--repo', 'octo/widgets'], {
+    proc: replayGh('doctor-merge-queue/repo-404'),
+    git: fakeGit({}),
+  });
+  assert.equal(r.exitCode, EXIT.USAGE, r.stdout);
+  const failed = r.json.checks.filter((c: { ok: boolean }) => !c.ok);
+  assert.equal(failed[0].name, 'repo', r.stdout);
+  assert.equal(failed[0].message, 'octo/widgets was not found, or this token cannot see it.');
+  // No config can be read from a repository that does not exist: skipped, with no "Run 'ghx init'".
+  assert.deepEqual(r.json.config, { status: 'skipped', source: null });
+  assert.equal(check(r, 'config'), undefined);
+  assert.doesNotMatch(r.stdout, /ghx init/);
+  assert.ok(
+    apiPaths(r).some((p) => p.includes('/contents/.github/ghx.json')),
+    'the config read was tried',
+  );
+});
+
 test('--merge-queue without a resolvable repo: a failed repo check, exit 2, no queue reads', async () => {
   const r = await runInProcess(['doctor', '--merge-queue'], { proc: replayGh('doctor-ok'), git: fakeGit({}) });
   assert.equal(r.exitCode, EXIT.USAGE, r.stdout);

@@ -13,6 +13,6 @@
   "stderr": "gh: Not Found (HTTP 404)\n",
   "meta": {
     "source": "synthetic",
-    "note": "doctor --merge-queue: the repository read is a 404 (a mistyped --repo)"
+    "note": "doctor --merge-queue: the repository read is a 404 (a mistyped --repo), and so is its remote config"
   }
 }
