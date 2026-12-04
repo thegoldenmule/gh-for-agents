@@ -3,15 +3,21 @@
 import { accessSync, constants } from 'node:fs';
 import { delimiter, isAbsolute, join } from 'node:path';
 import { z } from 'zod';
+import { fetchWorkflowFile, latestMergeGroupRun, listWorkflows } from '../ci/github.ts';
+import { defaultBranchOf } from '../ci/subject.ts';
+import { fetchRequiredSources } from '../ci/wait/fetch.ts';
+import { hasMergeGroupTrigger } from '../ci/workflow-triggers.ts';
 import type { ConfigSource } from '../config/load.ts';
 import { defineCommand } from '../core/command.ts';
+import { rethrowControlFlow } from '../core/control-flow.ts';
 import { GhxError, isGhxError } from '../core/errors.ts';
 import { ExitCode } from '../core/exit.ts';
-import { GhFailure } from '../gh/index.ts';
+import { type Gh, GhFailure } from '../gh/index.ts';
 import { type ResolvedRepo, resolveCwdRepo } from '../gh/repo.ts';
-import { DEFAULT_HOST, repoSlug } from '../gh/types.ts';
+import { DEFAULT_HOST, type RepoRef, repoSlug } from '../gh/types.ts';
 import { MIN_GH_VERSION, versionAtLeast } from '../gh/version.ts';
 import { hookWarnings, InstallReport, inspectInstall } from '../install/inspect.ts';
+import { mapLimit } from '../pr/status/batch.ts';
 
 const Check = z.object({ name: z.string(), ok: z.boolean(), message: z.string(), hint: z.string().nullable() });
 
@@ -79,23 +85,225 @@ function sourceJson(s: ConfigSource): Record<string, unknown> {
   return { kind: 'default' };
 }
 
+// ── Merge-queue preflight (--merge-queue) ─────────────────────────────────
+/** The names of the two preflight checks; a failed one maps to exit 9 (STATE). */
+const QUEUE_CHECKS = ['QUEUE_NO_REQUIRED_CHECKS', 'QUEUE_TRIGGER_MISSING'] as const;
+
+const ROLLOUT =
+  'Rollout order: make the required checks exist and run on merge_group first, then turn on the merge queue.';
+
+type CheckEntry = z.input<typeof Check>;
+
+/** Workflow files read at once by the trigger check. */
+const WORKFLOW_READS = 5;
+
+/** One workflow file's outcome in the trigger check; `skipped` once another file had the trigger. */
+type Read = { kind: 'triggered' | 'read' | 'missing' | 'skipped' } | { kind: 'unreadable'; reason: string };
+
+const errText = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+const plural = (n: number, one: string, many = `${one}s`): string => `${n} ${n === 1 ? one : many}`;
+
+/** QUEUE_NO_REQUIRED_CHECKS: the effective rules plus branch protection require at least one status check. */
+async function requiredChecksEntry(gh: Gh, repo: RepoRef, branch: string): Promise<CheckEntry> {
+  const name = QUEUE_CHECKS[0];
+  const hint =
+    `Require the status checks the queue must wait for on ${branch} (a ruleset's "Require status checks to pass", or branch protection), ` +
+    `and make sure each also runs on merge_group. With none required, the queue merges without waiting for CI. ${ROLLOUT}`;
+  let req: Awaited<ReturnType<typeof fetchRequiredSources>>;
+  try {
+    req = await fetchRequiredSources({ gh, repo, base: branch, requireComplete: true });
+  } catch (e) {
+    rethrowControlFlow(e);
+    return {
+      name,
+      ok: false,
+      message: `Could not evaluate the required status checks on ${branch}: reading its rules and branch protection failed: ${errText(e)}`,
+      hint: `Re-run with a token that can read the rules (GET rules/branches/${branch}) and the branch (GET branches/${branch}) of ${repoSlug(repo)}. ${ROLLOUT}`,
+    };
+  }
+  const { rules, branch: protection } = req.sources;
+  const all = [...new Set([...(rules ?? []), ...(protection ?? [])])];
+  const evidence = [
+    rules === null
+      ? `the rules for ${branch} could not be read (404)`
+      : `the rules for ${branch} require ${rules.length ? rules.join(', ') : 'none'}`,
+    protection === null
+      ? `the branch could not be read (404)`
+      : protection.length === 0 && req.branchChecksHidden
+        ? 'the branch is protected, but its required status checks are not in the reply (GitHub may hide them from a token without push access)'
+        : `branch protection requires ${protection.length ? protection.join(', ') : 'none'}`,
+  ].join('; ');
+  if (all.length > 0) {
+    return {
+      name,
+      ok: true,
+      message: `${branch} requires ${plural(all.length, 'status check')}: ${evidence}.`,
+      hint: null,
+    };
+  }
+  const unknown = rules === null || protection === null || req.branchChecksHidden === true;
+  return {
+    name,
+    ok: false,
+    message: `${unknown ? 'Could not confirm any' : 'No'} required status check on ${branch}: ${evidence}.`,
+    hint,
+  };
+}
+
+/** QUEUE_TRIGGER_MISSING: some active Actions workflow on the default branch has a `merge_group` trigger. */
+async function triggerEntry(gh: Gh, repo: RepoRef, branch: string): Promise<CheckEntry> {
+  const name = QUEUE_CHECKS[1];
+  const hint =
+    `Add merge_group to the on: of each workflow that produces a required check (for example on: {pull_request: {}, merge_group: {}}) ` +
+    `and merge it to ${branch}; without it the required checks never report on a merge group. ${ROLLOUT}`;
+  // The latest merge-group run is evidence either way; failing to read it never fails the check.
+  let latest: string;
+  try {
+    const run = await latestMergeGroupRun({ gh, repo });
+    latest = run
+      ? `latest merge_group run: ${run.html_url ?? `run ${run.id}`} (${run.conclusion ?? run.status ?? 'unknown'}, ${run.created_at})`
+      : 'no merge_group run yet';
+  } catch (e) {
+    rethrowControlFlow(e);
+    latest = `the latest merge_group run could not be read: ${errText(e)}`;
+  }
+  let listed: Awaited<ReturnType<typeof listWorkflows>>;
+  try {
+    listed = await listWorkflows({ gh, repo });
+  } catch (e) {
+    rethrowControlFlow(e);
+    return {
+      name,
+      ok: false,
+      message: `Could not evaluate the merge_group trigger: listing the Actions workflows failed: ${errText(e)}; ${latest}.`,
+      hint: `Re-run with a token that can read Actions (actions:read) and contents (contents:read). ${ROLLOUT}`,
+    };
+  }
+  const files = listed.workflows.filter((w) => w.path.startsWith('.github/workflows/'));
+  const active = files.filter((w) => w.state === 'active');
+  // Read a few files at a time, and start no new read once one has the trigger: a pass needs only one,
+  // while a miss needs them all. Reads start in list order, so the first file with the trigger is always
+  // read, and naming only it keeps the message the same however the reads interleave.
+  let found = false;
+  const results = await mapLimit(active, WORKFLOW_READS, async (w): Promise<Read> => {
+    if (found) return { kind: 'skipped' };
+    try {
+      const file = await fetchWorkflowFile({ gh, repo, path: w.path, ref: branch });
+      if (file.status !== 'ok')
+        return file.status === 'missing' ? { kind: 'missing' } : { kind: 'unreadable', reason: file.reason };
+      const has = hasMergeGroupTrigger(file.text);
+      if (has) found = true;
+      return { kind: has ? 'triggered' : 'read' };
+    } catch (e) {
+      rethrowControlFlow(e);
+      return { kind: 'unreadable', reason: errText(e) };
+    }
+  });
+  const pathsOf = (kind: Read['kind']) => active.filter((_, i) => results[i]?.kind === kind).map((w) => w.path);
+  const first = pathsOf('triggered')[0];
+  if (first !== undefined) {
+    return { name, ok: true, message: `merge_group triggers ${first} on ${branch}; ${latest}.`, hint: null };
+  }
+  const read = pathsOf('read');
+  const gone = pathsOf('missing');
+  const unreadable = active.flatMap((w, i) => {
+    const r = results[i];
+    return r?.kind === 'unreadable' ? [`${w.path} (${r.reason})`] : [];
+  });
+  const skipped = files.length - active.length;
+  const evidence = [
+    `${plural(read.length, 'active workflow file')} read on ${branch}${read.length ? ` (${read.join(', ')})` : ''}, none with a merge_group trigger`,
+    ...(gone.length ? [`not on ${branch}: ${gone.join(', ')}`] : []),
+    ...(skipped ? [`${plural(skipped, 'disabled workflow')} not read`] : []),
+    ...(listed.truncated ? ['the workflow list was truncated at 300'] : []),
+    latest,
+  ].join('; ');
+  if (unreadable.length > 0) {
+    return {
+      name,
+      ok: false,
+      message: `Could not evaluate the merge_group trigger: ${plural(unreadable.length, 'workflow file')} could not be read: ${unreadable.join(', ')}; ${evidence}.`,
+      hint: `Reading workflow files needs contents:read; re-run with a token that has it. ${ROLLOUT}`,
+    };
+  }
+  return {
+    name,
+    ok: false,
+    message:
+      files.length === 0
+        ? `No Actions workflow in ${repoSlug(repo)}, so nothing runs on merge_group; ${latest}.`
+        : `No active Actions workflow on ${branch} has a merge_group trigger: ${evidence}.`,
+    hint,
+  };
+}
+
+/** Both preflight checks for the repo's default branch. Every read is caught: doctor reports, it does not crash. */
+async function mergeQueueChecks(gh: Gh, repo: RepoRef): Promise<CheckEntry[]> {
+  let branch: string;
+  try {
+    branch = await defaultBranchOf(gh, repo);
+  } catch (e) {
+    rethrowControlFlow(e);
+    const slug = repoSlug(repo);
+    const message = `Not evaluated: the default branch of ${slug} could not be read: ${errText(e)}`;
+    const queue = QUEUE_CHECKS.map((name) => ({ name, ok: false, message, hint: `Check access to ${slug}.` }));
+    // A 404 is a repository that does not exist or this token cannot see (a mistyped --repo): the repo
+    // check fails too, so the exit is 2 like doctor's other repo errors, not 9.
+    if (e instanceof GhFailure && e.failure.code === 'GH_NOT_FOUND') {
+      return [
+        {
+          name: 'repo',
+          ok: false,
+          message: `${slug} was not found, or this token cannot see it.`,
+          hint: 'Check --repo owner/name (or the git remote), and that gh is logged in to an account with access.',
+        },
+        ...queue,
+      ];
+    }
+    return queue;
+  }
+  return [await requiredChecksEntry(gh, repo, branch), await triggerEntry(gh, repo, branch)];
+}
+
 export default defineCommand({
   name: ['doctor'],
   summary: 'Check the setup: gh version and features, auth, git, the target repo and its config.',
+  description:
+    "--merge-queue adds a read-only preflight of the repository's default branch for a merge queue, runnable before the queue is turned on: " +
+    'QUEUE_NO_REQUIRED_CHECKS fails when its effective rules and branch protection require no status check, and QUEUE_TRIGGER_MISSING when no active ' +
+    'Actions workflow on it has a merge_group trigger (the latest merge_group run is linked when there is one). ' +
+    'Rollout order: make the required checks exist and run on merge_group first, then turn on the queue. ' +
+    'A failed preflight exits 9, unless an env (4), config (3) or repo (2) exit applies first.',
   kind: 'read',
   needs: { repo: 'optional', config: 'optional' },
-  input: z.strictObject({}),
+  input: z.strictObject({
+    mergeQueue: z
+      .boolean()
+      .default(false)
+      .describe(
+        'Also preflight the default branch for a merge queue: required status checks and a merge_group workflow trigger. Put both in place before turning the queue on',
+      ),
+  }),
   output: Output,
   brief: ['ok', 'checks', 'config.status'],
-  examples: [{ argv: 'ghx doctor' }, { argv: 'ghx doctor --repo owner/name' }],
+  examples: [
+    { argv: 'ghx doctor' },
+    { argv: 'ghx doctor --repo owner/name' },
+    {
+      argv: 'ghx doctor --merge-queue',
+      note: 'Before turning on a merge queue: required checks and a merge_group trigger',
+    },
+  ],
   exitCode: (o) => {
     if (!o.gh.ok || !o.auth.ok || !o.git.ok) return ExitCode.ENV;
     if (o.config.status === 'invalid' || o.config.status === 'missing') return ExitCode.CONFIG;
     // An unresolvable repo (e.g. two remotes and no gh default) is fixed by passing --repo.
     if (o.checks.some((c) => c.name === 'repo' && !c.ok)) return ExitCode.USAGE;
+    // The repository is not ready for a merge queue: a state to change on GitHub, not a ghx bug.
+    if (o.checks.some((c) => (QUEUE_CHECKS as readonly string[]).includes(c.name) && !c.ok)) return ExitCode.STATE;
     return o.ok ? ExitCode.OK : ExitCode.INTERNAL;
   },
-  async run(_input, ctx) {
+  async run(input, ctx) {
     const checks: z.input<typeof Check>[] = [];
     const add = (name: string, ok: boolean, message: string, hint: string | null = null) =>
       checks.push({ name, ok, message, hint });
@@ -271,6 +479,32 @@ export default defineCommand({
         } else {
           throw e;
         }
+      }
+    }
+
+    // Merge-queue preflight of the default branch (read-only), after the normal checks.
+    if (input.mergeQueue) {
+      if (!resolved) {
+        if (!checks.some((c) => c.name === 'repo' && !c.ok)) {
+          add(
+            'repo',
+            false,
+            '--merge-queue needs a repository, and none was resolved from the cwd.',
+            'Pass --repo owner/name, or run it in a checkout of the repository.',
+          );
+        }
+      } else if (!ghPresent) {
+        for (const name of QUEUE_CHECKS) add(name, false, 'Not evaluated: gh is not available.', 'Fix gh first.');
+      } else {
+        const queue = await mergeQueueChecks(ctx.gh, resolved.repo);
+        // The repository does not exist (or is invisible to this token): its config cannot be read either,
+        // so a config "missing" from it is no finding, and exit 2 (repo) must not lose to exit 3 (config).
+        if (queue.some((c) => c.name === 'repo' && !c.ok)) {
+          config = { status: 'skipped', source: null };
+          const at = checks.findIndex((c) => c.name === 'config');
+          if (at >= 0) checks.splice(at, 1);
+        }
+        checks.push(...queue);
       }
     }
 

@@ -21,6 +21,7 @@ test('required sources: ruleset and branch summary unioned; …/protection is ne
   assert.deepEqual(r.sources.rules, ['build (ubuntu-latest)', 'lint', 'security/scan']);
   assert.deepEqual(r.sources.branch, ['build (ubuntu-latest)', 'test']);
   assert.equal(r.baseHeadSha, 'c'.repeat(40));
+  assert.equal(r.branchChecksHidden, false);
   assert.deepEqual(env.warnings, []);
   env.fake.expectNoCall(has('/protection'));
   env.fake.expectNoMutations();
@@ -32,10 +33,34 @@ test('required sources: a 404 on rules warns REQUIRED_CHECKS_UNKNOWN and is not 
   env.fake.on(has('repos/o/r/branches/main'), ok({ commit: { sha: HEAD }, protected: false }));
   const r = await fetchRequiredSources({ gh: env.gh, repo, base: 'main', warn: env.warn });
   assert.deepEqual(r.sources, { rules: null, branch: [] });
+  assert.equal(r.branchChecksHidden, false);
   assert.deepEqual(
     env.warnings.map((w) => w.code),
     ['REQUIRED_CHECKS_UNKNOWN'],
   );
+});
+
+test('required sources: a protected branch without required_status_checks has hidden checks; an empty one does not', async () => {
+  const hidden = ciEnv();
+  hidden.fake.on(has('rules/branches/main'), ok([]));
+  hidden.fake.on(
+    has('repos/o/r/branches/main'),
+    ok({ commit: { sha: HEAD }, protected: true, protection: { enabled: true } }),
+  );
+  const h = await fetchRequiredSources({ gh: hidden.gh, repo, base: 'main' });
+  assert.deepEqual(h.sources.branch, []);
+  assert.equal(h.branchChecksHidden, true);
+  const empty = ciEnv();
+  empty.fake.on(has('rules/branches/main'), ok([]));
+  empty.fake.on(
+    has('repos/o/r/branches/main'),
+    ok({
+      commit: { sha: HEAD },
+      protected: true,
+      protection: { enabled: true, required_status_checks: { enforcement_level: 'off', contexts: [], checks: [] } },
+    }),
+  );
+  assert.equal((await fetchRequiredSources({ gh: empty.gh, repo, base: 'main' })).branchChecksHidden, false);
 });
 
 test('branch paths keep slashes and encode the rest', () => {

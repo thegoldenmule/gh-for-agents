@@ -192,6 +192,15 @@ and position in the queue. When `merge.queue.required` and
 `merge.allowedMethods` has `merge.queue.method`, `merge.ready` previews landing
 with it.
 
+Before turning a queue on, run `ghx doctor --merge-queue`. This read-only
+preflight of the default branch fails `QUEUE_NO_REQUIRED_CHECKS` when the
+rules and branch protection require no status check, and
+`QUEUE_TRIGGER_MISSING` when no Actions workflow there has a `merge_group`
+trigger. Either failure exits 9, unless one of doctor's own problems
+applies first: gh or auth (exit 4), the config (exit 3), or a repository
+it can't resolve or find (exit 2). Make the required checks exist and run
+on `merge_group` first, then turn on the queue.
+
 ### Ticket titles and defect references
 
 Repositories using tracker keys can select ticket titles in `.github/ghx.json`:

@@ -1,7 +1,7 @@
 // REST shapes for the Actions endpoints the CI core reads (jobs, runs, attempts). Parsed with z.object
 // (unknown keys stripped); enum-like fields stay strings so a new GitHub value is never a parse error.
 import { z } from 'zod';
-import type { ApiCallOptions, Gh } from '../gh/index.ts';
+import { type ApiCallOptions, type Gh, GhFailure } from '../gh/index.ts';
 import type { RepoRef } from '../gh/types.ts';
 
 export const ActionsStep = z.object({
@@ -163,4 +163,90 @@ export async function countWorkflows(o: { gh: Gh; repo: RepoRef }): Promise<numb
   );
   if (r.notModified) throw new Error('unreachable: unconditional request returned 304');
   return r.data.total_count;
+}
+
+// ── Merge-queue preflight (ghx doctor --merge-queue) ──────────────────────
+export const ActionsWorkflow = z.object({
+  id: z.number().int(),
+  name: z.string(),
+  /** `.github/workflows/<file>`, or `dynamic/…` for a workflow GitHub generates (CodeQL, Dependabot). */
+  path: z.string(),
+  /** `active`, `disabled_manually`, `disabled_inactivity`, … */
+  state: z.string(),
+});
+export type ActionsWorkflow = z.infer<typeof ActionsWorkflow>;
+
+const WorkflowList = z.object({ workflows: z.array(ActionsWorkflow) });
+
+/** GET repos/{o}/{r}/actions/workflows: the repo's workflows with paths and states. Bounded to 3 pages. */
+export async function listWorkflows(o: {
+  gh: Gh;
+  repo: RepoRef;
+}): Promise<{ workflows: ActionsWorkflow[]; truncated: boolean }> {
+  const r = await o.gh.api(
+    { path: 'repos/{owner}/{repo}/actions/workflows', repo: o.repo, paginate: { maxPages: 3, itemsKey: 'workflows' } },
+    WorkflowList,
+  );
+  if (r.notModified) throw new Error('unreachable: unconditional request returned 304');
+  return { workflows: r.data.workflows, truncated: r.truncated };
+}
+
+const FileContents = z.object({
+  encoding: z.string().nullish(),
+  content: z.string().nullish(),
+  size: z.number().nullish(),
+});
+
+/** A workflow file read: its text, absent at the ref (404), or present but without readable content. */
+export type WorkflowFile =
+  | { status: 'ok'; text: string }
+  | { status: 'missing' }
+  | { status: 'unreadable'; reason: string };
+
+/**
+ * A workflow file at a ref (`GET contents/<path>?ref=<ref>`; needs contents:read). A 404 is `missing`;
+ * a file over 1 MB (GitHub sends `encoding: "none"` and no content) or any other non-base64 reply is
+ * `unreadable`. Every other failure propagates.
+ */
+export async function fetchWorkflowFile(o: {
+  gh: Gh;
+  repo: RepoRef;
+  path: string;
+  ref: string;
+}): Promise<WorkflowFile> {
+  try {
+    const r = await o.gh.api(
+      {
+        path: `repos/{owner}/{repo}/contents/${o.path.split('/').map(encodeURIComponent).join('/')}`,
+        repo: o.repo,
+        fields: { ref: o.ref },
+      },
+      FileContents,
+    );
+    if (r.notModified) throw new Error('unreachable: unconditional request returned 304');
+    const { encoding, content, size } = r.data;
+    if (encoding === 'base64' && typeof content === 'string') {
+      return { status: 'ok', text: Buffer.from(content, 'base64').toString('utf8') };
+    }
+    return {
+      status: 'unreadable',
+      reason:
+        encoding === 'none'
+          ? `too large for the contents API${typeof size === 'number' ? ` (${size} bytes)` : ''}`
+          : `no base64 content (encoding ${encoding ?? 'missing'})`,
+    };
+  } catch (e) {
+    if (e instanceof GhFailure && e.failure.code === 'GH_NOT_FOUND') return { status: 'missing' };
+    throw e;
+  }
+}
+
+/** GET repos/{o}/{r}/actions/runs?event=merge_group&per_page=1: the newest merge-group run, or null. */
+export async function latestMergeGroupRun(o: { gh: Gh; repo: RepoRef }): Promise<ActionsRun | null> {
+  const r = await o.gh.api(
+    { path: 'repos/{owner}/{repo}/actions/runs', repo: o.repo, fields: { event: 'merge_group', per_page: 1 } },
+    RunsPage,
+  );
+  if (r.notModified) throw new Error('unreachable: unconditional request returned 304');
+  return r.data.workflow_runs[0] ?? null;
 }

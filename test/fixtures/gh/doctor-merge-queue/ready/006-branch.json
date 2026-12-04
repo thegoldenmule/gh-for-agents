@@ -1,0 +1,18 @@
+{
+  "argv": [
+    "api",
+    "--include",
+    "-X",
+    "GET",
+    "--hostname",
+    "github.com",
+    "repos/octo/widgets/branches/main"
+  ],
+  "exitCode": 0,
+  "stdout": "HTTP/2.0 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nX-Ratelimit-Limit: 5000\r\nX-Ratelimit-Remaining: 4990\r\nX-Ratelimit-Reset: 1792670400\r\nX-Ratelimit-Resource: core\r\nX-Ratelimit-Used: 10\r\n\r\n{\"name\":\"main\",\"commit\":{\"sha\":\"cccccccccccccccccccccccccccccccccccccccc\"},\"protected\":true,\"protection\":{\"enabled\":true,\"required_status_checks\":{\"enforcement_level\":\"everyone\",\"contexts\":[\"build\"],\"checks\":[{\"context\":\"build\",\"app_id\":15368}]}},\"protection_url\":\"https://api.github.com/repos/octo/widgets/branches/main/protection\"}",
+  "stderr": "",
+  "meta": {
+    "source": "synthetic",
+    "note": "doctor --merge-queue: required checks in a ruleset and branch protection, a flow-sequence merge_group trigger, a latest merge-group run"
+  }
+}
