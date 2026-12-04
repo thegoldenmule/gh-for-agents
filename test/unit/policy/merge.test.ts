@@ -683,6 +683,81 @@ test("METHOD_NOT_ALLOWED: the queue decides the method, so a request for another
   assert.match(String(squash.plan.blockers[0]?.details?.hint), /pass --method rebase and ask the user to allow it/);
 });
 
+test('previewQueueMethod (pr status): an allowed queue method counts as the request; merge and the gates still need --method', () => {
+  // Only the missing explicit --method is waived: the plan and merge.method name the queue's method.
+  for (const s of [queued(), queued({ state: 'AWAITING_CHECKS', position: 1 })]) {
+    const e = evaluate({ config: rebase, previewQueueMethod: true, snapshot: s });
+    assert.equal(e.ready, true);
+    assert.deepEqual(e.plan.blockers, []);
+    assert.equal(e.plan.method, 'rebase');
+    assert.equal(
+      e.plan.checks.find((c) => c.code === 'METHOD_NOT_ALLOWED')?.message,
+      "method rebase, the merge queue's",
+    );
+    assert.equal(mergeStateOf(snapshot(s), e).method, 'rebase');
+  }
+  // Without the flag (pr merge, pr land, pr check) the explicit --method is still required, even when the
+  // queue's method is merge.method itself.
+  const rebaseDefault = config({ merge: { method: 'rebase', allowedMethods: ['merge', 'rebase'] } });
+  for (const scope of [undefined, 'repository-gate'] as const) {
+    const e = evaluate({ config: rebaseDefault, snapshot: queued(), ...(scope ? { scope } : {}) });
+    assert.deepEqual(
+      e.plan.blockers.map((b) => b.code),
+      ['METHOD_NOT_ALLOWED'],
+      scope ?? 'full',
+    );
+    assert.match(e.plan.blockers[0]?.message ?? '', /rebase needs an explicit --method rebase/, scope ?? 'full');
+  }
+  // A queue that is not required is not the merge path: no preview, the default method needs --method.
+  const optional = evaluate({
+    config: rebaseDefault,
+    previewQueueMethod: true,
+    snapshot: { ...queued(), mergeQueue: { ...QUEUE, required: false, entry: null } },
+  });
+  assert.deepEqual(
+    optional.plan.blockers.map((b) => b.code),
+    ['METHOD_NOT_ALLOWED'],
+  );
+  assert.match(optional.plan.blockers[0]?.message ?? '', /rebase needs an explicit --method rebase/);
+  // A merge queue that merges with merge is previewed too, over a squash default.
+  const mergeQueue = evaluate({
+    config: config({ merge: { method: 'squash', allowedMethods: ['merge', 'squash'] } }),
+    previewQueueMethod: true,
+    snapshot: { ...queued(), mergeQueue: { ...QUEUE, method: 'merge', entry: null } },
+  });
+  assert.equal(mergeQueue.ready, true);
+  assert.equal(mergeQueue.plan.method, 'merge');
+  // A queue method outside merge.allowedMethods is not previewed: the default method is refused as before.
+  const notAllowed = evaluate({ previewQueueMethod: true, snapshot: queued() });
+  assert.equal(notAllowed.plan.method, 'merge');
+  assert.match(notAllowed.plan.blockers[0]?.message ?? '', /the merge queue for main merges with rebase/);
+  assert.match(String(notAllowed.plan.blockers[0]?.details?.hint), /ask the user to allow it in merge\.allowedMethods/);
+  // An explicit request still wins, and is refused when it is not the queue's.
+  const other = evaluate({
+    config: config({ merge: { method: 'merge', allowedMethods: ['merge', 'rebase', 'squash'] } }),
+    previewQueueMethod: true,
+    request: { method: 'squash' },
+    snapshot: queued(),
+  });
+  assert.equal(other.plan.method, 'squash');
+  assert.deepEqual(
+    other.plan.blockers.map((b) => b.code),
+    ['METHOD_NOT_ALLOWED'],
+  );
+  // An unreported queue method or no required queue: nothing to preview, so the default method applies.
+  const unknown = evaluate({
+    config: config({ merge: { method: 'rebase', allowedMethods: ['merge', 'rebase'] } }),
+    previewQueueMethod: true,
+    snapshot: { ...queued(), mergeQueue: { ...QUEUE, method: null, entry: null } },
+  });
+  assert.match(unknown.plan.blockers[0]?.message ?? '', /rebase needs an explicit --method rebase/);
+  const direct = evaluate({
+    config: config({ merge: { method: 'rebase', allowedMethods: ['merge', 'rebase'] } }),
+    previewQueueMethod: true,
+  });
+  assert.match(direct.plan.blockers[0]?.message ?? '', /rebase needs an explicit --method rebase/);
+});
+
 test("a merge queue: the repo's merge buttons do not apply, and an unreported queue method cannot be checked", () => {
   const off = { ...snapshot().repoSettings, rebaseMergeAllowed: false };
   const viaQueue = evaluate({
