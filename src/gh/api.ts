@@ -24,6 +24,12 @@ export interface ApiRequest {
   paginate?: { maxPages: number; perPage?: number; itemsKey?: string };
   /** Stream the raw body to this file (logs). */
   toFile?: string;
+  /**
+   * Pass `--allow-escape-sequences`: gh 2.97.0+ otherwise refuses a raw body carrying terminal escapes
+   * (exit 1 after a 200, no body). Only for job logs, which are normalized before anything reads them,
+   * and only on a gh that knows the flag (MIN_GH_ALLOW_ESCAPE_SEQUENCES).
+   */
+  allowEscapeSequences?: boolean;
 }
 
 export interface ParsedResponse {
@@ -116,6 +122,7 @@ function withQuery(path: string, q: Record<string, string | number | boolean>): 
 export function buildApiArgs(req: ApiRequest, endpoint?: string): { args: string[]; stdin?: string } {
   const method = req.method ?? 'GET';
   const args = ['api', '--include', '-X', method];
+  if (req.allowEscapeSequences) args.push('--allow-escape-sequences');
   // Always explicit: an inherited GH_HOST must never redirect a github.com target (gh honours GH_HOST
   // over its default host). Repo-less calls (rate_limit) keep gh's own host resolution, i.e. GH_HOST.
   if (req.repo) args.push('--hostname', req.repo.host);
