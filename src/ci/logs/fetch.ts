@@ -12,7 +12,10 @@
 //
 // gh 2.97.0+ refuses a raw body carrying terminal escape sequences (exit 1, no body), and job logs
 // carry ANSI colour. On a gh that knows it, the fetch passes --allow-escape-sequences; the escapes are
-// stripped before the log is read. An unknown or older gh version gets the plain call (fail closed).
+// stripped before the log is read. An unknown or older gh version gets the plain call (fail closed),
+// and if that gh refuses it (a dev or source build, or a failed version probe) the refusal shows it
+// knows the flag, so the fetch is retried once with it. A refusal that still escapes is reworded so it
+// does not read as advice to the caller to pass the flag.
 //
 // A raw log over LOG_CAP_BYTES (8 MB, 02 §11.4/§12) keeps only its tail, because failures are at the
 // end; the result then carries the warning LOG_TRUNCATED.
@@ -66,12 +69,19 @@ export function jobLogsPath(jobId: number): string {
 export async function fetchJobLog(o: FetchJobLogOptions): Promise<JobLogResult> {
   const raw = await o.artifacts.pathFor('logs', `job-${o.jobId}.raw`, o.repo);
   const path = await o.artifacts.pathFor('logs', `job-${o.jobId}.log`, o.repo);
-  const allowEscapeSequences = await ghAllowsEscapeSequences(o.gh);
-  try {
-    await o.gh.apiText(
+  const download = (allowEscapeSequences: boolean) =>
+    o.gh.apiText(
       { path: jobLogsPath(o.jobId), repo: o.repo, toFile: raw, allowEscapeSequences },
       { notFound: 'RUN_NOT_FOUND', ...(o.timeoutMs !== undefined ? { timeoutMs: o.timeoutMs } : {}) },
     );
+  const allowed = await ghAllowsEscapeSequences(o.gh);
+  try {
+    try {
+      await download(allowed);
+    } catch (e) {
+      if (allowed || !isEscapeRefusal(e)) throw e;
+      await download(true);
+    }
   } catch (e) {
     rmSync(raw, { force: true });
     if (e instanceof GhFailure && e.failure.code === 'GH_LOGS_NOT_READY') {
@@ -92,6 +102,7 @@ export async function fetchJobLog(o: FetchJobLogOptions): Promise<JobLogResult> 
         },
       };
     }
+    if (isEscapeRefusal(e)) throw escapeRefusal(e, o.jobId);
     throw e;
   }
   const seg = createSegmenter();
@@ -132,6 +143,26 @@ async function ghAllowsEscapeSequences(gh: Gh): Promise<boolean> {
     rethrowControlFlow(e);
     return false;
   }
+}
+
+/** gh 2.97.0+'s refusal of a raw body with terminal escape sequences (stderr names the flag). */
+function isEscapeRefusal(e: unknown): e is GhFailure {
+  if (!(e instanceof GhFailure)) return false;
+  const stderr = `${e.result?.stderr ?? ''}\n${String(e.details?.stderrTail ?? '')}\n${e.message}`;
+  return /terminal escape sequences|--allow-escape-sequences/.test(stderr);
+}
+
+/** The refusal without gh's "pass --allow-escape-sequences" advice, which is not the caller's to follow. */
+function escapeRefusal(e: GhFailure, jobId: number): GhFailure {
+  const details = Object.fromEntries(Object.entries(e.details ?? {}).filter(([k]) => k !== 'stderrTail'));
+  return new GhFailure(
+    e.failure,
+    e.code,
+    `gh refused to output the log for job ${jobId} because it contains terminal escape sequences.`,
+    details,
+    undefined,
+    e.hint,
+  );
 }
 
 function mb(bytes: number): string {
