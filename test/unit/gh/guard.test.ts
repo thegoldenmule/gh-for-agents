@@ -34,6 +34,17 @@ const READS: string[][] = [
   ['api', '--header=Accept: x', '--jq=.title', 'repos/o/r'],
   ['api', '--paginate', '--slurp', 'repos/o/r/pulls'],
   ['api', '--hostname', 'github.com', 'repos/o/r'],
+  // Job-log capture on gh 2.97.0+: the flag only changes how gh prints a raw body.
+  [
+    'api',
+    '--include',
+    '-X',
+    'GET',
+    '--allow-escape-sequences',
+    '--hostname',
+    'github.com',
+    'repos/o/r/actions/jobs/1/logs',
+  ],
   ['api', 'graphql', '-fquery={ viewer { login } }'],
   ['api', 'graphql', '--raw-field=query={ viewer { login } }'],
   ['api', 'graphql', '-F', 'query={ viewer { login } }', '-F', 'n=1'],
@@ -71,6 +82,10 @@ const WRITES: string[][] = [
   ['api', '-X=POST', 'repos/o/r/issues'],
   ['api', '-iXPOST', 'repos/o/r/issues'],
   ['api', '--method=DELETE', 'repos/o/r/git/refs/heads/x'],
+  // --allow-escape-sequences is a boolean: it never makes a write a read, and a value makes the parse ambiguous.
+  ['api', '--allow-escape-sequences', '-X', 'POST', 'repos/o/r/issues'],
+  ['api', '--allow-escape-sequences', 'repos/o/r/issues', '-f', 'title=x'],
+  ['api', '--allow-escape-sequences=true', 'repos/o/r'],
   ['api', 'repos/o/r/pulls', '--input=body.json'],
   // GraphQL: --input in any form, @file queries, and a mutation anywhere in the document.
   ['api', 'graphql', '--input=m.json'],

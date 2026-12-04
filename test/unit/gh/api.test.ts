@@ -93,6 +93,26 @@ test('buildApiArgs: GET fields become a query string, so the call stays a read',
   assert.equal(isMutating(args), false);
 });
 
+test('buildApiArgs: allowEscapeSequences adds --allow-escape-sequences, and the call stays a read', () => {
+  const { args } = buildApiArgs({ path: 'repos/{owner}/{repo}/actions/jobs/1/logs', repo, allowEscapeSequences: true });
+  assert.deepEqual(args, [
+    'api',
+    '--include',
+    '-X',
+    'GET',
+    '--allow-escape-sequences',
+    '--hostname',
+    'github.com',
+    'repos/o/r/actions/jobs/1/logs',
+  ]);
+  assert.equal(isMutating(args), false);
+  assert.ok(
+    !buildApiArgs({ path: 'repos/o/r/actions/jobs/1/logs', allowEscapeSequences: false }).args.includes(
+      '--allow-escape-sequences',
+    ),
+  );
+});
+
 test('buildApiArgs: hostname, sorted headers, body on stdin for writes', () => {
   const ghe = { host: 'ghe.example.com', owner: 'o', name: 'r' };
   const { args, stdin } = buildApiArgs({
@@ -296,4 +316,25 @@ test('apiText(toFile): 410 is logs-gone, not transient', async () => {
     return true;
   });
   assert.equal(fake.calls.length, 1);
+});
+
+test('apiText(toFile): a 200 that gh exits 1 on is GH_FAILED, not an empty log, and leaves no file', async () => {
+  // gh 2.97.0+ without --allow-escape-sequences: the headers are written, then the body is refused.
+  const { fake, gh } = setup();
+  const file = join(tmp, 'job-4.log');
+  const stderr = 'the response contains terminal escape sequences; pass --allow-escape-sequences to output it anyway\n';
+  fake.on({ cmd: 'gh' }, (req) => {
+    writeFileSync(req.stdoutFile as string, resp('HTTP/1.1 200 OK', { Server: 'Windows-Azure-Blob/1.0' }, '', true));
+    return { exitCode: 1, stderr };
+  });
+  await assert.rejects(gh.apiText({ path: 'repos/o/r/actions/jobs/4/logs', toFile: file }), (e) => {
+    assert.ok(e instanceof GhFailure);
+    assert.ok(isGhxError(e, 'GH_FAILED'));
+    assert.equal(e.failure.code, 'GH_FAILED');
+    assert.equal(e.failure.status, 200);
+    assert.match(e.message, /terminal escape sequences/);
+    return true;
+  });
+  assert.equal(existsSync(file), false);
+  assert.equal(fake.calls.length, 1, 'not retried');
 });
