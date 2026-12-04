@@ -67,7 +67,10 @@ export default defineStreamCommand({
     `${PROTOCOL} In a subagent, which cannot end its turn and be woken, run it in the foreground with ` +
     '--foreground (the ghx hook adds it, with the 10-minute Bash timeout): it returns within 9 minutes, and on ' +
     'exit 15 you re-run the identical command, which resumes from the saved state. The summary is never ' +
-    'spilled: it is compacted to 16 KB, and --max-bytes and GHX_MAX_BYTES are ignored.',
+    'spilled: it is compacted to 16 KB, and --max-bytes and GHX_MAX_BYTES are ignored. ci.ignore does not ' +
+    'apply to run:<id>, which names the run: its ignored jobs are waited on and counted (the result notes ' +
+    'ignoredByConfig: true), so a failing advisory run gives red (exit 10). PR and branch targets, and ' +
+    'the merge gate, keep ci.ignore.',
   kind: 'read',
   input: Input,
   positionals: ['targets'],
@@ -87,6 +90,7 @@ export default defineStreamCommand({
     'ci.counts',
     'ci.failing.name',
     'ci.expectedMissing',
+    'ignoredByConfig',
     'diagnosis.jobs.job',
     'diagnosis.jobs.step',
     'diagnosis.jobs.firstError',

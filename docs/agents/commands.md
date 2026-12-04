@@ -39,7 +39,7 @@ Rerun failed jobs of completed runs on the PR head, or of one run (--flaky: only
 
 write, single document, timeout 2m (max 5m).
 
-Reruns the failed jobs of completed Actions runs for the current PR head, or of one run (run:<id>, for CI without a PR, such as main). The run id pins a run target to its commit; --expect-head checks it. Runs still in progress are skipped (RUN_IN_PROGRESS) and runs at ci.maxRerunAttempts (RERUN_LIMIT, default 3). --job reruns matching jobs; --flaky only jobs with flake evidence (NO_FLAKY_CANDIDATES if none), never widening to a real failure: one job per run at a time, the rest DEFERRED until that run completes. A run GitHub rejected before any job ran is never rerun (WORKFLOW_INVALID): fix the file and push. A rerun reuses the original merge ref: after a base change, use ghx ci retrigger.
+Reruns the failed jobs of completed Actions runs for the current PR head, or of one run (run:<id>, for CI without a PR, such as main). The run id pins a run target to its commit; --expect-head checks it. Runs still in progress are skipped (RUN_IN_PROGRESS) and runs at ci.maxRerunAttempts (RERUN_LIMIT, default 3). --job reruns matching jobs; --flaky only jobs with flake evidence (NO_FLAKY_CANDIDATES if none), never widening to a real failure: one job per run at a time, the rest DEFERRED until that run completes. A run GitHub rejected before any job ran is never rerun (WORKFLOW_INVALID): fix the file and push. A rerun reuses the original merge ref: after a base change, use ghx ci retrigger. ci.ignore does not apply to run:<id>, which names the run: its ignored failed jobs are rerun too (as ghx ci wait run:<id> waits on them).
 
 Flags:
 
@@ -100,7 +100,7 @@ Wait for CI on a PR, branch or run; one JSON summary, exit code = outcome (run i
 
 read, stream, no deadline.
 
-Run `ghx ci wait <pr>` with the Bash tool and `run_in_background: true`. Then continue other work or end your turn. Do not poll, sleep, or use Monitor for CI. You will be re-invoked when it exits. Its stdout is the full answer and its exit code is the outcome. In a subagent, which cannot end its turn and be woken, run it in the foreground with --foreground (the ghx hook adds it, with the 10-minute Bash timeout): it returns within 9 minutes, and on exit 15 you re-run the identical command, which resumes from the saved state. The summary is never spilled: it is compacted to 16 KB, and --max-bytes and GHX_MAX_BYTES are ignored.
+Run `ghx ci wait <pr>` with the Bash tool and `run_in_background: true`. Then continue other work or end your turn. Do not poll, sleep, or use Monitor for CI. You will be re-invoked when it exits. Its stdout is the full answer and its exit code is the outcome. In a subagent, which cannot end its turn and be woken, run it in the foreground with --foreground (the ghx hook adds it, with the 10-minute Bash timeout): it returns within 9 minutes, and on exit 15 you re-run the identical command, which resumes from the saved state. The summary is never spilled: it is compacted to 16 KB, and --max-bytes and GHX_MAX_BYTES are ignored. ci.ignore does not apply to run:<id>, which names the run: its ignored jobs are waited on and counted (the result notes ignoredByConfig: true), so a failing advisory run gives red (exit 10). PR and branch targets, and the merge gate, keep ci.ignore.
 
 Flags:
 
@@ -139,7 +139,7 @@ Why CI is red: failing jobs, step, tests, errors, log path, shared-with-main and
 
 read, single document, timeout 2m (max 5m).
 
-Diagnoses the failing checks on a PR head, one workflow run (run:<id>; --run is the same), one job (job:<id>), or a branch head (branch:<name>: every workflow's newest run on the branch's head commit) in one call. Logs come from the jobs API, so a finished job is diagnosed while the rest of its run is still going. Full logs are written to files (logPath). Green jobs whose ci.keySteps step was skipped are listed in suspicious.
+Diagnoses the failing checks on a PR head, one workflow run (run:<id>; --run is the same), one job (job:<id>), or a branch head (branch:<name>: every workflow's newest run on the branch's head commit) in one call. Logs come from the jobs API, so a finished job is diagnosed while the rest of its run is still going. Full logs are written to files (logPath). Green jobs whose ci.keySteps step was skipped are listed in suspicious. ci.ignore does not apply to a named run or job (run:<id>, --run, job:<id>): its ignored jobs are diagnosed too.
 
 Flags:
 
