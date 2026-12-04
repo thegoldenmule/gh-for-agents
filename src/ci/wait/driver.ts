@@ -225,7 +225,11 @@ interface Run {
    * config is re-derived (bind), and a run target's state saved while ci.ignore still applied to it is too.
    */
   configFingerprint: string;
-  /** A run target: ci.ignore matches some of its considered checks (TargetSummary.ignoredByConfig). */
+  /**
+   * A run target: ci.ignore matches some of its considered checks (TargetSummary.ignoredByConfig). Set when
+   * the run is observed; a replayed or adopted terminal keeps the value it was stored with, even if ci.ignore
+   * changed since, because the run's fingerprint leaves ci.ignore out.
+   */
   ignoredByConfig: boolean;
   poller: Poller;
   st: WaitState | null;

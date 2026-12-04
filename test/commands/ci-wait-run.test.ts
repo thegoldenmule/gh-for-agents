@@ -9,7 +9,10 @@ import { test } from 'node:test';
 import { ciConfigFingerprint } from '../../src/ci/wait/state.ts';
 import { EXIT } from '../contract/exit-table.ts';
 import { FakeClock } from '../helpers/fake-clock.ts';
-import { GitHubSim, type SimJob, type SimState, sha, wait } from './ci-wait-world.ts';
+import { fakeGit } from '../helpers/fake-git.ts';
+import { runInProcess } from '../helpers/harness.ts';
+import { endpoint, GitHubSim, type SimJob, type SimState, sha, wait } from './ci-wait-world.ts';
+import { httpReply } from './ci-why-world.ts';
 
 const H = sha('e');
 const MIN = 60_000;
@@ -172,6 +175,12 @@ test('run:<id> whose jobs match ci.ignore waits for them and reports green (exit
   assert.ok(t.elapsedSec >= 4 * 60, `${t.elapsedSec} s: waited for the run's jobs, not the no-checks grace`);
 });
 
+test('run:<id> --brief keeps ignoredByConfig', async () => {
+  const r = await wait(advisoryRun('success'), [`run:${RUN}`, '--brief', '-R', 'o/r']);
+  assert.equal(r.exitCode, EXIT.OK, r.stdout);
+  assert.equal(r.json.results[0].ignoredByConfig, true, r.stdout);
+});
+
 test('run:<id> whose jobs match ci.ignore reports their failure: red (exit 10), not no-checks (exit 13)', async () => {
   const sim = advisoryRun('failure');
   const r = await wait(sim, [`run:${RUN}`, '--until', 'settled', '-R', 'o/r']);
@@ -209,6 +218,65 @@ test('run:<id> does not replay a no-checks saved while ci.ignore still applied t
   assert.equal(second.exitCode, EXIT.OK, second.stdout);
   assert.equal(second.json.results[0].outcome, 'green');
   assert.equal(second.json.results[0].ignoredByConfig, true);
+  const changed = (second.json.warnings ?? []).filter((w: { code: string }) => w.code === 'WAIT_CONFIG_CHANGED');
+  assert.equal(changed.length, 1, second.stdout);
+});
+
+/** The advisory run, completed, with `review` failing flakily (a connection reset in its log). */
+function flakyAdvisoryRun() {
+  return new GitHubSim(
+    new FakeClock(),
+    state([
+      advisory(1, 'prepare'),
+      advisory(2, 'review', { conclusion: 'failure', logExtra: ['Error: read ECONNRESET'] }),
+      advisory(3, 'record'),
+    ]),
+    ignoreConfig,
+  );
+}
+
+/** Run `ghx …argv` in-process against the sim (ci why, ci rerun). */
+function ghx(sim: GitHubSim, argv: string[], artifacts: string) {
+  return runInProcess(argv, {
+    proc: sim.runner(),
+    git: fakeGit({}),
+    clock: sim.clock,
+    env: { GHX_ARTIFACT_DIR: artifacts, CLAUDE_CODE_SESSION_ATTENDED: '1' },
+  });
+}
+
+test('run:<id>: the ci rerun next suggests for an ignored flaky job reruns it (not NO_FAILED_RUNS)', async () => {
+  const sim = flakyAdvisoryRun();
+  sim.override(
+    (a) => a.includes('POST') && /\/rerun(-failed-jobs)?$/.test(endpoint(a) ?? ''),
+    () => ({ status: 201, exitCode: 0, stdout: httpReply('HTTP/2.0 201 Created', '{}'), stderr: '' }),
+  );
+  const w = await wait(sim, [`run:${RUN}`, '-R', 'o/r']);
+  assert.equal(w.exitCode, EXIT.CI_RED, w.stdout);
+  const suggested = (w.json.results[0].next as string[]).find((n) => n.startsWith('ghx ci rerun '));
+  assert.equal(suggested, `ghx ci rerun run:${RUN} -R o/r --flaky`, w.stdout);
+  const r = await ghx(sim, suggested.split(' ').slice(1), w.artifacts);
+  assert.equal(r.exitCode, EXIT.OK, r.stdout);
+  const posts = sim.mutations().map((a) => endpoint(a));
+  assert.equal(posts.length, 1, JSON.stringify(posts));
+  assert.match(posts[0] ?? '', new RegExp(`^repos/o/r/actions/(runs/${RUN}/rerun-failed-jobs|jobs/2/rerun)$`));
+});
+
+test('ci why run:<id> diagnoses the run’s failing job even when ci.ignore matches it', async () => {
+  const sim = flakyAdvisoryRun();
+  const w = await wait(sim, [`run:${RUN}`, '-R', 'o/r']);
+  const r = await ghx(sim, ['ci', 'why', `run:${RUN}`, '-R', 'o/r', '--no-compare-main'], w.artifacts);
+  assert.equal(r.exitCode, EXIT.OK, r.stdout);
+  assert.equal(r.json.ci.state, 'red', r.stdout);
+  assert.deepEqual(r.json.ci.ignored, []);
+  assert.deepEqual(
+    r.json.ci.failing.map((f: { name: string; workflow: string }) => [f.name, f.workflow]),
+    [['review', ADVISORY]],
+  );
+  assert.ok(
+    (r.json.failing as { job: string }[]).some((j) => j.job === 'review'),
+    `the ignored job is diagnosed: ${r.stdout}`,
+  );
 });
 
 test('a PR-level wait with the same ci.ignore rule still ignores the advisory checks', async () => {

@@ -93,7 +93,8 @@ export default defineCommand({
     '--flaky only jobs with flake evidence (NO_FLAKY_CANDIDATES if none), never widening to a real failure: ' +
     'one job per run at a time, the rest DEFERRED until that run completes. A run GitHub rejected before any job ' +
     'ran is never rerun (WORKFLOW_INVALID): fix the file and push. A rerun reuses the original merge ' +
-    'ref: after a base change, use ghx ci retrigger.',
+    'ref: after a base change, use ghx ci retrigger. ci.ignore does not apply to run:<id>, which names the run: ' +
+    'its ignored failed jobs are rerun too (as ghx ci wait run:<id> waits on them).',
   kind: 'write',
   input: Input,
   positionals: ['target'],
@@ -130,7 +131,8 @@ export default defineCommand({
     const resolved = await ctx.repo({ ref: targetRepo(target) });
     const { repo } = resolved;
     const ci = (await ctx.config({ ref: repo })).config.ci;
-    const subject = await readSubject(ctx, resolved, target, ci.ignore);
+    // A named run overrides ci.ignore: ci wait run:<id> waits on its ignored jobs and suggests this rerun (#16).
+    const subject = await readSubject(ctx, resolved, target, target.kind === 'run' ? [] : ci.ignore);
     // `ref` in hints and `next`: owner/repo#N, or `run:<id> -R owner/repo`.
     const ref = subject.arg;
     const headSha = subject.headSha;

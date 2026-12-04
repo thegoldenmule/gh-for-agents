@@ -90,6 +90,7 @@ export default defineStreamCommand({
     'ci.counts',
     'ci.failing.name',
     'ci.expectedMissing',
+    'ignoredByConfig',
     'diagnosis.jobs.job',
     'diagnosis.jobs.step',
     'diagnosis.jobs.firstError',
