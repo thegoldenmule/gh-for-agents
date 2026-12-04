@@ -1,0 +1,15 @@
+HTTP/1.1 200 OK
+Content-Type: text/plain
+Server: Windows-Azure-Blob/1.0 Microsoft-HTTPAPI/2.0
+
+﻿2026-11-17T10:00:00.0000000Z ##[group]Run pnpm test
+2026-11-17T10:00:00.0000000Z [36;1mpnpm test[0m
+2026-11-17T10:00:00.0000000Z shell: /usr/bin/bash -e {0}
+2026-11-17T10:00:00.0000000Z ##[endgroup]
+2026-11-17T10:00:01.0000000Z [7m[1m[36m RUN [39m[22m[27m [36mv3.2.4 [39m[90m/home/runner/work/r/r[39m
+2026-11-17T10:00:02.0000000Z  [31m❯[39m test/queue.test.ts [2m([22m[2m3 tests[22m[2m | [22m[31m1 failed[39m[2m)[22m
+2026-11-17T10:00:02.0000000Z [41m[1m FAIL [22m[49m test/queue.test.ts[2m > [22mdrains in order
+2026-11-17T10:00:02.0000000Z [31mAssertionError: expected [ 1, 3, 2 ] to deeply equal [ 1, 2, 3 ][39m
+2026-11-17T10:00:02.0000000Z [36m [2m❯[22m test/queue.test.ts:[2m14:21[22m[39m
+2026-11-17T10:00:03.0000000Z [2m Test Files [22m [1m[31m1 failed[39m[22m[2m | [22m[1m[32m4 passed[39m[22m[90m (5)[39m
+2026-11-17T10:00:03.0000000Z ##[error]Process completed with exit code 1.

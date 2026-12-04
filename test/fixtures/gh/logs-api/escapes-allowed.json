@@ -1,0 +1,19 @@
+{
+  "argv": [
+    "api",
+    "--include",
+    "-X",
+    "GET",
+    "--allow-escape-sequences",
+    "repos/o/r/actions/jobs/9150/logs"
+  ],
+  "exitCode": 0,
+  "stdout": "",
+  "stderr": "",
+  "stdoutFile": "escapes-allowed.log",
+  "meta": {
+    "source": "synthetic",
+    "ghVersion": "2.97.0",
+    "note": "gh 2.97.0+ refuses a raw job log carrying terminal escape sequences unless --allow-escape-sequences is passed (issue #15): with the flag, the body streams whole"
+  }
+}

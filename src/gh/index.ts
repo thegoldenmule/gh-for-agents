@@ -501,7 +501,9 @@ function buildGh(deps: GhDeps, shared: GhShared): Gh {
     });
     const head = await splitHeadersFromFile(req.toFile);
     rates.observe(head.headers, deps.clock.now());
-    if (!ok2xx(head.status)) {
+    // exit 1 is accepted above only so a non-2xx can be classified from the file head. After a 2xx it
+    // means gh failed while writing the body (e.g. refused escape sequences), and the file is partial.
+    if (!ok2xx(head.status) || r.exitCode !== 0) {
       const info = classify({
         exitCode: r.exitCode,
         stderr: r.stderr,
