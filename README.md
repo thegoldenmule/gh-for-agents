@@ -188,7 +188,8 @@ then keeps waiting until the queue has merged the PR (`outcome: merged`) or
 removed it (`outcome: queue-dropped`, exit 9), with the same `--foreground` and
 exit 15 behavior. The queue decides how it merges, so `--method` must name the
 queue's method; `ghx pr status` shows it in `merge.queue`, with the PR's state
-and position in the queue.
+and position in the queue, and when config allows that method, `merge.ready`
+previews landing with it.
 
 ### Ticket titles and defect references
 
