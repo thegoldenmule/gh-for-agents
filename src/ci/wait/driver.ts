@@ -245,7 +245,8 @@ interface Run {
   /** Another wait holds the lease: this one follows it (no polls) from `since` (epoch ms). */
   following: { since: number; pid: number } | null;
   /**
-   * --expect-head (or its local default) until the PR's head reaches or passes it; null once it has (a
+   * --expect-head (or its local default) until the PR's head reaches or passes it (under exactHead:
+   * reaches it); null once it has (a
    * later head change follows the head policy). `since` is clock.monotonic(); `checked` are heads whose
    * PR commits were read without the expected SHA among them.
    */
@@ -425,7 +426,11 @@ export async function* runWait(
         o.expectHead === undefined
           ? null
           : { sha: o.expectHead.toLowerCase(), explicit: true, since: clock.monotonic(), checked: new Set() },
-      defaultLooked: o.expectHead !== undefined,
+      // Outside a checkout of the target repo there is no local-HEAD default to look for (localHeadDefault).
+      defaultLooked:
+        o.expectHead !== undefined ||
+        !resolved.cwdRepo ||
+        repoSlug(resolved.cwdRepo).toLowerCase() !== repoSlug(repo).toLowerCase(),
     });
   }
 
@@ -911,9 +916,13 @@ export async function* runWait(
     warn({
       code: 'EXPECT_HEAD_NOT_SEEN',
       message: o.exactHead
-        ? `${r.label}: its head is ${head.slice(0, 7)}, and ${x.sha.slice(0, 7)}` +
-          `${x.explicit ? '' : ' (the local HEAD)'} never became the head ${after}. Was it pushed to the PR's ` +
-          `branch, or replaced by a later push? Check: ghx pr status ${r.label}.`
+        ? x.explicit
+          ? `${r.label}: its head is ${head.slice(0, 7)}, and ${x.sha.slice(0, 7)} never became the head ${after}. ` +
+            `Was it pushed to the PR's branch, or replaced by a later push? Check: ghx pr status ${r.label}.`
+          : // A stale checkout: someone else pushed on top. Name the way forward.
+            `${r.label}: its head is ${head.slice(0, 7)}, and ${x.sha.slice(0, 7)} (the local HEAD) never became ` +
+            `the head ${after}. Check: ghx pr status ${r.label}. To land ${head.slice(0, 7)}, pass --expect-head ` +
+            `${head.slice(0, 7)} (or pull it and re-run).`
         : `${r.label}: its head is ${head.slice(0, 7)}, and ${x.sha.slice(0, 7)} is neither the head nor among its ` +
           `commits ${after}. Was it pushed to the PR's branch? Check: ghx pr status ${r.label}.`,
     });
@@ -1179,9 +1188,10 @@ export async function* runWait(
     if (t.until !== o.until && !(o.until === 'first-failure' && t.until === 'settled')) return false;
     if (o.expectHead !== undefined && !t.summary.headSha?.toLowerCase().startsWith(o.expectHead.toLowerCase()))
       return false;
-    // exactHead without --expect-head: a follower has not read the PR, so it does not know yet whether the
-    // local HEAD is the head it must land. It adopts nothing; once the leader is gone it leads, resolves the
-    // default and binds (resuming the leader's saved state when that is the same head).
+    // exactHead without --expect-head, in a checkout of the target repo: a follower has not read the PR, so
+    // it does not know yet whether the local HEAD is the head it must land. It adopts nothing; once the
+    // leader is gone it leads, resolves the default and binds (resuming the leader's saved state when that
+    // is the same head). Outside such a checkout there is no default (defaultLooked from the start).
     if (o.exactHead && !r.defaultLooked) return false;
     return t.outcome !== 'superseded' || r.policy === 'stop';
   };

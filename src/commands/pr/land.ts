@@ -254,7 +254,13 @@ export default defineStreamCommand({
     if (t.outcome === 'pending' || t.outcome === 'interrupted') {
       doc = { ...base, outcome: t.outcome, exitCode: waited.exitCode, reason: t.reason, next: [again] };
     } else if (!mergeable(t)) {
-      doc = { ...base, outcome: 'not-merged', exitCode: waited.exitCode, reason: t.reason, next: waitNext(t, again) };
+      const next = waitNext(t, again);
+      // The pushed local HEAD never became the head (a stale checkout; someone pushed on top): after
+      // checking it, landing the head as it is takes an explicit --expect-head.
+      if (t.reason === 'expect-head-not-seen' && !input.expectHead && t.headSha) {
+        next.push(landCommand({ ...input, expectHead: t.headSha.slice(0, 7) }));
+      }
+      doc = { ...base, outcome: 'not-merged', exitCode: waited.exitCode, reason: t.reason, next };
     } else {
       try {
         const m = await merge(input, t, ctx, judged, returnAt);
