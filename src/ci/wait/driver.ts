@@ -139,9 +139,16 @@ export interface WaitOptions {
    * One PR target: judge CI only once the PR's head is this SHA (7–40 hex) or has moved past it (it is
    * among the PR's commits). Closes the race where a wait started right after a push sees the old head.
    * Default: the local HEAD, when the cwd is a checkout of the target repo on the PR's head branch and
-   * HEAD equals its upstream (it was pushed).
+   * HEAD equals its upstream (it was pushed). Under `exactHead`, only the head itself counts.
    */
   expectHead?: string | undefined;
+  /**
+   * ghx pr land: the expected head (explicit or the local-HEAD default) must become the PR's head itself.
+   * Its presence among the PR's commits is not taken as the head having moved past it (GitHub can list a
+   * force-pushed commit there while the PR still reports the previous head). Never reached within the
+   * bound: superseded, expect-head-not-seen (exit 12), for the default too.
+   */
+  exactHead?: boolean | undefined;
   /** The command a re-run uses, when it is not this ci wait (ghx pr land's own). */
   rerun?: string | undefined;
 }
@@ -238,7 +245,8 @@ interface Run {
   /** Another wait holds the lease: this one follows it (no polls) from `since` (epoch ms). */
   following: { since: number; pid: number } | null;
   /**
-   * --expect-head (or its local default) until the PR's head reaches or passes it; null once it has (a
+   * --expect-head (or its local default) until the PR's head reaches or passes it (under exactHead:
+   * reaches it); null once it has (a
    * later head change follows the head policy). `since` is clock.monotonic(); `checked` are heads whose
    * PR commits were read without the expected SHA among them.
    */
@@ -418,7 +426,11 @@ export async function* runWait(
         o.expectHead === undefined
           ? null
           : { sha: o.expectHead.toLowerCase(), explicit: true, since: clock.monotonic(), checked: new Set() },
-      defaultLooked: o.expectHead !== undefined,
+      // Outside a checkout of the target repo there is no local-HEAD default to look for (localHeadDefault).
+      defaultLooked:
+        o.expectHead !== undefined ||
+        !resolved.cwdRepo ||
+        repoSlug(resolved.cwdRepo).toLowerCase() !== repoSlug(repo).toLowerCase(),
     });
   }
 
@@ -845,7 +857,8 @@ export async function* runWait(
   /**
    * Before binding a PR: has its head reached the expected SHA, or moved past it (the SHA is among the PR's
    * commits)? false: not yet; keep re-reading the PR (or give up: an explicit expectation ends superseded,
-   * the default warns and binds the head as it is).
+   * the default warns and binds the head as it is). Under exactHead only the head itself counts, and the
+   * default ends superseded too.
    */
   async function expectedHeadReached(r: Run, res: TickResult): Promise<boolean> {
     const pull = res.pull;
@@ -861,7 +874,8 @@ export async function* runWait(
       r.expect = null;
       return true;
     }
-    if (!x.checked.has(head)) {
+    // pr land: a commits list can show a force-pushed SHA before the PR's head does, so it is no evidence.
+    if (!o.exactHead && !x.checked.has(head)) {
       let commits: string[] = [];
       try {
         commits = (await fetchPrCommits({ gh: ctx.gh, repo: r.repo, number: pull.number })).map((c) => c.toLowerCase());
@@ -884,7 +898,7 @@ export async function* runWait(
       return false;
     }
     r.expect = null;
-    if (!x.explicit) {
+    if (!x.explicit && !o.exactHead) {
       warn({
         code: 'EXPECT_HEAD_DEFAULT_SKIPPED',
         message:
@@ -898,11 +912,19 @@ export async function* runWait(
       headSha: pull.headSha,
       next: [`ghx pr status ${r.label}`],
     };
+    const after = `after ${Math.round(waited / 60_000)} min`;
     warn({
       code: 'EXPECT_HEAD_NOT_SEEN',
-      message:
-        `${r.label}: its head is ${head.slice(0, 7)}, and ${x.sha.slice(0, 7)} is neither the head nor among its ` +
-        `commits after ${Math.round(waited / 60_000)} min. Was it pushed to the PR's branch? Check: ghx pr status ${r.label}.`,
+      message: o.exactHead
+        ? x.explicit
+          ? `${r.label}: its head is ${head.slice(0, 7)}, and ${x.sha.slice(0, 7)} never became the head ${after}. ` +
+            `Was it pushed to the PR's branch, or replaced by a later push? Check: ghx pr status ${r.label}.`
+          : // A stale checkout: someone else pushed on top. Name the way forward.
+            `${r.label}: its head is ${head.slice(0, 7)}, and ${x.sha.slice(0, 7)} (the local HEAD) never became ` +
+            `the head ${after}. Check: ghx pr status ${r.label}. To land ${head.slice(0, 7)}, pass --expect-head ` +
+            `${head.slice(0, 7)} (or pull it and re-run).`
+        : `${r.label}: its head is ${head.slice(0, 7)}, and ${x.sha.slice(0, 7)} is neither the head nor among its ` +
+          `commits ${after}. Was it pushed to the PR's branch? Check: ghx pr status ${r.label}.`,
     });
     return false;
   }
@@ -1157,7 +1179,8 @@ export async function* runWait(
 
   /**
    * A terminal another wait stored answers this one's question: the same --until (or a settled answer for
-   * first-failure), --check and main comparison, and not a superseded stop this wait would have restarted.
+   * first-failure), --check and main comparison, the expected head (exactHead: a known one), and not a
+   * superseded stop this wait would have restarted.
    */
   const answers = (r: Run, t: NonNullable<WaitState['terminal']>): boolean => {
     if ((t.check ?? []).join('\n') !== [...globs].sort().join('\n')) return false;
@@ -1165,6 +1188,11 @@ export async function* runWait(
     if (t.until !== o.until && !(o.until === 'first-failure' && t.until === 'settled')) return false;
     if (o.expectHead !== undefined && !t.summary.headSha?.toLowerCase().startsWith(o.expectHead.toLowerCase()))
       return false;
+    // exactHead without --expect-head, in a checkout of the target repo: a follower has not read the PR, so
+    // it does not know yet whether the local HEAD is the head it must land. It adopts nothing; once the
+    // leader is gone it leads, resolves the default and binds (resuming the leader's saved state when that
+    // is the same head). Outside such a checkout there is no default (defaultLooked from the start).
+    if (o.exactHead && !r.defaultLooked) return false;
     return t.outcome !== 'superseded' || r.policy === 'stop';
   };
 
