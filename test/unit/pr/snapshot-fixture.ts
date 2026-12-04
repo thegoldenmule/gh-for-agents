@@ -178,7 +178,20 @@ export function queueFields(o: { method?: string | null; entry?: QueueEntryFixtu
 /** The enqueuePullRequest mutation: GraphQL over stdin (`--input -`), unlike every read. */
 export const isEnqueue = (argv: string[], stdin?: string) =>
   argv.includes('graphql') && argv.includes('--input') && (stdin === undefined || stdin.includes('enqueuePullRequest'));
-export const isQueueRead = (argv: string[]) => queryOf(argv).includes('REMOVED_FROM_MERGE_QUEUE_EVENT');
+export const isQueueRead = (argv: string[]) =>
+  queryOf(argv).includes('REMOVED_FROM_MERGE_QUEUE_EVENT') && !isRemovalCommitRead(argv);
+/** The one-off read of the last removal's merge group commit (queue.ts REMOVAL_COMMIT_QUERY). */
+export const isRemovalCommitRead = (argv: string[]) => queryOf(argv).includes('beforeCommit{oid}');
+
+/** REMOVAL_COMMIT_QUERY's reply: the last removal event, with its beforeCommit (null: GitHub gave none). */
+export function removalCommitReply(removed: { createdAt: string; beforeCommit: string | null } | null) {
+  const node = removed && {
+    __typename: 'RemovedFromMergeQueueEvent',
+    createdAt: removed.createdAt,
+    beforeCommit: removed.beforeCommit ? { oid: removed.beforeCommit } : null,
+  };
+  return ok({ data: { repository: { pullRequest: { timelineItems: { nodes: node ? [node] : [] } } } } });
+}
 
 export function enqueueReply(entry: QueueEntryFixture | null = { state: 'QUEUED', position: 1 }) {
   return ok({ data: { enqueuePullRequest: { mergeQueueEntry: entryJson(entry) } } });
