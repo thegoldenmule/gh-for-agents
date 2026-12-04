@@ -186,18 +186,29 @@ export async function listWorkflows(o: {
   return { workflows: r.data.workflows, truncated: r.truncated };
 }
 
-const FileContents = z.object({ encoding: z.string().nullish(), content: z.string().nullish() });
+const FileContents = z.object({
+  encoding: z.string().nullish(),
+  content: z.string().nullish(),
+  size: z.number().nullish(),
+});
+
+/** A workflow file read: its text, absent at the ref (404), or present but without readable content. */
+export type WorkflowFile =
+  | { status: 'ok'; text: string }
+  | { status: 'missing' }
+  | { status: 'unreadable'; reason: string };
 
 /**
- * A workflow file's text at a ref (`GET contents/<path>?ref=<ref>`; needs contents:read), or null when
- * GitHub answers 404 or the content is not base64. Every other failure propagates.
+ * A workflow file at a ref (`GET contents/<path>?ref=<ref>`; needs contents:read). A 404 is `missing`;
+ * a file over 1 MB (GitHub sends `encoding: "none"` and no content) or any other non-base64 reply is
+ * `unreadable`. Every other failure propagates.
  */
 export async function fetchWorkflowFile(o: {
   gh: Gh;
   repo: RepoRef;
   path: string;
   ref: string;
-}): Promise<string | null> {
+}): Promise<WorkflowFile> {
   try {
     const r = await o.gh.api(
       {
@@ -208,10 +219,19 @@ export async function fetchWorkflowFile(o: {
       FileContents,
     );
     if (r.notModified) throw new Error('unreachable: unconditional request returned 304');
-    if (r.data.encoding !== 'base64' || typeof r.data.content !== 'string') return null;
-    return Buffer.from(r.data.content, 'base64').toString('utf8');
+    const { encoding, content, size } = r.data;
+    if (encoding === 'base64' && typeof content === 'string') {
+      return { status: 'ok', text: Buffer.from(content, 'base64').toString('utf8') };
+    }
+    return {
+      status: 'unreadable',
+      reason:
+        encoding === 'none'
+          ? `too large for the contents API${typeof size === 'number' ? ` (${size} bytes)` : ''}`
+          : `no base64 content (encoding ${encoding ?? 'missing'})`,
+    };
   } catch (e) {
-    if (e instanceof GhFailure && e.failure.code === 'GH_NOT_FOUND') return null;
+    if (e instanceof GhFailure && e.failure.code === 'GH_NOT_FOUND') return { status: 'missing' };
     throw e;
   }
 }
