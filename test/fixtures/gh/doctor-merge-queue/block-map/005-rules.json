@@ -1,0 +1,18 @@
+{
+  "argv": [
+    "api",
+    "--include",
+    "-X",
+    "GET",
+    "--hostname",
+    "github.com",
+    "repos/octo/widgets/rules/branches/main?per_page=100"
+  ],
+  "exitCode": 0,
+  "stdout": "HTTP/2.0 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nX-Ratelimit-Limit: 5000\r\nX-Ratelimit-Remaining: 4990\r\nX-Ratelimit-Reset: 1792670400\r\nX-Ratelimit-Resource: core\r\nX-Ratelimit-Used: 10\r\n\r\n[{\"type\":\"required_status_checks\",\"ruleset_source_type\":\"Repository\",\"ruleset_source\":\"octo/widgets\",\"ruleset_id\":7,\"parameters\":{\"strict_required_status_checks_policy\":false,\"required_status_checks\":[{\"context\":\"build\"}]}}]",
+  "stderr": "",
+  "meta": {
+    "source": "synthetic",
+    "note": "doctor --merge-queue: a block-mapping merge_group trigger (with types and a comment) in the second of two workflows"
+  }
+}

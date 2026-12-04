@@ -168,9 +168,15 @@ Schema: `ghx ci why --schema`.
 
 Check the setup: gh version and features, auth, git, the target repo and its config.
 
-`ghx doctor`
+`ghx doctor [flags]`
 
 read, single document, timeout 1m (max 5m).
+
+--merge-queue adds a read-only preflight of the repository's default branch for a merge queue, runnable before the queue is turned on: QUEUE_NO_REQUIRED_CHECKS fails when its effective rules and branch protection require no status check, and QUEUE_TRIGGER_MISSING when no active Actions workflow on it has a merge_group trigger (the latest merge_group run is linked when there is one). Rollout order: make the required checks exist and run on merge_group first, then turn on the queue. A failed preflight exits 9.
+
+Flags:
+
+- `--merge-queue` (default `false`): Also preflight the default branch for a merge queue: required status checks and a merge_group workflow trigger. Put both in place before turning the queue on
 
 Input: Flags and positionals only; --input file.json is also accepted.
 
@@ -178,6 +184,7 @@ Examples:
 
 - `ghx doctor`
 - `ghx doctor --repo owner/name`
+- `ghx doctor --merge-queue`: Before turning on a merge queue: required checks and a merge_group trigger
 
 Schema: `ghx doctor --schema`.
 

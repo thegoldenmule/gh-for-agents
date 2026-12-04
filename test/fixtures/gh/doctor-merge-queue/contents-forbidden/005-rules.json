@@ -1,0 +1,18 @@
+{
+  "argv": [
+    "api",
+    "--include",
+    "-X",
+    "GET",
+    "--hostname",
+    "github.com",
+    "repos/octo/widgets/rules/branches/main?per_page=100"
+  ],
+  "exitCode": 0,
+  "stdout": "HTTP/2.0 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nX-Ratelimit-Limit: 5000\r\nX-Ratelimit-Remaining: 4990\r\nX-Ratelimit-Reset: 1792670400\r\nX-Ratelimit-Resource: core\r\nX-Ratelimit-Used: 10\r\n\r\n[]",
+  "stderr": "",
+  "meta": {
+    "source": "synthetic",
+    "note": "doctor --merge-queue: a protected branch whose required checks are hidden, and workflow files the token cannot read (403)"
+  }
+}

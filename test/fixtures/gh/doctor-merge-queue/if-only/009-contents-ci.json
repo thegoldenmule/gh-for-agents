@@ -1,0 +1,18 @@
+{
+  "argv": [
+    "api",
+    "--include",
+    "-X",
+    "GET",
+    "--hostname",
+    "github.com",
+    "repos/octo/widgets/contents/.github/workflows/ci.yml?ref=main"
+  ],
+  "exitCode": 0,
+  "stdout": "HTTP/2.0 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nX-Ratelimit-Limit: 5000\r\nX-Ratelimit-Remaining: 4990\r\nX-Ratelimit-Reset: 1792670400\r\nX-Ratelimit-Resource: core\r\nX-Ratelimit-Used: 10\r\n\r\n{\"name\":\"ci.yml\",\"path\":\".github/workflows/ci.yml\",\"sha\":\"ffffffffffffffffffffffffffffffffffffffff\",\"size\":297,\"type\":\"file\",\"encoding\":\"base64\",\"content\":\"bmFtZTogQ0kKb246CiAgcHVsbF9yZXF1ZXN0OgogIHB1c2g6CiAgICBicmFu\\nY2hlczogW21haW5dCmpvYnM6CiAgYnVpbGQ6CiAgICBydW5zLW9uOiB1YnVu\\ndHUtbGF0ZXN0CiAgICBzdGVwczoKICAgICAgLSBydW46IHBucG0gYnVpbGQK\\nICB0ZXN0OgogICAgIyBTa2lwIHRoZSBzbG93IHN1aXRlIG91dHNpZGUgdGhl\\nIHF1ZXVlLgogICAgaWY6IGdpdGh1Yi5ldmVudF9uYW1lID09ICdtZXJnZV9n\\ncm91cCcKICAgIHJ1bnMtb246IHVidW50dS1sYXRlc3QKICAgIHN0ZXBzOgog\\nICAgICAtIHJ1bjogcG5wbSB0ZXN0OnNsb3cK\"}",
+  "stderr": "",
+  "meta": {
+    "source": "synthetic",
+    "note": "doctor --merge-queue: merge_group only in a job's if: expression, not a trigger; an older merge-group run exists"
+  }
+}

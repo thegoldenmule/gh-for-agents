@@ -82,6 +82,49 @@ test('doctor invalid config: exit 3', async () => {
   assert.equal(JSON.parse(r.stdout).config.status, 'invalid');
 });
 
+test('doctor --merge-queue: both gaps are named checks, the output shape is unchanged, exit 9', async () => {
+  const f = fake('doctor-merge-queue/gaps');
+  const r = await spawnGhx(['doctor', '--merge-queue'], {
+    fakeGh: true,
+    cwd: gitRepo('queue-gaps', '{"version":1,"components":{"core":{}}}'),
+    env: f.env,
+  });
+  assert.equal(r.exitCode, EXIT.STATE, r.stdout + r.stderr);
+  const out = JSON.parse(r.stdout);
+  assert.deepEqual(Object.keys(out), ['ok', 'gh', 'auth', 'git', 'config', 'checks', 'install']);
+  assert.equal(out.ok, false);
+  const failed = out.checks.filter((c: { ok: boolean }) => !c.ok);
+  assert.deepEqual(
+    failed.map((c: { name: string }) => c.name),
+    ['QUEUE_NO_REQUIRED_CHECKS', 'QUEUE_TRIGGER_MISSING'],
+  );
+  for (const c of failed) {
+    assert.deepEqual(Object.keys(c), ['name', 'ok', 'message', 'hint']);
+    assert.match(c.hint, /Rollout order/);
+  }
+  // Read-only: every gh api call is a GET.
+  const calls = readFileSync(f.log, 'utf8')
+    .trimEnd()
+    .split('\n')
+    .map((l) => JSON.parse(l));
+  const api = calls.filter((c) => c.argv[0] === 'api');
+  assert.equal(api.length, 6);
+  for (const c of api) assert.deepEqual(c.argv.slice(1, 4), ['--include', '-X', 'GET']);
+});
+
+test('doctor --merge-queue: a ready repository exits 0 and links the latest merge-group run', async () => {
+  const f = fake('doctor-merge-queue/ready');
+  const r = await spawnGhx(['doctor', '--merge-queue'], {
+    fakeGh: true,
+    cwd: gitRepo('queue-ready', '{"version":1,"components":{"core":{}}}'),
+    env: f.env,
+  });
+  assert.equal(r.exitCode, EXIT.OK, r.stdout + r.stderr);
+  const trig = JSON.parse(r.stdout).checks.find((c: { name: string }) => c.name === 'QUEUE_TRIGGER_MISSING');
+  assert.equal(trig.ok, true);
+  assert.match(trig.message, /https:\/\/github\.com\/octo\/widgets\/actions\/runs\/9001/);
+});
+
 test('no gh on PATH: doctor reports it with exit 4', async () => {
   const r = await spawnGhx(['doctor'], { cwd: tmp, env: { PATH: nodeBinDir(), GHX_GH_PATH: join(tmp, 'no-such-gh') } });
   assert.equal(r.exitCode, EXIT.ENV);
