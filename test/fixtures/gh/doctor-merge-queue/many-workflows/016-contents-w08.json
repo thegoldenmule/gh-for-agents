@@ -1,0 +1,18 @@
+{
+  "argv": [
+    "api",
+    "--include",
+    "-X",
+    "GET",
+    "--hostname",
+    "github.com",
+    "repos/octo/widgets/contents/.github/workflows/w08.yml?ref=main"
+  ],
+  "exitCode": 0,
+  "stdout": "HTTP/2.0 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nX-Ratelimit-Limit: 5000\r\nX-Ratelimit-Remaining: 4990\r\nX-Ratelimit-Reset: 1792670400\r\nX-Ratelimit-Resource: core\r\nX-Ratelimit-Used: 10\r\n\r\n{\"name\":\"w08.yml\",\"path\":\".github/workflows/w08.yml\",\"sha\":\"ffffffffffffffffffffffffffffffffffffffff\",\"size\":221,\"type\":\"file\",\"encoding\":\"base64\",\"content\":\"bmFtZTogQ0kKCm9uOgogIHB1bGxfcmVxdWVzdDoKICAgIGJyYW5jaGVzOiBb\\nbWFpbl0KICAjIFRoZSBtZXJnZSBxdWV1ZSBidWlsZHMgYSB0ZW1wb3Jhcnkg\\nYnJhbmNoLgogIG1lcmdlX2dyb3VwOgogICAgdHlwZXM6IFtjaGVja3NfcmVx\\ndWVzdGVkXQoKam9iczoKICBidWlsZDoKICAgIHJ1bnMtb246IHVidW50dS1s\\nYXRlc3QKICAgIHN0ZXBzOgogICAgICAtIHJ1bjogcG5wbSBidWlsZAo=\"}",
+  "stderr": "",
+  "meta": {
+    "source": "synthetic",
+    "note": "doctor --merge-queue: twelve workflows, the third and eighth with a merge_group trigger; reads stop once one is found"
+  }
+}

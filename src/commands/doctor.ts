@@ -17,6 +17,7 @@ import { type ResolvedRepo, resolveCwdRepo } from '../gh/repo.ts';
 import { DEFAULT_HOST, type RepoRef, repoSlug } from '../gh/types.ts';
 import { MIN_GH_VERSION, versionAtLeast } from '../gh/version.ts';
 import { hookWarnings, InstallReport, inspectInstall } from '../install/inspect.ts';
+import { mapLimit } from '../pr/status/batch.ts';
 
 const Check = z.object({ name: z.string(), ok: z.boolean(), message: z.string(), hint: z.string().nullable() });
 
@@ -93,6 +94,12 @@ const ROLLOUT =
 
 type CheckEntry = z.input<typeof Check>;
 
+/** Workflow files read at once by the trigger check. */
+const WORKFLOW_READS = 5;
+
+/** One workflow file's outcome in the trigger check; `skipped` once another file had the trigger. */
+type Read = { kind: 'triggered' | 'read' | 'missing' | 'skipped' } | { kind: 'unreadable'; reason: string };
+
 const errText = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 const plural = (n: number, one: string, many = `${one}s`): string => `${n} ${n === 1 ? one : many}`;
 
@@ -122,11 +129,9 @@ async function requiredChecksEntry(gh: Gh, repo: RepoRef, branch: string): Promi
       : `the rules for ${branch} require ${rules.length ? rules.join(', ') : 'none'}`,
     protection === null
       ? `the branch could not be read (404)`
-      : `branch protection requires ${protection.length ? protection.join(', ') : 'none'}${
-          protection.length === 0 && req.branchProtected
-            ? ' (the branch is protected, but GitHub may hide its required checks from a token without push access)'
-            : ''
-        }`,
+      : protection.length === 0 && req.branchChecksHidden
+        ? 'the branch is protected, but its required status checks are not in the reply (GitHub may hide them from a token without push access)'
+        : `branch protection requires ${protection.length ? protection.join(', ') : 'none'}`,
   ].join('; ');
   if (all.length > 0) {
     return {
@@ -136,7 +141,7 @@ async function requiredChecksEntry(gh: Gh, repo: RepoRef, branch: string): Promi
       hint: null,
     };
   }
-  const unknown = rules === null || protection === null;
+  const unknown = rules === null || protection === null || req.branchChecksHidden === true;
   return {
     name,
     ok: false,
@@ -176,30 +181,35 @@ async function triggerEntry(gh: Gh, repo: RepoRef, branch: string): Promise<Chec
   }
   const files = listed.workflows.filter((w) => w.path.startsWith('.github/workflows/'));
   const active = files.filter((w) => w.state === 'active');
-  const triggered: string[] = [];
-  const read: string[] = [];
-  const gone: string[] = [];
-  const unreadable: string[] = [];
-  for (const w of active) {
+  // Read a few files at a time, and start no new read once one has the trigger: a pass needs only one,
+  // while a miss needs them all. Reads start in list order, so the first file with the trigger is always
+  // read, and naming only it keeps the message the same however the reads interleave.
+  let found = false;
+  const results = await mapLimit(active, WORKFLOW_READS, async (w): Promise<Read> => {
+    if (found) return { kind: 'skipped' };
     try {
-      const text = await fetchWorkflowFile({ gh, repo, path: w.path, ref: branch });
-      // null: the workflow is registered, but its file is not on the default branch.
-      if (text === null) gone.push(w.path);
-      else read.push(w.path);
-      if (text !== null && hasMergeGroupTrigger(text)) triggered.push(w.path);
+      const file = await fetchWorkflowFile({ gh, repo, path: w.path, ref: branch });
+      if (file.status !== 'ok')
+        return file.status === 'missing' ? { kind: 'missing' } : { kind: 'unreadable', reason: file.reason };
+      const has = hasMergeGroupTrigger(file.text);
+      if (has) found = true;
+      return { kind: has ? 'triggered' : 'read' };
     } catch (e) {
       rethrowControlFlow(e);
-      unreadable.push(`${w.path} (${errText(e)})`);
+      return { kind: 'unreadable', reason: errText(e) };
     }
+  });
+  const pathsOf = (kind: Read['kind']) => active.filter((_, i) => results[i]?.kind === kind).map((w) => w.path);
+  const first = pathsOf('triggered')[0];
+  if (first !== undefined) {
+    return { name, ok: true, message: `merge_group triggers ${first} on ${branch}; ${latest}.`, hint: null };
   }
-  if (triggered.length > 0) {
-    return {
-      name,
-      ok: true,
-      message: `merge_group triggers ${triggered.join(', ')} on ${branch}; ${latest}.`,
-      hint: null,
-    };
-  }
+  const read = pathsOf('read');
+  const gone = pathsOf('missing');
+  const unreadable = active.flatMap((w, i) => {
+    const r = results[i];
+    return r?.kind === 'unreadable' ? [`${w.path} (${r.reason})`] : [];
+  });
   const skipped = files.length - active.length;
   const evidence = [
     `${plural(read.length, 'active workflow file')} read on ${branch}${read.length ? ` (${read.join(', ')})` : ''}, none with a merge_group trigger`,
@@ -234,8 +244,23 @@ async function mergeQueueChecks(gh: Gh, repo: RepoRef): Promise<CheckEntry[]> {
     branch = await defaultBranchOf(gh, repo);
   } catch (e) {
     rethrowControlFlow(e);
-    const message = `Not evaluated: the default branch of ${repoSlug(repo)} could not be read: ${errText(e)}`;
-    return QUEUE_CHECKS.map((name) => ({ name, ok: false, message, hint: `Check access to ${repoSlug(repo)}.` }));
+    const slug = repoSlug(repo);
+    const message = `Not evaluated: the default branch of ${slug} could not be read: ${errText(e)}`;
+    const queue = QUEUE_CHECKS.map((name) => ({ name, ok: false, message, hint: `Check access to ${slug}.` }));
+    // A 404 is a repository that does not exist or this token cannot see (a mistyped --repo): the repo
+    // check fails too, so the exit is 2 like doctor's other repo errors, not 9.
+    if (e instanceof GhFailure && e.failure.code === 'GH_NOT_FOUND') {
+      return [
+        {
+          name: 'repo',
+          ok: false,
+          message: `${slug} was not found, or this token cannot see it.`,
+          hint: 'Check --repo owner/name (or the git remote), and that gh is logged in to an account with access.',
+        },
+        ...queue,
+      ];
+    }
+    return queue;
   }
   return [await requiredChecksEntry(gh, repo, branch), await triggerEntry(gh, repo, branch)];
 }
@@ -247,7 +272,8 @@ export default defineCommand({
     "--merge-queue adds a read-only preflight of the repository's default branch for a merge queue, runnable before the queue is turned on: " +
     'QUEUE_NO_REQUIRED_CHECKS fails when its effective rules and branch protection require no status check, and QUEUE_TRIGGER_MISSING when no active ' +
     'Actions workflow on it has a merge_group trigger (the latest merge_group run is linked when there is one). ' +
-    'Rollout order: make the required checks exist and run on merge_group first, then turn on the queue. A failed preflight exits 9.',
+    'Rollout order: make the required checks exist and run on merge_group first, then turn on the queue. ' +
+    'A failed preflight exits 9, unless an env (4), config (3) or repo (2) exit applies first.',
   kind: 'read',
   needs: { repo: 'optional', config: 'optional' },
   input: z.strictObject({

@@ -237,17 +237,68 @@ test('--merge-queue: unreadable workflow files and hidden branch protection are 
   assert.equal(r.exitCode, EXIT.STATE, r.stdout);
   const req = check(r, 'QUEUE_NO_REQUIRED_CHECKS');
   assert.equal(req.ok, false);
-  assert.match(
+  // protection has no required_status_checks at all: unknown, so never "No required status check".
+  assert.equal(
     req.message,
-    /the branch is protected, but GitHub may hide its required checks from a token without push access/,
+    'Could not confirm any required status check on main: the rules for main require none; the branch is protected, but its required status checks are not in the reply (GitHub may hide them from a token without push access).',
   );
   const trig = check(r, 'QUEUE_TRIGGER_MISSING');
   assert.equal(trig.ok, false);
   assert.match(
     trig.message,
-    /^Could not evaluate the merge_group trigger: 1 workflow file could not be read: \.github\/workflows\/ci\.yml \(/,
+    /^Could not evaluate the merge_group trigger: 2 workflow files could not be read: \.github\/workflows\/ci\.yml \(.*HTTP 403.*\), \.github\/workflows\/big\.yml \(too large for the contents API \(2000000 bytes\)\); 0 active workflow files read on main/,
   );
+  assert.doesNotMatch(trig.message, /not on main/);
   assert.match(trig.hint, /contents:read/);
+});
+
+test('--merge-queue: a rules 404 is "could not confirm", never "none required"; a gone workflow file is named', async () => {
+  const r = await queue('doctor-merge-queue/rules-404');
+  assert.equal(r.exitCode, EXIT.STATE, r.stdout);
+  const req = check(r, 'QUEUE_NO_REQUIRED_CHECKS');
+  assert.equal(req.ok, false);
+  assert.equal(
+    req.message,
+    'Could not confirm any required status check on main: the rules for main could not be read (404); branch protection requires none.',
+  );
+  assert.doesNotMatch(req.message, /^No required/);
+  // required_status_checks is present (and empty), so no hidden-checks note.
+  assert.doesNotMatch(req.message, /hide/);
+  const trig = check(r, 'QUEUE_TRIGGER_MISSING');
+  assert.equal(trig.ok, false);
+  assert.equal(
+    trig.message,
+    'No active Actions workflow on main has a merge_group trigger: 1 active workflow file read on main (.github/workflows/lint.yml), none with a merge_group trigger; not on main: .github/workflows/ci.yml; no merge_group run yet.',
+  );
+});
+
+test('--merge-queue: reads stop once a file has the trigger, and the first one in list order is named', async () => {
+  const r = await queue('doctor-merge-queue/many-workflows');
+  assert.equal(r.exitCode, EXIT.OK, r.stdout);
+  assert.equal(
+    check(r, 'QUEUE_TRIGGER_MISSING').message,
+    'merge_group triggers .github/workflows/w03.yml on main; no merge_group run yet.',
+  );
+  const reads = apiPaths(r).filter((p) => p.includes('/contents/'));
+  assert.ok(reads.length >= 3 && reads.length < 12, `${reads.length} workflow files read`);
+  assert.ok(reads.includes('GET repos/octo/widgets/contents/.github/workflows/w03.yml?ref=main'));
+});
+
+test('--merge-queue: a 404 on the repository is a repo error (exit 2); another failure is exit 9', async () => {
+  const missing = await queue('doctor-merge-queue/repo-404');
+  assert.equal(missing.exitCode, EXIT.USAGE, missing.stdout);
+  assert.equal(check(missing, 'repo').message, 'octo/widgets was not found, or this token cannot see it.');
+  assert.match(check(missing, 'repo').hint, /--repo owner\/name/);
+  for (const name of QUEUE) {
+    assert.equal(check(missing, name).ok, false);
+    assert.match(check(missing, name).message, /^Not evaluated: the default branch of octo\/widgets could not be read/);
+  }
+  const forbidden = await queue('doctor-merge-queue/repo-forbidden');
+  assert.equal(forbidden.exitCode, EXIT.STATE, forbidden.stdout);
+  assert.equal(check(forbidden, 'repo'), undefined);
+  for (const name of QUEUE) assert.match(check(forbidden, name).message, /^Not evaluated: .*HTTP 403/);
+  // Nothing else is read without a default branch.
+  assert.deepEqual(apiPaths(forbidden), ['GET repos/octo/widgets']);
 });
 
 test('--merge-queue without a resolvable repo: a failed repo check, exit 2, no queue reads', async () => {

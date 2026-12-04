@@ -13,6 +13,6 @@
   "stderr": "",
   "meta": {
     "source": "synthetic",
-    "note": "doctor --merge-queue: a protected branch whose required checks are hidden, and workflow files the token cannot read (403)"
+    "note": "doctor --merge-queue: a protected branch whose required checks are hidden, a workflow file the token cannot read (403) and one over 1 MB (encoding none)"
   }
 }

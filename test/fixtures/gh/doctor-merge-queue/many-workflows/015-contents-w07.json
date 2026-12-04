@@ -1,0 +1,18 @@
+{
+  "argv": [
+    "api",
+    "--include",
+    "-X",
+    "GET",
+    "--hostname",
+    "github.com",
+    "repos/octo/widgets/contents/.github/workflows/w07.yml?ref=main"
+  ],
+  "exitCode": 0,
+  "stdout": "HTTP/2.0 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nX-Ratelimit-Limit: 5000\r\nX-Ratelimit-Remaining: 4990\r\nX-Ratelimit-Reset: 1792670400\r\nX-Ratelimit-Resource: core\r\nX-Ratelimit-Used: 10\r\n\r\n{\"name\":\"w07.yml\",\"path\":\".github/workflows/w07.yml\",\"sha\":\"ffffffffffffffffffffffffffffffffffffffff\",\"size\":106,\"type\":\"file\",\"encoding\":\"base64\",\"content\":\"bmFtZTogTGludApvbjoKICBwdWxsX3JlcXVlc3Q6CmpvYnM6CiAgbGludDoK\\nICAgIHJ1bnMtb246IHVidW50dS1sYXRlc3QKICAgIHN0ZXBzOgogICAgICAt\\nIHJ1bjogcG5wbSBsaW50Cg==\"}",
+  "stderr": "",
+  "meta": {
+    "source": "synthetic",
+    "note": "doctor --merge-queue: twelve workflows, the third and eighth with a merge_group trigger; reads stop once one is found"
+  }
+}

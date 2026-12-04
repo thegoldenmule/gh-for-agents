@@ -172,7 +172,7 @@ Check the setup: gh version and features, auth, git, the target repo and its con
 
 read, single document, timeout 1m (max 5m).
 
---merge-queue adds a read-only preflight of the repository's default branch for a merge queue, runnable before the queue is turned on: QUEUE_NO_REQUIRED_CHECKS fails when its effective rules and branch protection require no status check, and QUEUE_TRIGGER_MISSING when no active Actions workflow on it has a merge_group trigger (the latest merge_group run is linked when there is one). Rollout order: make the required checks exist and run on merge_group first, then turn on the queue. A failed preflight exits 9.
+--merge-queue adds a read-only preflight of the repository's default branch for a merge queue, runnable before the queue is turned on: QUEUE_NO_REQUIRED_CHECKS fails when its effective rules and branch protection require no status check, and QUEUE_TRIGGER_MISSING when no active Actions workflow on it has a merge_group trigger (the latest merge_group run is linked when there is one). Rollout order: make the required checks exist and run on merge_group first, then turn on the queue. A failed preflight exits 9, unless an env (4), config (3) or repo (2) exit applies first.
 
 Flags:
 
