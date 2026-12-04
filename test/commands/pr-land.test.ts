@@ -710,6 +710,16 @@ test('issue #11: a schema without beforeCommit (older GHES) fails only the one-o
   assert.equal(s.error?.details?.runIds, undefined);
 });
 
+test("issue #11: the one-off read finds a different removal than the drop's (createdAt differs): its beforeCommit is not used", async () => {
+  const { sim, s } = await droppedForChecks({
+    runs: runsReply(groupRun(802, 'failure')),
+    commitRead: () => reply(removalCommitReply({ createdAt: '2026-10-22T13:00:00Z', beforeCommit: MG })),
+  });
+  assert.equal(removalCommitReads(sim).length, 1);
+  assert.equal(mergeGroupLookups(sim).length, 0);
+  assert.equal(s.error?.details?.runIds, undefined);
+});
+
 test('issue #11: the run lookup fails: MERGE_QUEUE_DROPPED (exit 9) without runIds, never another error', async () => {
   // Upper case as well: the reason is compared without case.
   const { sim, s } = await droppedForChecks({ reason: 'FAILED_CHECKS', runs: forbidden });
