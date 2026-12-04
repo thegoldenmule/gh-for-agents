@@ -55,6 +55,8 @@ export interface LoadPrStatusOptions {
   deadline?: number | undefined;
   request?: MergeRequest;
   scope?: 'full' | 'ci-gate' | 'repository-gate';
+  /** pr status: preview landing with the merge queue's method (MergePolicyInput.previewQueueMethod). */
+  previewQueueMethod?: boolean;
   /** CI’s exact Actions job id and run id, never a check-name glob. */
   selfCheck?: { checkId: number; runId: number };
   /** Baseline names ci wait has aged out itself (buildCiSummary's agedOut); default: the grace rule. */
@@ -156,6 +158,7 @@ export async function loadPrStatus(o: LoadPrStatusOptions): Promise<PrStatusStat
     ...(o.request ? { request: o.request } : {}),
     now: o.clock.now(),
     ...(o.scope ? { scope: o.scope } : {}),
+    ...(o.previewQueueMethod ? { previewQueueMethod: true } : {}),
     ...(excludedChecks.some((e) => e.code === 'CI_SELF_CHECK') ? { selfCheckExcluded: true } : {}),
     ...(o.configSource
       ? { configOrigin: { label: sourceLabel(o.configSource), details: describeSource(o.configSource) } }

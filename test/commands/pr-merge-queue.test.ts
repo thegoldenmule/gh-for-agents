@@ -113,6 +113,15 @@ test("the queue decides the method: a request for another one is METHOD_NOT_ALLO
   fake.expectNoMutations();
 });
 
+test("the queue's method as merge.method still needs an explicit --method: pr status previews it, pr merge does not", async () => {
+  const fake = queueWorld({}, { ...CONFIG, merge: { method: 'rebase', allowedMethods: ['merge', 'rebase'] } });
+  const r = await runMerge(['pr', 'merge', REF], fake);
+  assert.equal(r.exitCode, EXIT.POLICY, r.stdout);
+  assert.deepEqual(codes(r), ['METHOD_NOT_ALLOWED']);
+  assert.match(r.json.error.details.plan.blockers[0].message, /rebase needs an explicit --method rebase/);
+  fake.expectNoMutations();
+});
+
 test("the queue's method still needs merge.allowedMethods: the hint says to ask the user", async () => {
   const fake = queueWorld({}, CONFIG);
   const r = await runMerge(['pr', 'merge', REF, '--method', 'rebase'], fake);

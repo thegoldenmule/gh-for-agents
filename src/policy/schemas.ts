@@ -52,7 +52,11 @@ export const MergeState = z.object({
   mergeStateStatus: z.enum(['BEHIND', 'BLOCKED', 'CLEAN', 'DIRTY', 'DRAFT', 'HAS_HOOKS', 'UNKNOWN', 'UNSTABLE']),
   reviewDecision: z.enum(['APPROVED', 'CHANGES_REQUESTED', 'REVIEW_REQUIRED']).nullable(),
   method: MergeMethod,
-  ready: z.boolean(),
+  ready: z
+    .boolean()
+    .describe(
+      'What pr merge would decide now; with a required merge queue whose method merge.allowedMethods has, a preview of landing with that method',
+    ),
   blockers: z.array(Violation),
   waivers: z.array(Violation),
   warnings: z.array(Violation),
