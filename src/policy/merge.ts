@@ -1,7 +1,9 @@
 // The merge policy engine (02 §8.2–8.4; 03 M6.4). Pure: snapshot, CI summary, feedback, config, overrides
 // and the method request in; a MergePlan out. It is the one engine behind `pr status` (merge.ready and
 // blockers), `pr merge` and `ci wait --until mergeable` (scope `ci-gate`, rows 6–12), so `ready` always
-// means "pr merge would proceed now". All checks run and every violation is reported together.
+// means "pr merge would proceed now". The one difference: pr status asks for no method, so with a required
+// merge queue whose method merge.allowedMethods has, it previews landing with that method (previewQueueMethod)
+// rather than blocking on a missing --method. All checks run and every violation is reported together.
 // Fails closed: an unknown severity or risk ranks high, an `unknown` precondition blocks, and an
 // addressed finding at or above merge.blockOnSeverity whose commit is still unverified counts as open (04).
 import type { Suspicious } from '../ci/key-steps.ts';
@@ -94,6 +96,12 @@ export interface MergePolicyInput {
   selfCheckExcluded?: boolean;
   /** Where ci.expected was read (config/load.ts sourceLabel and describeSource), for CI_PENDING. */
   configOrigin?: ConfigOrigin;
+  /**
+   * pr status only: with no request method, evaluate a required merge queue's reported method as if it
+   * were the explicit --method, when merge.allowedMethods has it. pr merge, pr land and the gates leave it
+   * unset, so they still need the explicit --method.
+   */
+  previewQueueMethod?: boolean;
 }
 
 /** The config source as the CI_PENDING blocker names it: a phrase for the message and JSON for details. */
@@ -130,8 +138,16 @@ const fail = (message: string, details?: Record<string, unknown>): Result => ({
 });
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
+/** The method asked for: --method, or the queue's under previewQueueMethod (see there); else undefined. */
+function requested(i: MergePolicyInput): MergeMethod | undefined {
+  if (i.request?.method) return i.request.method;
+  if (!i.previewQueueMethod) return undefined;
+  const q = queueOf(i.snapshot)?.method ?? null;
+  return q !== null && i.config.merge.allowedMethods.includes(q) ? q : undefined;
+}
+
 function method(i: MergePolicyInput): MergeMethod {
-  return i.request?.method ?? i.config.merge.method;
+  return requested(i) ?? i.config.merge.method;
 }
 
 // ── Individual checks ─────────────────────────────────────────────────────
@@ -182,7 +198,7 @@ function methodNotAllowed(i: MergePolicyInput): Result {
     why.push(`${m} is not in merge.allowedMethods (${i.config.merge.allowedMethods.join(', ')})`);
   }
   // 02 §8.2 row 5 and brief 6: squash or rebase only when explicitly asked for with --method.
-  if (m !== 'merge' && i.request?.method !== m) why.push(`${m} needs an explicit --method ${m}`);
+  if (m !== 'merge' && requested(i) !== m) why.push(`${m} needs an explicit --method ${m}`);
   const queue = queueOf(i.snapshot);
   if (queue) {
     // The queue merges with its own configured method, whatever the request says: a request for another

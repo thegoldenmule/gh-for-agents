@@ -115,11 +115,10 @@ test('a base branch with a merge queue: merge.queue says so, with the method and
     enqueuedAt: null,
     url: QUEUE_URL,
   });
-  // merge.method rebase is the config default, but rebase needs an explicit --method: pr status says so.
-  assert.deepEqual(
-    a.json.merge.blockers.map((b: { code: string }) => b.code),
-    ['METHOD_NOT_ALLOWED'],
-  );
+  // pr status has no --method: merge.ready previews landing with the queue's method, which config allows.
+  assert.equal(a.json.merge.ready, true);
+  assert.equal(a.json.merge.method, 'rebase');
+  assert.deepEqual(a.json.merge.blockers, []);
 
   const queued = install(undefined, {
     pr: workedPr(queueFields({ entry: { state: 'AWAITING_CHECKS', position: 2 } })),
@@ -136,6 +135,22 @@ test('a base branch with a merge queue: merge.queue says so, with the method and
     enqueuedAt: ENQUEUED_AT,
     url: QUEUE_URL,
   });
+  // Already queued, with merge.method merge as the default: no "pass --method rebase" blocker.
+  assert.equal(b.json.merge.ready, true);
+  assert.deepEqual(b.json.merge.blockers, []);
+});
+
+test('a merge queue whose method merge.allowedMethods lacks: pr status still reports METHOD_NOT_ALLOWED', async () => {
+  const fake = install(undefined, { pr: workedPr(queueFields()), config: CONFIG });
+  const r = await run(['pr', 'status', REF], fake);
+  assert.equal(r.exitCode, EXIT.OK, r.stdout);
+  assert.equal(r.json.merge.ready, false);
+  assert.equal(r.json.merge.method, 'merge');
+  assert.deepEqual(
+    r.json.merge.blockers.map((b: { code: string }) => b.code),
+    ['METHOD_NOT_ALLOWED'],
+  );
+  assert.match(r.json.merge.blockers[0].message, /the merge queue for main merges with rebase/);
 });
 
 test('--no-compare-main leaves sameOnMain null, so the red check blocks as CI_RED', async () => {
