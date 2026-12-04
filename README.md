@@ -295,13 +295,19 @@ and links `ghx` onto your `PATH`. `pnpm check` runs typecheck, lint and tests;
 `pnpm pack:test` packs and installs the package into a temp prefix. Releases:
 [RELEASING.md](RELEASING.md).
 
-After installing from a checkout, check startup from the working repository's
-normal shell, not the one you installed from:
+After installing from a checkout, check startup from a fresh shell in the repo
+you work on (the kind your agent runs `ghx` in), not just the one you installed
+from. Agent shells, such as Claude Code's non-interactive one, can find a
+different `node` than your terminal.
 
 ```sh
 command -v ghx   # the link in your --bin-dir
-ghx version      # runtime.version should be 24 or newer
+ghx version      # prints a version document (runtime.name "node"), not ENV_NODE_UNSUPPORTED
 ```
+
+If `command -v ghx` prints nothing, or a path other than your `--bin-dir` link
+(an npm-global `ghx` earlier on `PATH`, say), put your `--bin-dir` earlier on
+`PATH`.
 
 The hook records the absolute path of the Node that ran the install, but the
 linked `ghx` runs `bin/ghx.js` with whichever `node` that shell's `PATH` finds.
