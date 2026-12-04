@@ -28,7 +28,7 @@ import { mergePr } from './merge.ts';
 const Input = z.strictObject({
   pr: z.string().min(1).describe('PR: 3198, #3198, owner/repo#3198 or a PR URL'),
   expectHead: ShaInput.optional().describe(
-    'Land only this head (7–40 hex): wait for the PR to reach it; default the local HEAD when on the PR branch and pushed',
+    'Land only this head (7–40 hex): wait until it is the PR head, else exit 12; default the local HEAD when on the PR branch and pushed',
   ),
   method: MergeMethod.optional().describe(
     'merge (default: merge.method); squash or rebase only when config allows. With a merge queue: must be its method',
@@ -167,7 +167,8 @@ export default defineStreamCommand({
   summary: 'Wait until mergeable, then merge (or queue) pinned to that head; run like ci wait',
   description:
     'ci wait --until mergeable, then pr merge, in one call. The wait binds one head (--expect-head, or the ' +
-    'local HEAD when the cwd is on the PR branch and pushed) and stops with exit 12 if the head moves; the ' +
+    'local HEAD when the cwd is on the PR branch and pushed) only once the PR head itself is that SHA (exit ' +
+    '12, EXPECT_HEAD_NOT_SEEN, if it never is) and stops with exit 12 if the head moves; the ' +
     "merge is pinned to that head and runs pr merge's policy checks. Never merges on red CI (exit 10, with " +
     'the diagnosis), no checks or a conflict (13), a stall (14), a moved head (12) or a merge refusal ' +
     '(error: MERGE_BLOCKED exit 9 or 6, HEAD_MOVED 9). Where the base branch has a merge queue, the PR is ' +
@@ -232,6 +233,8 @@ export default defineStreamCommand({
         stream: false,
         foreground: input.foreground,
         expectHead: input.expectHead,
+        // Land the expected head itself: never one the PR's commits list suggests it moved past (issue #12).
+        exactHead: true,
         rerun: again,
       },
       ctx,
@@ -251,7 +254,13 @@ export default defineStreamCommand({
     if (t.outcome === 'pending' || t.outcome === 'interrupted') {
       doc = { ...base, outcome: t.outcome, exitCode: waited.exitCode, reason: t.reason, next: [again] };
     } else if (!mergeable(t)) {
-      doc = { ...base, outcome: 'not-merged', exitCode: waited.exitCode, reason: t.reason, next: waitNext(t, again) };
+      const next = waitNext(t, again);
+      // The pushed local HEAD never became the head (a stale checkout; someone pushed on top): after
+      // checking it, landing the head as it is takes an explicit --expect-head.
+      if (t.reason === 'expect-head-not-seen' && !input.expectHead && t.headSha) {
+        next.push(landCommand({ ...input, expectHead: t.headSha.slice(0, 7) }));
+      }
+      doc = { ...base, outcome: 'not-merged', exitCode: waited.exitCode, reason: t.reason, next };
     } else {
       try {
         const m = await merge(input, t, ctx, judged, returnAt);
