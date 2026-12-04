@@ -201,7 +201,13 @@ export function queueReadReply(
     entry?: QueueEntryFixture | null;
     mergeCommit?: string | null;
     mergedAt?: string | null;
-    removed?: { createdAt: string; reason?: string | null; actor?: { login: string } | null } | null;
+    removed?: {
+      createdAt: string;
+      reason?: string | null;
+      actor?: { login: string } | null;
+      /** The merge group commit the queue tested. */
+      beforeCommit?: { oid: string } | null;
+    } | null;
   } = {},
 ) {
   return ok({
