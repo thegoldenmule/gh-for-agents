@@ -94,7 +94,7 @@ test('FakeClock: a held promise that rejects holds timers until it settles, then
   assert.equal(clock.heldCount(), 0);
 });
 
-test('FakeClock.advance throws, not hangs, when a hold never settles', async () => {
+test('FakeClock.advance throws, not hangs, when a hold never settles', { timeout: 5_000 }, async () => {
   const clock = new FakeClock(0, { holdCapMs: 50 });
   void holdIo(clock, new Promise(() => {}));
   await assert.rejects(
@@ -104,7 +104,7 @@ test('FakeClock.advance throws, not hangs, when a hold never settles', async () 
   assert.equal(clock.monotonic(), 0, 'no timer fired');
 });
 
-test('FakeClock.advance throws, not deadlocks, when held work waits on fake time', async () => {
+test('FakeClock.advance throws, not deadlocks, when held work waits on fake time', { timeout: 5_000 }, async () => {
   const clock = new FakeClock(0, { holdCapMs: 50 });
   void holdIo(clock, clock.sleep(500));
   await assert.rejects(clock.advance(1_000), /held work waiting on fake time/);
