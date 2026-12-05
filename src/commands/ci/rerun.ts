@@ -91,7 +91,9 @@ export default defineCommand({
     'without a PR, such as main). The run id pins a run target to its commit; --expect-head checks it. Runs still in progress are skipped ' +
     '(RUN_IN_PROGRESS) and runs at ci.maxRerunAttempts (RERUN_LIMIT, default 3). --job reruns matching jobs; ' +
     '--flaky only jobs with flake evidence (NO_FLAKY_CANDIDATES if none), never widening to a real failure: ' +
-    'one job per run at a time, the rest DEFERRED until that run completes. A run GitHub rejected before any job ' +
+    'one job per run at a time, the rest DEFERRED until that run completes. On a PR, failed jobs ci.ignore ' +
+    'matches are never selected, but rerun-failed-jobs would rerun them: in a run with one, a single selected ' +
+    'job is rerun alone (jobs/{id}/rerun), and two or more widen (RERUN_WIDENED) except with --flaky. A run GitHub rejected before any job ' +
     'ran is never rerun (WORKFLOW_INVALID): fix the file and push. A rerun reuses the original merge ' +
     'ref: after a base change, use ghx ci retrigger. ci.ignore does not apply to run:<id>, which names the run: ' +
     'its ignored failed jobs are rerun too (as ghx ci wait run:<id> waits on them).',
@@ -145,6 +147,8 @@ export default defineCommand({
       headSha,
       ciState: subject.summary.state,
       checks: subject.checks,
+      // Never candidates, but rerun-failed-jobs reruns them: a run with one is rerun job by job.
+      ignored: subject.ignoredChecks,
       jobPatterns: (input.job ?? []).map(wildcard),
       maxAttempts: ci.maxRerunAttempts ?? DEFAULT_MAX_RERUN_ATTEMPTS,
       overrideLimit: overrides !== null,
@@ -181,7 +185,7 @@ export default defineCommand({
       }
       flake = new Map(d.jobs.map((j) => [j.jobId, j.flake]));
     }
-    const selection = selectJobs(rerunnable, { ref, headSha, byJob: (input.job ?? []).length > 0, flake });
+    const selection = selectJobs(rerunnable, { ref, headSha, flake });
     for (const w of selection.widened) {
       ctx.warn({
         code: 'RERUN_WIDENED',

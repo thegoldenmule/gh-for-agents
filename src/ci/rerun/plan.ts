@@ -4,8 +4,11 @@
 // its file is the same on every attempt, so it is skipped as WORKFLOW_INVALID. With nothing left:
 // WORKFLOW_INVALID > NO_FAILED_RUNS > RUN_IN_PROGRESS > RERUN_LIMIT.
 //
-// Targeting: a run is rerun with `rerun-failed-jobs`, except that one selected job (--job/--flaky) out of
-// several red ones goes through `jobs/{id}/rerun`. GitHub refuses a second job rerun while the run is going
+// Candidates are the red jobs ci.ignore keeps (and --job selects), but a run's red jobs include its ignored
+// ones: `rerun-failed-jobs` reruns every failed job of the run, ignored or not.
+//
+// Targeting: a run is rerun with `rerun-failed-jobs` when every red job is selected; one selected job out
+// of several red ones (ignored ones included) goes through `jobs/{id}/rerun`. GitHub refuses a second job rerun while the run is going
 // again ("This workflow is already running"). A --job selection of two or more jobs widens to the run's
 // failed jobs (RERUN_WIDENED). --flaky never widens (04 final review): it reruns the run's failed jobs only
 // when every red job is a candidate; otherwise it reruns one candidate and defers the rest (DEFERRED), to
@@ -46,9 +49,9 @@ export interface RunGroup {
   workflow: string;
   attempt: number;
   url: string;
-  /** Every red job of the run on H. */
+  /** Every red job of the run on H, ci.ignore matches included: what rerun-failed-jobs reruns. */
   red: RedJob[];
-  /** The red jobs --job selects (all of them without --job). */
+  /** The candidates: the red jobs ci.ignore keeps that --job selects (all of those without --job). */
   matched: RedJob[];
 }
 
@@ -65,6 +68,11 @@ export interface ClassifyInput {
   ciState: CiSummary['state'];
   /** Considered checks (ci.ignore applied). */
   checks: readonly Check[];
+  /**
+   * The checks ci.ignore removed: never candidates, but rerun-failed-jobs reruns their failed jobs too, so
+   * they count among a run's red jobs.
+   */
+  ignored?: readonly Check[];
   /** --job globs, compiled; empty means every red job. */
   jobPatterns: readonly RegExp[];
   maxAttempts: number;
@@ -116,6 +124,7 @@ export function classifyRuns(i: ClassifyInput, runs: ReadonlyMap<number, Actions
   const red = i.checks.filter(isRedJob);
   const rerunnable: RunGroup[] = [];
   const skipped: Skipped[] = i.checks.filter(isRejectedRun).map(rejectedSkip);
+  const ignoredRed = (i.ignored ?? []).filter(isRedJob);
   for (const runId of new Set(red.filter((c) => matchesJob(c, i.jobPatterns)).map((c) => c.runId))) {
     const row = runs.get(runId);
     // Only runs on the head count [G-SHA]; a row for another commit is not this PR's CI.
@@ -133,7 +142,7 @@ export function classifyRuns(i: ClassifyInput, runs: ReadonlyMap<number, Actions
         workflow,
         attempt,
         url: runUrl(i.repo, runId),
-        red: jobs,
+        red: [...jobs, ...ignoredRed.filter((c) => c.runId === runId)],
         matched: jobs.filter((c) => matchesJob(c, i.jobPatterns)),
       });
     }
@@ -244,8 +253,6 @@ export interface RerunAction {
 export interface SelectInput {
   ref: string;
   headSha: string;
-  /** --job given. */
-  byJob: boolean;
   /** --flaky: flake per job id (a job missing here was not assessed and is not a candidate). */
   flake: ReadonlyMap<number, Flake> | null;
 }
@@ -273,9 +280,9 @@ export function selectJobs(groups: readonly RunGroup[], i: SelectInput): Selecti
       ? selected.map((c) => ({ job: c.name, jobId: c.jobId, ...(flake.get(c.jobId) as Flake) }))
       : null;
     const base = { runId: g.runId, workflow: g.workflow, previousAttempt: g.attempt, url: g.url, flake: evidence };
-    const filtered = i.byJob || flake !== null;
+    // Without --job or --flaky, `selected` falls short of `red` only by the ignored red jobs.
     const all = selected.length === g.red.length;
-    if (filtered && !all && (selected.length === 1 || flake !== null)) {
+    if (!all && (selected.length === 1 || flake !== null)) {
       const [job, ...rest] = selected as [RedJob, ...RedJob[]];
       actions.push({
         ...base,
@@ -296,7 +303,7 @@ export function selectJobs(groups: readonly RunGroup[], i: SelectInput): Selecti
       }
       continue;
     }
-    if (filtered && !all) {
+    if (!all) {
       const names = new Set(selected.map((c) => c.jobId));
       widened.push({
         runId: g.runId,
