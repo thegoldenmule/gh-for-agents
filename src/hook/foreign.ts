@@ -1,12 +1,13 @@
 // Which repo a raw gh invocation targets, for the hook's enforcement scope (04 "enforcement scope"). The
 // hook enforces where the event's cwd has .github/ghx.json, but `gh pr view 1 -R nodejs/node` run from
 // that checkout is about another repo, which never adopted ghx. An invocation that names a repo
-// explicitly (-R/--repo, a github URL argument, or a literal `gh api repos/<o>/<r>/…` path) is judged by
+// explicitly (-R/--repo, a github URL selector, or a literal `gh api repos/<o>/<r>/…` endpoint) is judged by
 // that repo: when it is not one of the checkout's own remotes it is foreign, and the hook lets it through
 // (ghx cannot know a remote repo's config). Filesystem only: the remotes come from the checkout's git
 // config file, never a git spawn. Any doubt (unreadable config, no remotes) makes a named repo foreign.
 import { readFileSync, statSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
+import { apiPath, apiShape } from '../gh/guard.ts';
 import { takeRepoFlag } from '../passthrough/policy.ts';
 import { repoRoot } from './repo.ts';
 import type { Invocation } from './shell.ts';
@@ -93,56 +94,34 @@ export function localRepoSlugs(cwd: unknown): Set<string> {
   return out;
 }
 
-/** gh api flags whose value is the next word (so it is not the endpoint). */
-const API_VALUE_FLAGS = new Set([
-  '-X',
-  '--method',
-  '-H',
-  '--header',
-  '-f',
-  '--raw-field',
-  '-F',
-  '--field',
-  '--input',
-  '-q',
-  '--jq',
-  '-t',
-  '--template',
-  '-p',
-  '--preview',
-  '--hostname',
-  '--cache',
-]);
-
-/** The endpoint of a `gh api` argv (after `api`): its first positional. */
-function apiEndpoint(args: readonly string[]): string | undefined {
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i] as string;
-    if (!a.startsWith('-')) return a;
-    if (!a.includes('=') && API_VALUE_FLAGS.has(a)) i++;
-  }
-  return undefined;
-}
-
 /** A placeholder path segment (`{owner}`, `:owner`, `<o>`) names the current repo, not another one. */
 const PLACEHOLDER = /^[{:<]/;
 
-/** The repo a gh invocation names explicitly (lowercase `owner/name`), or undefined when it names none. */
+/**
+ * The repo a gh invocation targets explicitly (lowercase `owner/name`), or undefined when it names none or
+ * the hook cannot be sure which: being sure matters, because a foreign call skips enforcement, wrapped
+ * writes included. So it reads the argv the way gh does, and any doubt means "this repo":
+ * - gh api: the endpoint as apiShape (the guard's and passthrough's parser) reads it, in any spelling (a
+ *   leading /, a full URL), so a flag value (`-iq repos/other/x`) is never taken for it; a parse that is
+ *   not clean names nothing. gh api has no -R.
+ * - otherwise a URL selector, which gh prefers to -R, but only straight after the command words, the one
+ *   place it cannot be a flag's value (`--body https://github.com/other/x/pull/2` names nothing);
+ * - else -R/--repo.
+ */
 export function namedRepo(inv: Invocation): string | undefined {
   const { rest, repo } = takeRepoFlag(inv.argv.slice(1));
-  if (repo !== undefined) return repoSlugOf(repo);
   if (rest[0] === 'api') {
-    const path = apiEndpoint(rest.slice(1));
-    const m = path === undefined ? null : /^\/?repos\/([^/]+)\/([^/?]+)/.exec(path);
+    const shape = apiShape(rest);
+    if (shape.ambiguous || shape.endpoint === undefined) return undefined;
+    const m = /^repos\/([^/]+)\/([^/]+)/.exec(apiPath(shape.endpoint));
     if (m && !PLACEHOLDER.test(m[1] as string) && !PLACEHOLDER.test(m[2] as string)) {
       return repoSlugOf(`${m[1]}/${m[2]}`);
     }
     return undefined;
   }
-  for (const a of rest) {
-    if (/^https?:\/\/[^/]+\/[^/]+\/[^/]+/i.test(a)) return repoSlugOf(a);
-  }
-  return undefined;
+  const selector = rest[2];
+  if (selector !== undefined && /^https?:\/\/[^/]+\/[^/]+\/[^/]+/i.test(selector)) return repoSlugOf(selector);
+  return repo !== undefined ? repoSlugOf(repo) : undefined;
 }
 
 /**

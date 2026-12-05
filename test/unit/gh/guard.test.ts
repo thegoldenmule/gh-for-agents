@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { apiShape, isGraphqlMutation, isMutating, isReadAllowed } from '../../../src/gh/guard.ts';
+import { apiPath, apiShape, isGraphqlMutation, isMutating, isReadAllowed } from '../../../src/gh/guard.ts';
 
 const READS: string[][] = [
   ['pr', 'view', '1', '--json', 'title'],
@@ -130,6 +130,34 @@ test('apiShape finds endpoint, method, fields and headers', () => {
   assert.deepEqual(s.fields, { title: 't' });
   assert.deepEqual(s.headers, ['Accept: x']);
   assert.equal(apiShape(['api', 'x', '-f', 'a=b']).method, 'POST');
+});
+
+test('apiShape: the last method wins (pflag); positionals include extras and everything after --', () => {
+  assert.equal(apiShape(['api', '-X', 'GET', '--method=put', 'x']).method, 'PUT');
+  assert.equal(apiShape(['api', '-iXPUT', 'x']).method, 'PUT');
+  assert.deepEqual(apiShape(['api', '-H', 'h: v', 'x']).positionals, ['x']);
+  const s = apiShape(['api', 'a', 'b', '--', '-X', 'c']);
+  assert.ok(s.ambiguous);
+  assert.deepEqual(s.positionals, ['a', 'b', '-X', 'c']);
+});
+
+test('apiPath: one spelling per endpoint', () => {
+  const merge = 'repos/o/r/pulls/1/merge';
+  for (const e of [
+    merge,
+    `/${merge}`,
+    `//${merge}//`,
+    `${merge}?merge_method=squash`,
+    `${merge}#x`,
+    `https://api.github.com/${merge}`,
+    `HTTPS://api.github.com/${merge}/?a=b`,
+    `https://ghe.example.com/api/v3/${merge}`,
+    'repos/o/r/pulls/1/%6Derge',
+  ]) {
+    assert.equal(apiPath(e), merge, e);
+  }
+  assert.equal(apiPath('api/v3/repos/o/r'), 'api/v3/repos/o/r', 'only a URL drops /api/v3');
+  assert.equal(apiPath('repos/o/r/contents/%E0%A4%A'), 'repos/o/r/contents/%E0%A4%A', 'bad escapes stay');
 });
 
 test('isGraphqlMutation', () => {

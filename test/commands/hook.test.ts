@@ -425,6 +425,123 @@ test('a wrapped gh write that carries the flag still reports wrapped-write', () 
   }
 });
 
+// --- gh api writes to wrapped endpoints, in every spelling (predates #21) ---
+
+// The hook matched the replaces pattern `gh api -X PUT repos/{owner}/{repo}/pulls/{n}/merge` literally, so
+// only `-X PUT`/`-X=PUT` counted: `--method PUT`, `-XPUT` and the rest merged with no reply in any mode.
+// Methods and endpoints now go through apiShape/apiPath, the parser passthrough uses.
+const METHOD_SPELLINGS = (m: string): string[] => [
+  `-X ${m}`,
+  `-X${m}`,
+  `-X=${m}`,
+  `-iX${m}`,
+  `-X ${m.toLowerCase()}`,
+  `--method ${m}`,
+  `--method=${m}`,
+  `--method ${m.toLowerCase()}`,
+  `-X GET --method ${m}`, // the last one wins, as in pflag
+];
+const ENDPOINT_SPELLINGS = (path: string): string[] => [
+  `repos/o/r/${path}`,
+  `repos/{owner}/{repo}/${path}`,
+  `/repos/o/r/${path}`,
+  `https://api.github.com/repos/o/r/${path}`,
+  `https://ghe.example.com/api/v3/repos/o/r/${path}`,
+  `'repos/o/r/${path}?x=1'`,
+  `repos/o/r/${path}/`,
+  `repos/O/R/${path}`,
+];
+
+/** Every spelling of `method endpoint`, plus the implicit POST of fields and --input when `post`. */
+function apiWrites(method: string, path: string, post: boolean): string[] {
+  const out: string[] = [];
+  for (const e of ENDPOINT_SPELLINGS(path)) {
+    for (const m of METHOD_SPELLINGS(method)) out.push(`gh api ${m} ${e}`, `gh api ${e} ${m}`);
+  }
+  out.push(
+    `gh api -X ${method} -- repos/o/r/${path}`,
+    `gh api -iq repos/other/x -X ${method} repos/o/r/${path}`,
+    `gh api -H 'Accept: application/json' --method ${method} repos/o/r/${path} --allow-escape-sequences`,
+  );
+  if (post) {
+    for (const f of ['-f body=x', '-F body=x', '--field body=x', '--raw-field=body=x', '--input b.json', '-fbody=x']) {
+      out.push(`gh api repos/o/r/${path} ${f}`, `gh api ${f} /repos/{owner}/{repo}/${path}`);
+    }
+  }
+  return out;
+}
+
+test('a gh api merge is a wrapped write in every pflag spelling of PUT and of the endpoint, in every mode', () => {
+  const cases = [...apiWrites('PUT', 'pulls/1/merge', false), 'gh api repos/o/r/pulls/1/merge -f merge_method=squash'];
+  for (const c of cases) {
+    for (const mode of MODES) {
+      const d = rule(c, mode);
+      assert.equal(d.rule, 'wrapped-write', `${mode}: ${c}`);
+      assert.equal(d.out?.hookSpecificOutput.permissionDecision, 'deny', `${mode}: ${c}`);
+    }
+  }
+});
+
+test('a gh api comment (POST to issues or pulls comments) is a wrapped write in every spelling, in every mode', () => {
+  for (const path of ['issues/12/comments', 'pulls/12/comments']) {
+    for (const c of apiWrites('POST', path, true)) {
+      for (const mode of MODES) assert.equal(rule(c, mode).rule, 'wrapped-write', `${mode}: ${c}`);
+    }
+  }
+});
+
+test('reads of those endpoints stay reads; another endpoint or a foreign repo is not a wrapped write', () => {
+  for (const c of [
+    'gh api repos/o/r/pulls/1/merge',
+    'gh api -X GET repos/o/r/pulls/1/merge',
+    'gh api --method=get https://api.github.com/repos/o/r/pulls/1/merge',
+  ]) {
+    for (const mode of MODES) assert.deepEqual(rule(c, mode), { out: null, rule: null }, `${mode}: ${c}`);
+  }
+  // GET comments is still the pr feedback suggestion, by mode.
+  assert.equal(rule('gh api --method GET /repos/o/r/issues/12/comments', 'ask').rule, 'replaces');
+  assert.equal(rule('gh api -X PUT repos/o/r/pulls/1/merged', 'deny').rule, null);
+  const other = (slug: string) => slug === 'o/r';
+  for (const c of [
+    'gh api --method PUT repos/nodejs/node/pulls/1/merge',
+    'gh api -XPUT https://api.github.com/repos/nodejs/node/pulls/1/merge',
+  ]) {
+    assert.equal(decideHookRule(bash(c), 'deny', true, { sameRepo: other }).rule, null, c);
+  }
+});
+
+// A gh call naming another repo skips enforcement, so naming one must not be fakeable: a URL that is a
+// flag's value, or a -R that a URL selector overrides (gh prefers the URL), named a foreign repo while gh
+// wrote to this one.
+test('a decoy foreign repo in a flag value does not exempt a wrapped write', () => {
+  const sameRepo = (slug: string) => slug === 'o/r';
+  for (const c of [
+    'gh pr merge 1 --body https://github.com/nodejs/node/pull/2',
+    'gh pr merge 1 -t https://github.com/nodejs/node/pull/2',
+    'gh pr merge -dt https://github.com/nodejs/node/pull/2 1',
+    'gh pr merge --squash --subject https://github.com/nodejs/node/pull/2',
+    'gh pr comment 12 --body https://github.com/nodejs/node/issues/3',
+    'gh pr merge https://github.com/o/r/pull/1 -R nodejs/node',
+    'gh -R nodejs/node pr merge https://github.com/o/r/pull/1',
+    'gh api -iq repos/nodejs/node -X PUT repos/o/r/pulls/1/merge',
+    "gh api -H 'X-Repo: repos/nodejs/node' --method PUT repos/o/r/pulls/1/merge",
+    'gh api -X PUT repos/nodejs/node/x -- repos/o/r/pulls/1/merge',
+  ]) {
+    for (const mode of MODES) {
+      assert.equal(decideHookRule(bash(c), mode, true, { sameRepo }).rule, 'wrapped-write', `${mode}: ${c}`);
+    }
+  }
+  // A real foreign target is still out of scope.
+  for (const c of [
+    'gh pr merge 1 -R nodejs/node',
+    'gh pr merge https://github.com/nodejs/node/pull/1 --squash',
+    'gh pr merge https://github.com/nodejs/node/pull/1 -R o/r',
+    'gh api --method PUT repos/nodejs/node/pulls/1/merge',
+  ]) {
+    assert.equal(decideHookRule(bash(c), 'deny', true, { sameRepo }).rule, null, c);
+  }
+});
+
 test('gh with --allow-escape-sequences is denied in every mode, naming what ghx offers instead', async () => {
   const cases: [string, RegExp][] = [
     ['gh pr diff 1 --allow-escape-sequences', /ghx pr diff 1 --name-only\. .*git fetch origin pull\/1\/head/],

@@ -69,6 +69,35 @@ export interface ApiCallShape {
    * ambiguous here), not a flag value that happens to spell it (`-H --allow-escape-sequences`).
    */
   escapeFlags: number[];
+  /**
+   * Every token pflag would read as a positional, in order: the endpoint, any extra, and everything after
+   * a `--`. When the parse is ambiguous, one of these may be the endpoint gh actually calls.
+   */
+  positionals: string[];
+}
+
+/**
+ * An endpoint as GitHub routes it, for comparing endpoints however they are spelled: no scheme and host
+ * (gh takes a full URL; GHES's /api/v3 prefix goes too), no query or fragment, no leading, trailing or
+ * repeated slashes, and each segment percent-decoded. `https://api.github.com/repos/o/r/pulls/1/merge/?x=1`
+ * and `/repos/o/r/pulls/1/merge` are both `repos/o/r/pulls/1/merge`.
+ */
+export function apiPath(endpoint: string): string {
+  let p = endpoint.trim();
+  const url = /^[a-z][a-z0-9+.-]*:\/\/[^/?#]*(.*)$/i.exec(p);
+  if (url) p = (url[1] as string).replace(/^\/+api\/v3(?=\/|$)/i, '');
+  const segs = p
+    .replace(/[?#].*$/, '')
+    .split('/')
+    .filter((x) => x !== '')
+    .map((x) => {
+      try {
+        return decodeURIComponent(x);
+      } catch {
+        return x;
+      }
+    });
+  return segs.join('/');
 }
 
 /**
@@ -86,6 +115,7 @@ export function apiShape(args: readonly string[]): ApiCallShape {
   const fieldList: ApiCallShape['fieldList'] = [];
   const headers: string[] = [];
   const escapeFlags: number[] = [];
+  const positionals: string[] = [];
   const take = (flag: string, value: string | undefined): void => {
     if (value === undefined) {
       ambiguous = true;
@@ -112,6 +142,7 @@ export function apiShape(args: readonly string[]): ApiCallShape {
     const a = args[i] ?? '';
     if (a === '--') {
       ambiguous = true; // ghx never emits it; refuse rather than reason about what follows.
+      positionals.push(...args.slice(i + 1));
       break;
     }
     if (a.startsWith('--')) {
@@ -138,6 +169,7 @@ export function apiShape(args: readonly string[]): ApiCallShape {
       }
       continue;
     }
+    positionals.push(a);
     if (endpoint === undefined) endpoint = a;
     else ambiguous = true;
   }
@@ -152,6 +184,7 @@ export function apiShape(args: readonly string[]): ApiCallShape {
     input,
     ambiguous,
     escapeFlags,
+    positionals,
   };
 }
 

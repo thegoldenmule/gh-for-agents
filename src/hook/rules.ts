@@ -12,6 +12,7 @@
 // literal gh api repos/o/r path) is judged by that repo, not the cwd: unless it is one of the checkout's
 // own remotes, it is out of scope too (src/hook/foreign.ts).
 import type { Clock } from '../core/clock.ts';
+import { apiPath, apiShape } from '../gh/guard.ts';
 import {
   decide,
   escapeAlternatives,
@@ -124,12 +125,19 @@ function ciWaitCommand(polls: readonly Invocation[]): string {
 
 const loopReason = (cmd: string, subagent: boolean): string => `Don't poll CI. ${runWaitAdvice(cmd, subagent)}`;
 
-/** Does a raw invocation match a spec `replaces` pattern? Placeholders ({x}, <x>) match one path segment. */
+/**
+ * Does a raw invocation match a spec `replaces` pattern? Placeholders ({x}, <x>) match one path segment.
+ * A `gh api` pattern is matched by meaning, not spelling (callsApiPattern).
+ */
 export function matchesPattern(pattern: string, argv: readonly string[]): boolean {
   const p = pattern.trim().split(/\s+/);
   if (p[0] !== 'gh' || base0(argv) !== 'gh') return false;
   const patArgs = p.slice(1);
   const args = argv.slice(1);
+  if (patArgs[0] === 'api') {
+    const pat = apiPattern(patArgs);
+    return args[0] === 'api' && pat !== undefined && callsApiPattern(pat, args, false);
+  }
   const patPos = positionals(patArgs);
   const argPos = positionals(args).map((a) => a.replace(/^\//, ''));
   if (patPos.length > argPos.length) return false;
@@ -155,12 +163,60 @@ function base0(argv: readonly string[]): string {
   return h.slice(h.lastIndexOf('/') + 1);
 }
 
-function segmentRegex(tok: string): RegExp {
+function segmentRegex(tok: string, flags = ''): RegExp {
   const src = tok
     .split(/(\{[^}]*\}|<[^>]*>)/)
     .map((part, i) => (i % 2 === 1 ? '[^/\\s]+' : part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
     .join('');
-  return new RegExp(`^${src}$`);
+  return new RegExp(`^${src}$`, flags);
+}
+
+/** A `gh api` replaces pattern, read by the guard's own parser: its endpoint's segments, and its method if it names one. */
+interface ApiPattern {
+  segments: RegExp[];
+  method?: string;
+}
+
+function apiPattern(patArgs: readonly string[]): ApiPattern | undefined {
+  const shape = apiShape(patArgs);
+  if (shape.endpoint === undefined) return undefined;
+  const named = patArgs.some((a) => a === '--method' || a.startsWith('--method=') || /^-X/.test(a));
+  return {
+    segments: apiPath(shape.endpoint)
+      .split('/')
+      .map((t) => segmentRegex(t, 'i')),
+    ...(named ? { method: shape.method } : {}),
+  };
+}
+
+/**
+ * Does a `gh api` argv (without 'gh') call the pattern's endpoint, with the pattern's method unless
+ * `anyMethod`? Both sides go through apiShape, the parser passthrough's decideApi uses, so every pflag
+ * spelling counts (-X PUT, -XPUT, -X=PUT, -iXPUT, --method put, --method=PUT; the last one wins), and so
+ * does gh's implicit POST for -f/-F/--field/--raw-field/--input. Endpoints compare by apiPath: a leading
+ * /, a full https://api.github.com/… URL, a ?query or a trailing / changes nothing, and {owner}/{repo}
+ * fill a placeholder segment. When the parse is ambiguous, every positional is a candidate endpoint.
+ */
+function callsApiPattern(pat: ApiPattern, args: readonly string[], anyMethod: boolean): boolean {
+  const shape = apiShape(args);
+  const candidates = shape.ambiguous ? shape.positionals : shape.endpoint === undefined ? [] : [shape.endpoint];
+  const hit = candidates.some((e) => {
+    const segs = apiPath(e).split('/');
+    return segs.length === pat.segments.length && pat.segments.every((re, i) => re.test(segs[i] as string));
+  });
+  return hit && (anyMethod || pat.method === undefined || shape.method === pat.method);
+}
+
+let apiPatterns: ApiPattern[] | undefined;
+
+/** Every `gh api` endpoint a ghx command replaces (merge, comments, job logs, …), parsed once. */
+function wrappedApiPatterns(): ApiPattern[] {
+  apiPatterns ??= REPLACES_TABLE.flatMap((e) => {
+    const p = e.pattern.trim().split(/\s+/);
+    const pat = p[0] === 'gh' && p[1] === 'api' && !e.pattern.includes('&&') ? apiPattern(p.slice(1)) : undefined;
+    return pat === undefined ? [] : [pat];
+  });
+  return apiPatterns;
 }
 
 /** A bare `gh <group> <verb>` entry (gh run list) is an allowlisted read; it only counts inside a loop. */
@@ -201,17 +257,20 @@ function replacementReason(inv: Invocation): string | undefined {
   return undefined;
 }
 
-/** Is it a raw gh write that ghx wraps: a wrapped verb (pr merge, …) or a gh api write to a wrapped endpoint? */
+/**
+ * Is it a raw gh write that ghx wraps: a wrapped verb (pr merge, …) or a gh api write to an endpoint a
+ * ghx command replaces, with any method? A gh api call is a write unless it parses cleanly as a GET
+ * without fields, the same line decideApi draws.
+ */
 function isWrappedWrite(inv: Invocation): boolean {
   const raw = inv.argv.slice(1);
+  if (raw[0] === 'api') {
+    const shape = apiShape(raw);
+    const write = shape.ambiguous || shape.method !== 'GET' || shape.hasFields;
+    return write && wrappedApiPatterns().some((p) => callsApiPattern(p, raw, true));
+  }
   const d = decide(raw);
-  if (d.kind !== 'refuse') return false;
-  if (d.wrapped !== undefined) return WRAPPED_WRITES.has(d.wrapped);
-  return (
-    d.error.code === 'PASSTHROUGH_WRITE_REFUSED' &&
-    raw[0] === 'api' &&
-    REPLACES_TABLE.some((e) => !e.pattern.includes('&&') && matchesPattern(e.pattern, inv.argv))
-  );
+  return d.kind === 'refuse' && d.wrapped !== undefined && WRAPPED_WRITES.has(d.wrapped);
 }
 
 const WRITE_DENIED =
