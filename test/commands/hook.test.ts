@@ -425,6 +425,45 @@ test('a wrapped gh write that carries the flag still reports wrapped-write', () 
   }
 });
 
+test('gh with --allow-escape-sequences is denied in every mode, naming what ghx offers instead', async () => {
+  const cases: [string, RegExp][] = [
+    ['gh pr diff 1 --allow-escape-sequences', /ghx pr diff 1 --name-only\. .*git fetch origin pull\/1\/head/],
+    ['gh -R o/r pr diff 1 --allow-escape-sequences', /ghx pr diff 1 --name-only -R o\/r/],
+    ['gh pr diff --allow-escape-sequences=true 7 -R o/r', /ghx pr diff 7 --name-only -R o\/r/],
+    ['gh pr diff 1 --allow-escape-sequences > /tmp/d.patch', /--name-only/],
+    ['cd repo && gh pr diff 1 --allow-escape-sequences | less', /git fetch origin pull\/1\/head/],
+    ['git fetch && gh pr diff 1 --allow-escape-sequences && echo done', /ghx pr diff/],
+    ['gh api repos/o/r/pulls/1 --allow-escape-sequences', /JSON output never needs it/],
+    ['gh api repos/o/r/actions/jobs/1/logs --allow-escape-sequences', /ghx ci why job:<id>.*failing\.logPath/],
+    ['gh api repos/{owner}/{repo}/actions/jobs/1/logs --allow-escape-sequences | tail', /ghx ci why job:<id>/],
+    ['gh run view 1 --log --allow-escape-sequences', /ghx ci why job:<id>/],
+    ['gh gist view abc --allow-escape-sequences', /without the flag/],
+    ['gh release download v1 -p notes.txt -O - --allow-escape-sequences', /--output <file>.* -D <dir>/],
+  ];
+  for (const [c, re] of cases) {
+    for (const mode of MODES) {
+      for (const make of [bash, monitor]) {
+        const d = decideHookRule(make(c), mode);
+        assert.equal(d.rule, 'escape-sequences', `${mode}: ${c}`);
+        assert.equal(d.out?.hookSpecificOutput.permissionDecision, 'deny', `${mode}: ${c}`);
+        assert.match(reason(d.out), re, `${mode}: ${c}`);
+        assert.match(reason(d.out), /denied in every mode/, `${mode}: ${c}`);
+        assert.doesNotMatch(reason(d.out), /Raw gh writes/, `not a write: ${c}`);
+      }
+    }
+  }
+  const { out } = await hook(JSON.stringify(bash('gh api repos/o/r/actions/jobs/1/logs --allow-escape-sequences')), {
+    GHX_HOOK_MODE: 'off',
+  });
+  assert.equal(out?.hookSpecificOutput.permissionDecision, 'deny');
+});
+
+test('without the flag (or after --), gh pr diff is still allowed in every mode', () => {
+  for (const c of ['gh pr diff 1', 'gh -R o/r pr diff 1 --name-only', 'gh pr diff 1 -- --allow-escape-sequences']) {
+    for (const mode of MODES) assert.deepEqual(rule(c, mode), { out: null, rule: null }, `${mode}: ${c}`);
+  }
+});
+
 test('a foreground ghx ci wait chained with a raw write is denied, not rewritten', () => {
   const out = decideHook(bash('ghx ci wait 1 && gh pr merge 1'), 'ask');
   assert.equal(out?.hookSpecificOutput.permissionDecision, 'deny');

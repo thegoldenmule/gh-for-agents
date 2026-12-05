@@ -4,7 +4,7 @@ The steering kit is opt-in. It has two parts that work separately or together:
 
 1. **`ghx hook claude-pretooluse`, a PreToolUse hook.** It does three things:
    - It places `ghx ci wait` and `ghx pr land`, in any repo. The main thread's go to the background; a subagent's run in the foreground with `--foreground`, which returns within 9 minutes.
-   - In a repo that has `.github/ghx.json`, it denies a raw gh write that ghx wraps, in every mode, including forms with `-R`/`--repo` that deny rules can't match.
+   - In a repo that has `.github/ghx.json`, it denies a raw gh write that ghx wraps, in every mode, including forms with `-R`/`--repo` that deny rules can't match. It also denies any gh call with `--allow-escape-sequences`, in every mode.
    - In such a repo, it suggests the ghx replacement when an agent reaches for a raw gh read or polls CI in a loop.
 
    Elsewhere it says nothing about gh. Read suggestions are denied by default, so the agent gets the replacement and runs it without stopping for you. The hook fails open.
@@ -67,7 +67,7 @@ This is what `ghx install --scope project` merges in, for reference or to instal
   - `gh pr reopen` is also wrapped (by `ghx ci retrigger`), but it is left out because reopening a PR is sometimes legitimate. Add `"Bash(gh pr reopen:*)"` if you want ghx to own it too.
 - **Why a repo wants both.** `permissions.deny` rules match the command as typed, from the start. gh also takes `-R`/`--repo` before the command words, so `Bash(gh pr merge:*)` does not match `gh -R o/r pr merge 12` or `gh --repo=o/r pr create`. You also can't write a prefix rule for every repo. The hook parses the command, finds the gh command wherever the repo flag sits, and denies these writes. The deny rules still block the plain forms when the hook isn't running: when it isn't installed, when `ghx` isn't on the hook's `PATH`, or when it fails open on an internal error.
 - **Either part works alone**, but neither covers everything alone. Where both match, both deny.
-- **To ask about read suggestions instead of denying them**, set the mode in the same file: `"env": { "GHX_HOOK_MODE": "ask" }`. Use `"off"` to silence suggestions and the wait placement rewrite. Wrapped writes are denied in every mode.
+- **To ask about read suggestions instead of denying them**, set the mode in the same file: `"env": { "GHX_HOOK_MODE": "ask" }`. Use `"off"` to silence suggestions and the wait placement rewrite. Wrapped writes and `--allow-escape-sequences` are denied in every mode.
 - By hand, `ghx` has to be on the `PATH` that Claude Code runs hooks with. Otherwise use the absolute path to the `ghx` binary (or to `bin/ghx.js` for npm), as `ghx install` does.
 
 ## The hook
@@ -92,6 +92,7 @@ In a configured repo it handles these cases:
 | Bash or Monitor: gh polling CI in a loop. That means `gh pr checks`, `gh run watch`, `gh run list`, `gh run view`, a check-runs or statuses `gh api` GET, `ghx pr status`, `ghx ci wait` or `ghx pr land`, inside `while`/`until`, `watch`, or next to a `sleep` (a `for` over a fixed list, such as one status per PR, is not polling on its own) | `deny`, with a reason naming `ghx ci wait <pr>`: with `run_in_background: true` in the main thread, in the foreground with `--foreground` in a subagent. The PR number, or `run:<id>` for a `gh run` command, is taken from the command when it is there |
 | Monitor running `ghx ci wait` or `ghx pr land` | `deny`, with the same main-thread or subagent advice |
 | Bash or Monitor: a gh read that ghx wraps (`gh pr view`, `gh pr checks`, `gh run view --log`, `gh run watch`, …), or `gh pr reopen` | `deny`, with a reason quoting the exact replacement, such as `ghx pr status 3266` or `ghx ci why run:123`. (Typed as `ghx pr view 3266`, the same read runs `ghx pr status` with a `REDIRECTED` warning instead; the hook only sees raw gh) |
+| Bash or Monitor: any gh call with `--allow-escape-sequences` (bare or `=value`, before any `--`), such as `gh pr diff 12 --allow-escape-sequences`, `gh api …/actions/jobs/<id>/logs --allow-escape-sequences`, `gh gist view …` or `gh release download … -O -`. gh 2.97.0+ takes the flag on `api`, `pr diff`, `gist view` and `release download` to print output that holds raw terminal escape sequences, which can rewrite what a terminal or the transcript shows | `deny` in **every** mode, including `off`, logged as rule `escape-sequences`. The reason names what to run instead: `ghx pr diff <n> --name-only` or `git fetch origin pull/<n>/head` and a local `git diff` for a diff, `ghx ci why job:<id>` for a job log (it writes the log, cleaned, to `failing.logPath`), `--output <file>` or `-D <dir>` for a release asset. It runs after the wrapped-write check, so a wrapped write that also carries the flag is still reported as a wrapped write |
 | Anything else, including allowlisted gh reads such as `gh pr diff` or a single `gh run list` | No output: the call goes ahead as usual |
 
 The replacements come from two sources, so they stay in step with the commands:
@@ -99,13 +100,13 @@ The replacements come from two sources, so they stay in step with the commands:
 - the passthrough refusal table in `src/passthrough/policy.ts`, which builds the exact replacement argv;
 - every command spec's `replaces` list, generated into `src/hook/replaces.generated.json` by `pnpm docs:gen`.
 
-**Modes.** `GHX_HOOK_MODE` picks how a read suggestion is delivered. It never changes the reply to a wrapped write, which is always `deny`:
+**Modes.** `GHX_HOOK_MODE` picks how a read suggestion is delivered. It never changes the reply to a wrapped write or to a gh call with `--allow-escape-sequences`, which is always `deny`:
 
 | `GHX_HOOK_MODE` | Effect on suggestions |
 |---|---|
 | `deny` (default; also any unrecognised value) | `permissionDecision: "deny"`. The agent gets the reason and runs the ghx replacement, with no one in the loop |
 | `ask` | `permissionDecision: "ask"`. You get a permission dialog showing the reason; the agent waits on it and sees the reason only if you refuse. In auto mode and in background subagents, that stalls the run until someone answers |
-| `off` | No suggestions and no wait placement rewrite. Wrapped writes are still denied |
+| `off` | No suggestions and no wait placement rewrite. Wrapped writes and `--allow-escape-sequences` are still denied |
 
 The wait placement rewrite never carries a decision in any mode.
 

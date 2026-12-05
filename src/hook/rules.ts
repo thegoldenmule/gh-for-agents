@@ -4,14 +4,23 @@
 // passthrough refusal table; spec `replaces` entries it doesn't cover come from replaces.generated.json
 // (pnpm docs:gen), so both follow the specs. No gh calls; runHook() never throws (fail open).
 // A raw gh write that ghx wraps is denied in every mode, wherever -R/--repo sits (04 final review):
-// permissions.deny prefix rules cannot match `gh -R o/r pr merge 1`. GHX_HOOK_MODE governs the rest.
+// permissions.deny prefix rules cannot match `gh -R o/r pr merge 1`. So is any gh call with
+// --allow-escape-sequences, which prints raw terminal escape sequences. GHX_HOOK_MODE governs the rest.
 // All of that enforcement applies only in a repo with .github/ghx.json (04 "enforcement scope"); elsewhere
 // the hook only places `ghx ci wait`: the main thread's in the background, a subagent's in the foreground
 // with --foreground and the 10-minute Bash timeout (src/hook/wait.ts). A gh call that names another repo (-R, a URL, a
 // literal gh api repos/o/r path) is judged by that repo, not the cwd: unless it is one of the checkout's
 // own remotes, it is out of scope too (src/hook/foreign.ts).
 import type { Clock } from '../core/clock.ts';
-import { decide, firstPositional, normalizeGhArgv, takeRepoFlag, WRAPPED_WRITES } from '../passthrough/policy.ts';
+import {
+  decide,
+  escapeAlternatives,
+  firstPositional,
+  hasAllowEscapes,
+  normalizeGhArgv,
+  takeRepoFlag,
+  WRAPPED_WRITES,
+} from '../passthrough/policy.ts';
 import { isForeign, localRepoSlugs } from './foreign.ts';
 import { logHookEvent } from './log.ts';
 import REPLACES from './replaces.generated.json' with { type: 'json' };
@@ -220,6 +229,30 @@ function compoundReason(gh: readonly Invocation[]): string | undefined {
   return undefined;
 }
 
+/**
+ * Why a gh call with --allow-escape-sequences is denied, and what to run instead. gh 2.97.0+ takes the flag
+ * on api, pr diff, gist view and release download; read from argv, not decide(), so gh verbs passthrough
+ * does not know (gist view, release download) are caught too.
+ */
+function escapesReason(inv: Invocation): string {
+  const raw = inv.argv.slice(1);
+  const [top, sub] = raw;
+  const shown = `gh ${raw.join(' ')}`.trim();
+  const head = `\`${shown}\` passes --allow-escape-sequences, which prints raw terminal escape sequences (cursor, screen and hyperlink control) into the transcript; it is denied in every mode.`;
+  let instead: string;
+  if (top === 'pr' && sub === 'diff') {
+    const { rest, repo } = takeRepoFlag(raw.slice(2));
+    instead = `Use ghx pr diff without the flag. ${escapeAlternatives('pr diff', rest, repo)}`;
+  } else if (top === 'api' || (top === 'run' && sub === 'view')) {
+    instead = `Run it without the flag (JSON output never needs it). ${escapeAlternatives('api', [])}`;
+  } else if (top === 'release' && sub === 'download') {
+    instead = 'Download the asset to a file instead, without the flag: --output <file> (not -O -) or -D <dir>.';
+  } else {
+    instead = 'Run it without the flag.';
+  }
+  return `${head} ${instead}`;
+}
+
 function nudge(mode: 'ask' | 'deny', reason: string): HookOutput {
   return {
     hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: mode, permissionDecisionReason: reason },
@@ -229,6 +262,7 @@ function nudge(mode: 'ask' | 'deny', reason: string): HookOutput {
 /** Which branch of decideHook produced the reply; null when there is none. Recorded in GHX_HOOK_LOG. */
 export type HookRule =
   | 'wrapped-write'
+  | 'escape-sequences'
   | 'ci-wait-background'
   | 'ci-wait-foreground'
   | 'monitor-ci-wait'
@@ -294,6 +328,10 @@ export function decideHookRule(event: unknown, mode: HookMode, enforce = true, o
       out: nudge('deny', `${compound ?? replacementReason(write) ?? ''}${WRITE_DENIED}`.trim()),
       rule: 'wrapped-write',
     };
+  // Raw terminal escape sequences, in every mode too. After wrapped writes, so a wrapped write that also
+  // carries the flag still reports wrapped-write; its own rule, since it is not a write (GHX_HOOK_LOG).
+  const escapes = gh.find((inv) => hasAllowEscapes(inv.argv.slice(1)));
+  if (escapes) return { out: nudge('deny', escapesReason(escapes)), rule: 'escape-sequences' };
   if (mode === 'off') return none;
 
   const rewrite = tool === 'Bash' ? rewriteWait(event, input) : null;
