@@ -87,7 +87,8 @@ test('an already-aborted signal never spawns', async () => {
 });
 
 test('SIGTERM-ignoring child is SIGKILLed after the grace (fake clock)', async () => {
-  const clock = new FakeClock();
+  // The fake-clock timeout fires on a live child on purpose, so fake time must not wait for it.
+  const clock = new FakeClock(undefined, { awaitRealWork: false });
   const fake = createSpawnRunner({ clock });
   const ready = join(tmp, 'ready');
   const p = fake(
