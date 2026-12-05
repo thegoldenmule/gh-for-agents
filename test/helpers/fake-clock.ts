@@ -1,8 +1,9 @@
 // FakeClock (01 §3.6): time moves only when a test advances it, so a 45-minute wait runs in milliseconds.
 // Real I/O that src/ marks with hold() (log strips, header splits) takes no fake time: advance() waits in
-// real time, with no threshold, until none is in flight before it fires each timer, so a fake-clock budget
-// cannot expire on work that is only slow because the machine is loaded. A hold that never settles hangs
-// the test (its own timeout reports it) rather than letting a budget expire.
+// real time until none is in flight before it fires each timer, so a fake-clock budget cannot expire on
+// work that is only slow because the machine is loaded. That wait is not a heuristic: only a generous cap
+// (HOLD_CAP_MS of real time) ends it, by throwing from advance(), so a hold that never settles, or held
+// work that waits on fake time (a deadlock), fails the test with a message instead of hanging it.
 import type { Clock } from '../../src/core/clock.ts';
 
 interface Timer {
@@ -10,6 +11,9 @@ interface Timer {
   at: number;
   resolve: () => void;
 }
+
+/** How long advance() waits, in real time, for held I/O before it reports a stuck hold. */
+export const HOLD_CAP_MS = 60_000;
 
 /** Let pending promise chains settle: microtasks plus a few macrotask turns. */
 export async function flush(rounds = 3): Promise<void> {
@@ -23,9 +27,12 @@ export class FakeClock implements Clock {
   #nextId = 1;
   #held = 0;
   #idle: (() => void)[] = [];
+  readonly #holdCapMs: number;
 
-  constructor(startEpochMs = Date.UTC(2026, 9, 22, 12, 0, 0)) {
+  /** `holdCapMs` (default HOLD_CAP_MS) bounds the real-time wait for held I/O; tests of the cap shorten it. */
+  constructor(startEpochMs = Date.UTC(2026, 9, 22, 12, 0, 0), o: { holdCapMs?: number } = {}) {
     this.#epoch = startEpochMs;
+    this.#holdCapMs = o.holdCapMs ?? HOLD_CAP_MS;
   }
 
   now(): number {
@@ -70,11 +77,37 @@ export class FakeClock implements Clock {
     return this.#held;
   }
 
-  /** flush(), then wait in real time until no held work is in flight (and what follows it has run). */
+  /**
+   * flush(), then wait in real time until no held work is in flight (and what follows it has run). Throws
+   * if held work is still in flight after the hold cap: it will never settle, or it waits on fake time.
+   */
   async #settle(): Promise<void> {
     await flush();
     while (this.#held > 0) {
-      await new Promise<void>((wake) => this.#idle.push(wake));
+      let wake = (): void => {};
+      let cap: ReturnType<typeof setTimeout> | undefined;
+      const idle = new Promise<void>((r) => {
+        wake = r;
+        this.#idle.push(r);
+      });
+      const stuck = new Promise<never>((_, reject) => {
+        // Unref'd: if nothing else keeps the process alive, the runner reports the pending test instead.
+        cap = setTimeout(() => {
+          reject(
+            new Error(
+              `FakeClock: ${this.#held} held I/O still in flight after ${this.#holdCapMs / 1000} s of real time ` +
+                '(a hold that never settles, or held work waiting on fake time)',
+            ),
+          );
+        }, this.#holdCapMs);
+        cap.unref();
+      });
+      try {
+        await Promise.race([idle, stuck]);
+      } finally {
+        clearTimeout(cap);
+        this.#idle = this.#idle.filter((w) => w !== wake);
+      }
       await flush();
     }
   }

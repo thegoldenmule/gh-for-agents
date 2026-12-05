@@ -80,15 +80,34 @@ test('FakeClock.advance does not fire timers while held real I/O is in flight', 
   assert.equal(clock.heldCount(), 0);
 });
 
-test('FakeClock: a held promise that rejects is released and keeps its rejection', async () => {
+test('FakeClock: a held promise that rejects holds timers until it settles, then keeps its rejection', async () => {
   const clock = new FakeClock(0);
+  const order: string[] = [];
   const p = holdIo(
     clock,
     realDelay(50).then(() => Promise.reject(new Error('disk full'))),
   );
-  const expired = clock.sleep(1_000);
-  await Promise.all([assert.rejects(p, /disk full/), clock.advance(1_000), expired]);
+  const rejected = assert.rejects(p, /disk full/).then(() => order.push('rejected'));
+  const expired = clock.sleep(1_000).then(() => order.push('expired'));
+  await Promise.all([rejected, clock.advance(1_000), expired]);
+  assert.deepEqual(order, ['rejected', 'expired']);
   assert.equal(clock.heldCount(), 0);
+});
+
+test('FakeClock.advance throws, not hangs, when a hold never settles', async () => {
+  const clock = new FakeClock(0, { holdCapMs: 50 });
+  void holdIo(clock, new Promise(() => {}));
+  await assert.rejects(
+    clock.advance(1_000),
+    /FakeClock: 1 held I\/O still in flight after 0\.05 s of real time \(a hold that never settles/,
+  );
+  assert.equal(clock.monotonic(), 0, 'no timer fired');
+});
+
+test('FakeClock.advance throws, not deadlocks, when held work waits on fake time', async () => {
+  const clock = new FakeClock(0, { holdCapMs: 50 });
+  void holdIo(clock, clock.sleep(500));
+  await assert.rejects(clock.advance(1_000), /held work waiting on fake time/);
 });
 
 test('FakeClock.runUntil waits on held work before stepping time', async () => {
