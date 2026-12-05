@@ -488,31 +488,61 @@ describe('usage refusals (exit 2)', () => {
   });
 
   // Issue #15: the read guard accepts --allow-escape-sequences for ghx's own job-log capture, which strips
-  // the escapes. Passthrough would hand the raw ESC/OSC bytes to the caller, so it refuses the flag in any
-  // form, as a usage error rather than a write (the hook must not deny it as a wrapped write).
-  test('gh api --allow-escape-sequences is refused, pointing at ci why', () => {
-    for (const argv of [
-      ['api', 'repos/o/r/actions/jobs/1/logs', '--allow-escape-sequences'],
-      ['api', '--allow-escape-sequences', 'repos/{owner}/{repo}/actions/jobs/1/logs'],
-      ['api', '-i', '--allow-escape-sequences=true', 'repos/o/r/actions/jobs/1/logs'],
-      ['api', '--allow-escape-sequences=false', 'repos/o/r/actions/jobs/1/logs'],
-    ]) {
-      const e = refused(decide(argv));
+  // the escapes. gh 2.97.0 also gave the flag to pr diff, gist view and release download. Passthrough would
+  // hand the raw ESC/OSC bytes to the caller, so it refuses the flag on every verb, in any spelling and
+  // position, as a usage error rather than a write (the hook must not deny it as a wrapped write).
+  const ESCAPES: string[][] = [
+    ['api', 'repos/o/r/actions/jobs/1/logs', '--allow-escape-sequences'],
+    ['api', '--allow-escape-sequences', 'repos/{owner}/{repo}/actions/jobs/1/logs'],
+    ['api', '-i', '--allow-escape-sequences=true', 'repos/o/r/actions/jobs/1/logs'],
+    ['api', '--allow-escape-sequences=false', 'repos/o/r/actions/jobs/1/logs'],
+    ['api', 'repos/o/r/pulls/1', '--allow-escape-sequences'],
+    ['pr', 'diff', '1', '--allow-escape-sequences'],
+    ['pr', 'diff', '--allow-escape-sequences', '1'],
+    ['pr', 'diff', '1', '--allow-escape-sequences=true'],
+    ['pr', 'diff', '1', '--allow-escape-sequences=false', '-R', 'o/r'],
+    ['-R', 'o/r', 'pr', 'diff', '--allow-escape-sequences', '1'],
+    ['pr', 'diff', '1', '--patch', '--allow-escape-sequences', '--pretty'],
+    ['gist', 'view', 'abc123', '--allow-escape-sequences'],
+    ['gist', 'view', '--allow-escape-sequences=true', 'abc123'],
+    ['release', 'download', 'v1.0', '--allow-escape-sequences', '-D', 'out'],
+    ['release', 'download', '--allow-escape-sequences=false', 'v1.0'],
+    ['--allow-escape-sequences', 'pr', 'diff', '1'],
+    ['pr', 'list', '--allow-escape-sequences'],
+  ];
+
+  test('--allow-escape-sequences is refused on every verb, in every spelling, pointing at ci why and pr diff', () => {
+    for (const argv of ESCAPES) {
+      const d = decide(argv);
+      const e = refused(d);
       assert.equal(e.code, 'USAGE_UNKNOWN_FLAG', argv.join(' '));
       assert.equal(e.exitCode, EXIT.USAGE);
       assert.equal(e.details?.flag, '--allow-escape-sequences');
       assert.match(e.hint ?? '', /ghx ci why job:<id>/);
+      assert.match(e.hint ?? '', /ghx pr diff <pr> without --allow-escape-sequences/);
+      assert.equal(d.kind === 'refuse' ? d.wrapped : undefined, undefined, 'not a wrapped refusal');
     }
-    // Without the flag the same read still runs.
+    assert.match(refused(decide(['pr', 'diff', '1', '--allow-escape-sequences'])).message, /^'ghx pr diff' /);
+    assert.match(refused(decide(['api', 'repos/o/r', '--allow-escape-sequences'])).message, /^'ghx api' /);
+    // Without the flag the same reads still run.
     run(decide(['api', 'repos/o/r/actions/jobs/1/logs']));
+    run(decide(['pr', 'diff', '1']));
   });
 
-  test('gh api --allow-escape-sequences never reaches gh (through runCli)', async () => {
-    const fake = new FakeGh();
-    const r = await runInProcess(['api', 'repos/o/r/actions/jobs/1/logs', '--allow-escape-sequences'], { gh: fake });
-    assert.equal(r.exitCode, EXIT.USAGE, r.stdout);
-    assert.equal(r.json.error.code, 'USAGE_UNKNOWN_FLAG');
-    assert.deepEqual(fake.calls, []);
+  test('--allow-escape-sequences never reaches gh (through runCli): api, pr diff, gist view, release download', async () => {
+    for (const argv of [
+      ['api', 'repos/o/r/actions/jobs/1/logs', '--allow-escape-sequences'],
+      ['pr', 'diff', '1', '--allow-escape-sequences'],
+      ['pr', 'diff', '1', '--allow-escape-sequences=false'],
+      ['gist', 'view', 'abc123', '--allow-escape-sequences'],
+      ['release', 'download', 'v1.0', '--allow-escape-sequences=true', '-D', 'out'],
+    ]) {
+      const fake = new FakeGh();
+      const r = await runInProcess(argv, { gh: fake });
+      assert.equal(r.exitCode, EXIT.USAGE, `${argv.join(' ')}: ${r.stdout}`);
+      assert.equal(r.json.error.code, 'USAGE_UNKNOWN_FLAG', argv.join(' '));
+      assert.deepEqual(fake.calls, [], argv.join(' '));
+    }
   });
 });
 
