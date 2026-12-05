@@ -56,6 +56,7 @@ const input = (checks: Check[], o: Partial<ClassifyInput> = {}): ClassifyInput =
   headSha: H,
   ciState: 'red',
   checks,
+  ignoredChecks: [],
   jobPatterns: [],
   maxAttempts: 3,
   overrideLimit: false,
@@ -208,9 +209,17 @@ test('nothingRerunnable after the POSTs: a race (RUN_IN_PROGRESS) outranks a ref
   assert.match(e.message, /nope/);
 });
 
-function group(red: Check[], matched = red): RunGroup {
-  const r = red as RunGroup['red'];
-  return { runId: 10, workflow: 'CI', attempt: 1, url: 'u', red: r, matched: matched as RunGroup['matched'] };
+function group(red: Check[], matched = red, ignored: Check[] = []): RunGroup {
+  const r = [...red, ...ignored] as RunGroup['red'];
+  return {
+    runId: 10,
+    workflow: 'CI',
+    attempt: 1,
+    url: 'u',
+    red: r,
+    ignored: ignored as RunGroup['ignored'],
+    matched: matched as RunGroup['matched'],
+  };
 }
 
 const flake = (candidate: boolean): Flake =>
@@ -291,6 +300,114 @@ test('targeting: --flaky with no candidate anywhere is NO_FLAKY_CANDIDATES; an u
     codeOf(() => selectJobs([g], { ref: 'o/r#7', headSha: H, byJob: false, flake: new Map() })),
     'NO_FLAKY_CANDIDATES',
   );
+});
+
+// ── ci.ignore: a run's red jobs include its ignored ones; candidates never do ──
+const sel = (byJob: boolean, flakes: [number, boolean][] | null) => ({
+  ref: 'o/r#7',
+  headSha: H,
+  byJob,
+  flake: flakes ? new Map(flakes.map(([id, c]) => [id, flake(c)])) : null,
+});
+
+test('classifyRuns: red counts the run’s ignored red jobs; matched, failingRunIds and a run of ignored jobs alone do not', () => {
+  const e2e = check(1, 10, 'fail', 'e2e');
+  const notify = check(2, 10, 'fail', 'notify');
+  const lone = check(3, 20, 'fail', 'notify');
+  const passed = check(4, 10, 'pass', 'lint');
+  const i = input([e2e], { ignoredChecks: [notify, lone, passed] });
+  assert.deepEqual(failingRunIds(i), [10]);
+  const r = classifyRuns(i, new Map([[10, row(10)]]));
+  assert.equal(r.rerunnable.length, 1);
+  const [g] = r.rerunnable as [RunGroup];
+  assert.deepEqual(
+    [g.red.map((c) => c.name), g.ignored.map((c) => c.name), g.matched.map((c) => c.name)],
+    [['e2e', 'notify'], ['notify'], ['e2e']],
+  );
+  // Ignored red jobs alone: nothing to rerun (#16).
+  assert.equal(
+    codeOf(() => failingRunIds(input([check(5, 10, 'pass')], { ignoredChecks: [lone] }))),
+    'NO_FAILED_RUNS',
+  );
+});
+
+test('classifyRuns: --job naming only an ignored job is NO_FAILED_RUNS pointing at run:<id>', () => {
+  const i = input([check(1, 10, 'fail', 'e2e')], {
+    ignoredChecks: [check(2, 10, 'fail', 'notify'), check(3, 20, 'fail', 'Notify (slack)')],
+    jobPatterns: [/^notify$/i, /^Notify \(slack\)$/],
+  });
+  const e = codeAndError(() => failingRunIds(i));
+  assert.equal(e.code, 'NO_FAILED_RUNS');
+  assert.match(e.hint ?? '', /ci\.ignore ignores notify, Notify \(slack\)/);
+  assert.match(
+    e.hint ?? '',
+    /ghx ci rerun run:10 --job notify -R o\/r; ghx ci rerun run:20 --job 'Notify \(slack\)' -R o\/r/,
+  );
+  assert.deepEqual(e.details?.ignored, [
+    { name: 'notify', runId: 10 },
+    { name: 'Notify (slack)', runId: 20 },
+  ]);
+  // With no considered red job at all, the same hint.
+  const none = codeAndError(() =>
+    failingRunIds(input([], { ignoredChecks: [check(2, 10, 'fail', 'notify')], jobPatterns: [/^notify$/] })),
+  );
+  assert.match(none.hint ?? '', /ghx ci rerun run:10 --job notify -R o\/r/);
+});
+
+test('selectJobs, red ⊋ considered: --flaky and a single --job never fall back to rerun-failed-jobs', () => {
+  const [e2e, e2e2, unit] = [check(1, 10, 'fail', 'e2e'), check(3, 10, 'fail', 'e2e-2'), check(4, 10, 'fail', 'unit')];
+  const notify = check(2, 10, 'fail', 'notify');
+
+  const flaky = selectJobs([group([e2e], [e2e], [notify])], sel(false, [[1, true]]));
+  assert.deepEqual(
+    flaky.actions.map((a) => [a.method, a.jobId, a.jobs]),
+    [['job', 1, ['e2e']]],
+  );
+  assert.deepEqual([flaky.skipped, flaky.widened, flaky.includesIgnored], [[], [], []]);
+
+  const byJob = selectJobs([group([e2e], [e2e], [notify])], sel(true, null));
+  assert.deepEqual(
+    byJob.actions.map((a) => [a.method, a.jobId, a.jobs]),
+    [['job', 1, ['e2e']]],
+  );
+
+  const two = selectJobs(
+    [group([e2e, e2e2], [e2e, e2e2], [notify])],
+    sel(false, [
+      [1, true],
+      [3, true],
+    ]),
+  );
+  assert.deepEqual(
+    two.actions.map((a) => [a.method, a.jobId]),
+    [['job', 1]],
+  );
+  assert.deepEqual(
+    two.skipped.map((s) => [s.reason, s.jobs]),
+    [['DEFERRED', ['e2e-2']]],
+  );
+  assert.match(two.skipped[0]?.message ?? '', /another attempt of run 10 and counts against ci\.maxRerunAttempts/);
+
+  const widened = selectJobs([group([e2e, unit], [e2e, unit], [notify])], sel(true, null));
+  assert.deepEqual(
+    widened.actions.map((a) => [a.method, a.jobs]),
+    [['failed-jobs', ['e2e', 'unit', 'notify']]],
+  );
+  assert.deepEqual(widened.widened, [{ runId: 10, selected: ['e2e', 'unit'], extra: ['notify'] }]);
+  assert.deepEqual(widened.includesIgnored, []);
+});
+
+test('selectJobs, red ⊋ considered: the default reruns the run and reports the ignored jobs it includes', () => {
+  const s = selectJobs(
+    [group([check(1, 10, 'fail', 'e2e')], undefined, [check(2, 10, 'fail', 'notify')])],
+    sel(false, null),
+  );
+  assert.deepEqual(
+    s.actions.map((a) => [a.method, a.jobs]),
+    [['failed-jobs', ['e2e', 'notify']]],
+  );
+  assert.deepEqual(s.includesIgnored, [{ runId: 10, ignored: ['notify'] }]);
+  assert.deepEqual(s.widened, []);
 });
 
 test('overrides: an allowed code with a reason; reason missing, too long or code not allowed is VALIDATION', () => {

@@ -58,8 +58,12 @@ const Output = z.object({
     z.object({
       runId: z.number().int(),
       workflow: z.string(),
-      method: z.enum(['failed-jobs', 'job']),
-      jobs: z.array(z.string()),
+      method: z
+        .enum(['failed-jobs', 'job'])
+        .describe(
+          'failed-jobs: every failed job of the run, ci.ignore-ignored ones included; job: the one job, and GitHub also reruns the jobs that depend on it',
+        ),
+      jobs: z.array(z.string()).describe('The failed jobs rerun (for job, the one job; its dependents rerun too)'),
       previousAttempt: z.number().int(),
       url: z.string(),
       flake: z.array(Flake.extend({ job: z.string(), jobId: z.number().int() })).nullable(),
@@ -89,9 +93,13 @@ export default defineCommand({
   description:
     'Reruns the failed jobs of completed Actions runs for the current PR head, or of one run (run:<id>, for CI ' +
     'without a PR, such as main). The run id pins a run target to its commit; --expect-head checks it. Runs still in progress are skipped ' +
-    '(RUN_IN_PROGRESS) and runs at ci.maxRerunAttempts (RERUN_LIMIT, default 3). --job reruns matching jobs; ' +
+    '(RUN_IN_PROGRESS) and runs at ci.maxRerunAttempts (RERUN_LIMIT, default 3). --job reruns matching jobs: one ' +
+    'match in a run through jobs/{id}/rerun (GitHub also reruns the jobs that depend on it); several matches in one ' +
+    'run widen to all its failed jobs (RERUN_WIDENED), as GitHub cannot rerun a subset. ' +
     '--flaky only jobs with flake evidence (NO_FLAKY_CANDIDATES if none), never widening to a real failure: ' +
-    'one job per run at a time, the rest DEFERRED until that run completes. A run GitHub rejected before any job ' +
+    'one job per run at a time, the rest DEFERRED until that run completes (each later rerun is another attempt). ' +
+    'On a PR, a job ci.ignore ignores is never selected, but an ignored failure in the same run still counts: ' +
+    'a rerun of all its failed jobs reruns it too (RERUN_INCLUDES_IGNORED). A run GitHub rejected before any job ' +
     'ran is never rerun (WORKFLOW_INVALID): fix the file and push. A rerun reuses the original merge ' +
     'ref: after a base change, use ghx ci retrigger. ci.ignore does not apply to run:<id>, which names the run: ' +
     'its ignored failed jobs are rerun too (as ghx ci wait run:<id> waits on them).',
@@ -145,6 +153,9 @@ export default defineCommand({
       headSha,
       ciState: subject.summary.state,
       checks: subject.checks,
+      // A PR target's ignored red jobs are never candidates, but rerun-failed-jobs reruns them: the planner
+      // counts them to choose between that and jobs/{id}/rerun, and reports them.
+      ignoredChecks: subject.ignoredChecks,
       jobPatterns: (input.job ?? []).map(wildcard),
       maxAttempts: ci.maxRerunAttempts ?? DEFAULT_MAX_RERUN_ATTEMPTS,
       overrideLimit: overrides !== null,
@@ -187,6 +198,13 @@ export default defineCommand({
         code: 'RERUN_WIDENED',
         message: `Run ${w.runId}: GitHub reruns one job per run at a time, so all its failed jobs are rerun (also ${w.extra.join(', ')}).`,
         details: { runId: w.runId, selected: w.selected, extra: w.extra },
+      });
+    }
+    for (const w of selection.includesIgnored) {
+      ctx.warn({
+        code: 'RERUN_INCLUDES_IGNORED',
+        message: `Run ${w.runId}: rerun-failed-jobs also reruns ${w.ignored.join(', ')}, which ci.ignore ignores; narrow with --job or --flaky to rerun one job.`,
+        details: { runId: w.runId, ignored: w.ignored },
       });
     }
     ctx.preview({ rerun: selection.actions, skipped: [...skipped, ...selection.skipped] });

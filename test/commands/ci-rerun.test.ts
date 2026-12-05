@@ -567,3 +567,113 @@ test('a rejected run beside a rerunnable one is skipped as WORKFLOW_INVALID, and
     [[BAD, 'WORKFLOW_INVALID']],
   );
 });
+
+// ── ci.ignore on a PR target: an ignored red job in the same run still counts for targeting ──
+// rerun-failed-jobs reruns every failed job of the run, ignored ones included, so the planner counts them.
+const flakyJob = (id: number, name: string, o: Partial<WJob> = {}) =>
+  red(id, name, { log: { text: vitestLog([], { extra: ['Error: read ECONNRESET'] }) }, ...o });
+const ignoreNotify = { config: config({ ignore: [{ name: 'notify', reason: 'advisory' }] }) };
+const codes = (r: { json: { warnings?: { code: string }[] } }) => (r.json.warnings ?? []).map((w) => w.code);
+
+test('ignored notify in the run: --flaky reruns only the flaky job through jobs/{id}/rerun', async () => {
+  const fake = scene(world([flakyJob(101, 'e2e'), red(102, 'notify')], ignoreNotify));
+  const r = await rerun(fake, ['--flaky']);
+  assert.equal(r.exitCode, EXIT.OK, r.stdout);
+  assert.deepEqual(posts(fake), [`repos/${SLUG}/actions/jobs/101/rerun`]);
+  assert.equal(r.json.rerun[0].method, 'job');
+  assert.deepEqual(r.json.rerun[0].jobs, ['e2e']);
+  assert.deepEqual(r.json.skipped, []);
+});
+
+test('ignored notify in the run: --job e2e reruns only e2e through jobs/{id}/rerun', async () => {
+  const fake = scene(world([flakyJob(101, 'e2e'), red(102, 'notify')], ignoreNotify));
+  const r = await rerun(fake, ['--job', 'e2e']);
+  assert.equal(r.exitCode, EXIT.OK, r.stdout);
+  assert.deepEqual(posts(fake), [`repos/${SLUG}/actions/jobs/101/rerun`]);
+  assert.equal(r.json.rerun[0].method, 'job');
+  assert.deepEqual(r.json.rerun[0].jobs, ['e2e']);
+  assert.deepEqual(codes(r), []);
+});
+
+test('ignored notify in the run: --flaky with two flaky jobs reruns one and defers the other', async () => {
+  const fake = scene(world([flakyJob(101, 'e2e'), flakyJob(103, 'e2e-2'), red(102, 'notify')], ignoreNotify));
+  const r = await rerun(fake, ['--flaky']);
+  assert.equal(r.exitCode, EXIT.OK, r.stdout);
+  assert.deepEqual(posts(fake), [`repos/${SLUG}/actions/jobs/101/rerun`]);
+  assert.deepEqual(r.json.rerun[0].jobs, ['e2e']);
+  assert.equal(r.json.skipped.length, 1);
+  const [deferred] = r.json.skipped;
+  assert.deepEqual([deferred.runId, deferred.reason, deferred.jobs], [500, 'DEFERRED', ['e2e-2']]);
+  assert.match(deferred.message, /another attempt of run 500 and counts against ci\.maxRerunAttempts/);
+  assert.deepEqual(r.json.next, ['ghx ci wait o/r#7', 'ghx ci rerun o/r#7 --flaky (after run 500 completes)']);
+});
+
+test('ignored notify in the run: --job e2e --job unit widens with RERUN_WIDENED naming notify', async () => {
+  const fake = scene(world([flakyJob(101, 'e2e'), red(103, 'unit'), red(102, 'notify')], ignoreNotify));
+  const r = await rerun(fake, ['--job', 'e2e', '--job', 'unit']);
+  assert.equal(r.exitCode, EXIT.OK, r.stdout);
+  assert.deepEqual(posts(fake), [`repos/${SLUG}/actions/runs/500/rerun-failed-jobs`]);
+  assert.deepEqual(r.json.rerun[0].jobs, ['e2e', 'unit', 'notify']);
+  const w = r.json.warnings.find((x: { code: string }) => x.code === 'RERUN_WIDENED');
+  assert.deepEqual(w.details, { runId: 500, selected: ['e2e', 'unit'], extra: ['notify'] });
+});
+
+test('ignored notify in the run: the default rerun lists notify and warns RERUN_INCLUDES_IGNORED', async () => {
+  const fake = scene(world([flakyJob(101, 'e2e'), red(102, 'notify')], ignoreNotify));
+  const r = await rerun(fake);
+  assert.equal(r.exitCode, EXIT.OK, r.stdout);
+  assert.deepEqual(posts(fake), [`repos/${SLUG}/actions/runs/500/rerun-failed-jobs`]);
+  assert.equal(r.json.rerun[0].method, 'failed-jobs');
+  assert.deepEqual(r.json.rerun[0].jobs, ['e2e', 'notify']);
+  const w = r.json.warnings?.find((x: { code: string }) => x.code === 'RERUN_INCLUDES_IGNORED');
+  assert.ok(w, r.stdout);
+  assert.deepEqual(w.details, { runId: 500, ignored: ['notify'] });
+  assert.match(w.message, /notify/);
+});
+
+test('ignored notify in the run: --flaky on attempt 2 still reruns only the flaky job', async () => {
+  const w = world([flakyJob(101, 'e2e', { attempt: 2 }), red(102, 'notify', { attempt: 2 })], ignoreNotify);
+  const fake = scene(w, { 500: { run_attempt: 2 } });
+  const r = await rerun(fake, ['--flaky']);
+  assert.equal(r.exitCode, EXIT.OK, r.stdout);
+  assert.deepEqual(posts(fake), [`repos/${SLUG}/actions/jobs/101/rerun`]);
+  assert.equal(r.json.rerun[0].previousAttempt, 2);
+});
+
+test('an ignored notify alone in another run is not rerun; the run with considered failures is', async () => {
+  const fake = scene(
+    world(
+      [flakyJob(101, 'e2e'), red(103, 'unit'), red(201, 'notify', { runId: 600, workflowId: 6, workflow: 'Notify' })],
+      ignoreNotify,
+    ),
+  );
+  const r = await rerun(fake);
+  assert.equal(r.exitCode, EXIT.OK, r.stdout);
+  assert.deepEqual(posts(fake), [`repos/${SLUG}/actions/runs/500/rerun-failed-jobs`]);
+  assert.deepEqual(r.json.rerun[0].jobs, ['e2e', 'unit']);
+  assert.deepEqual(codes(r), []);
+  fake.expectNoCall(isGet('actions/runs/600'));
+});
+
+test('ignored notify in the run: --flaky --dry-run previews the one-job rerun', async () => {
+  const fake = scene(world([flakyJob(101, 'e2e'), red(102, 'notify')], ignoreNotify));
+  const r = await rerun(fake, ['--flaky', '--dry-run']);
+  assert.equal(r.exitCode, EXIT.OK, r.stdout);
+  assert.equal(r.json.dryRun, true);
+  assert.ok(r.json.wouldRun[0].argv.includes(`repos/${SLUG}/actions/jobs/101/rerun`), JSON.stringify(r.json.wouldRun));
+  assert.deepEqual(
+    r.json.preview.rerun.map((a: { method: string; jobs: string[] }) => [a.method, a.jobs]),
+    [['job', ['e2e']]],
+  );
+  fake.expectNoMutations();
+});
+
+test('--job naming an ignored job on a PR target is NO_FAILED_RUNS pointing at run:<id>', async () => {
+  const fake = scene(world([flakyJob(101, 'e2e'), red(102, 'notify')], ignoreNotify));
+  const r = await rerun(fake, ['--job', 'notify']);
+  assert.equal(r.exitCode, EXIT.STATE, r.stdout);
+  assert.equal(r.json.error.code, 'NO_FAILED_RUNS');
+  assert.match(r.json.error.hint, /ci\.ignore ignores notify/);
+  assert.match(r.json.error.hint, /ghx ci rerun run:500 --job notify -R o\/r/);
+  fake.expectNoMutations();
+});
