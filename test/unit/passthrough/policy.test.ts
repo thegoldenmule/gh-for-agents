@@ -440,6 +440,24 @@ describe('writes are refused (PASSTHROUGH_WRITE_REFUSED, exit 6)', () => {
     assert.match(refused(decide(argv)).message, /always a POST/);
   });
 
+  // The hook places endpoints with apiPath; passthrough never runs one it cannot place.
+  test('a path whose .. climbs above its root is refused, though the guard calls it a GET', () => {
+    for (const e of ['../repos/o/r/pulls/1', 'repos/../../x', 'repos/evil%2Fx/../o/r/pulls/1']) {
+      const argv = ['api', e];
+      assert.ok(isReadAllowed(argv), e);
+      const err = refused(decide(argv));
+      assert.equal(err.code, 'PASSTHROUGH_WRITE_REFUSED', e);
+      assert.match(err.message, /\.\. above its root/, e);
+    }
+    assert.equal(decide(['api', 'repos/o/r/x/../pulls/1']).kind, 'run');
+  });
+
+  test('graphql is recognised in any spelling apiPath reads as graphql', () => {
+    for (const e of ['/graphql', 'graphql/', './graphql', 'https://api.example.com/graphql']) {
+      assert.match(refused(decide(['api', e])).message, /always a POST/, e);
+    }
+  });
+
   test('-f gets the "gh switches to POST" reason, an explicit -X the method', () => {
     assert.match(refused(decide(['api', 'x', '-f', 'a=b'])).message, /switches/);
     assert.match(refused(decide(['api', 'x', '-X', 'PUT'])).message, /method PUT/);

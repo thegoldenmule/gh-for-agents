@@ -542,6 +542,84 @@ test('a decoy foreign repo in a flag value does not exempt a wrapped write', () 
   }
 });
 
+// Review of #26: GitHub decodes escapes, resolves dot segments and reads a number with spaces around it,
+// so `pulls/1%20/merge` or `pulls/1/./merge` merges like `pulls/1/merge`. The endpoint is normalized the
+// same way (apiPath), and a path nothing can place (a `..` above the root) counts as a wrapped write.
+const ODD_MERGE_PATHS = [
+  'repos/o/r/pulls/1%20/merge',
+  'repos/o/r/pulls/%201/merge',
+  'repos/o/r/pulls/1%09/merge',
+  'repos/o/r/pulls/%0A1/merge',
+  'repos/o/r/pulls/1%0D%0A/merge',
+  "'repos/o/r/pulls/1 /merge'",
+  "'repos/o/r/pulls/ 1/merge'",
+  'repos/o/r/pulls/+1/merge',
+  'repos/o/r/pulls/%2B1/merge',
+  'repos/o/r/pulls/1/merge%20',
+  'repos/o/r/pulls/1/%6Derge',
+  'repos/o/r/pulls%2F1%2Fmerge',
+  'repos/o/r/./pulls/1/merge',
+  './repos/o/r/pulls/1/merge',
+  'repos/o/r/pulls/1/merge/.',
+  'repos/o/r/pulls/1/%2E/merge',
+  'repos/o/r/pulls/1/merge/%2e',
+  'repos/o/r/pulls/1/merge%2F.',
+  'repos/o/r/pulls/2/../1/merge',
+  'repos/o/r/x/../pulls/1/merge',
+  'repos/o/r/pulls/1/merge/x/%2E%2E',
+  'https://api.github.com/repos/o/r/./pulls/1%20/merge',
+  'repositories/123/pulls/1/merge',
+  '../repos/o/r/pulls/1/merge',
+  'repos/../../x',
+  'repos/o%2Fr/../o/r/pulls/1/merge',
+];
+
+test('an escaped, spaced or dotted gh api merge endpoint is still a wrapped write, in every mode', () => {
+  for (const p of ODD_MERGE_PATHS) {
+    for (const c of [`gh api -X PUT ${p}`, `gh api ${p} --method=put`, `gh api -XPUT ${p} -f merge_method=squash`]) {
+      for (const mode of MODES) {
+        const d = rule(c, mode);
+        assert.equal(d.rule, 'wrapped-write', `${mode}: ${c}`);
+        assert.equal(d.out?.hookSpecificOutput.permissionDecision, 'deny', `${mode}: ${c}`);
+      }
+    }
+  }
+  for (const c of [
+    'gh api repos/o/r/issues/1%20/comments -f body=x',
+    'gh api repos/o/r/issues/%091/comments -f body=x',
+    'gh api repos/o/r/./pulls/12/comments --input b.json',
+    'gh api -X POST repos/o/r/issues/12/x/../comments',
+  ]) {
+    for (const mode of MODES) assert.equal(rule(c, mode).rule, 'wrapped-write', `${mode}: ${c}`);
+  }
+  // Still reads: a GET, and an unplaceable path with no write method or fields.
+  for (const c of ['gh api repos/o/r/pulls/1%20/merge', 'gh api repos/o/r/./pulls/1/merge', 'gh api ../x']) {
+    for (const mode of MODES) assert.deepEqual(rule(c, mode), { out: null, rule: null }, `${mode}: ${c}`);
+  }
+});
+
+test('a `..` cannot climb from a decoy foreign repo into this one', () => {
+  const sameRepo = (slug: string) => slug === 'o/r';
+  for (const c of [
+    'gh api -X PUT repos/nodejs/node/../../o/r/pulls/1/merge',
+    'gh api -X PUT https://api.github.com/repos/nodejs/node/../../../repos/o/r/pulls/1/merge',
+    'gh api -X PUT https://github.com/nodejs/node/../../repos/o/r/pulls/1/merge',
+    'gh api -X PUT repos/nodejs%2Fnode/../o/r/pulls/1/merge',
+    'gh api -X PUT repos/nodejs/node/%2E%2E/%2E%2E/o/r/pulls/1/merge',
+    // Not plain, so not a foreign repo: it fails closed even when it really is one.
+    'gh api -X PUT repos/nodejs/node/./pulls/1/merge',
+    'gh api -X PUT repos/nodejs/node/pulls/1%20/merge',
+  ]) {
+    for (const mode of MODES) {
+      assert.equal(decideHookRule(bash(c), mode, true, { sameRepo }).rule, 'wrapped-write', `${mode}: ${c}`);
+    }
+  }
+  assert.equal(
+    decideHookRule(bash('gh api -X PUT /repos/nodejs/node/pulls/1/merge/'), 'deny', true, { sameRepo }).rule,
+    null,
+  );
+});
+
 test('gh with --allow-escape-sequences is denied in every mode, naming what ghx offers instead', async () => {
   const cases: [string, RegExp][] = [
     ['gh pr diff 1 --allow-escape-sequences', /ghx pr diff 1 --name-only\. .*git fetch origin pull\/1\/head/],

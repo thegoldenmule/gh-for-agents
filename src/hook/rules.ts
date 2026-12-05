@@ -166,7 +166,7 @@ function base0(argv: readonly string[]): string {
 function segmentRegex(tok: string, flags = ''): RegExp {
   const src = tok
     .split(/(\{[^}]*\}|<[^>]*>)/)
-    .map((part, i) => (i % 2 === 1 ? '[^/\\s]+' : part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+    .map((part, i) => (i % 2 === 1 ? '[^/]+' : part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
     .join('');
   return new RegExp(`^${src}$`, flags);
 }
@@ -181,10 +181,10 @@ function apiPattern(patArgs: readonly string[]): ApiPattern | undefined {
   const shape = apiShape(patArgs);
   if (shape.endpoint === undefined) return undefined;
   const named = patArgs.some((a) => a === '--method' || a.startsWith('--method=') || /^-X/.test(a));
+  const path = apiPath(shape.endpoint);
+  if (path === undefined) return undefined;
   return {
-    segments: apiPath(shape.endpoint)
-      .split('/')
-      .map((t) => segmentRegex(t, 'i')),
+    segments: path.split('/').map((t) => segmentRegex(t, 'i')),
     ...(named ? { method: shape.method } : {}),
   };
 }
@@ -194,14 +194,19 @@ function apiPattern(patArgs: readonly string[]): ApiPattern | undefined {
  * `anyMethod`? Both sides go through apiShape, the parser passthrough's decideApi uses, so every pflag
  * spelling counts (-X PUT, -XPUT, -X=PUT, -iXPUT, --method put, --method=PUT; the last one wins), and so
  * does gh's implicit POST for -f/-F/--field/--raw-field/--input. Endpoints compare by apiPath: a leading
- * /, a full https://api.github.com/… URL, a ?query or a trailing / changes nothing, and {owner}/{repo}
- * fill a placeholder segment. When the parse is ambiguous, every positional is a candidate endpoint.
+ * /, a full https://api.github.com/… URL, a ?query, a trailing /, an escape, whitespace or a dot segment
+ * changes nothing, and a placeholder takes any one segment ({owner}, `1 `). When the parse is ambiguous,
+ * every positional is a candidate endpoint. GitHub also routes a repo by id, `repositories/123/…`, which
+ * stands for `repos/{owner}/{repo}/…`. `anyMethod` is the wrapped-write check, which fails closed: a path
+ * that cannot be placed (a `..` above the root) matches every pattern.
  */
 function callsApiPattern(pat: ApiPattern, args: readonly string[], anyMethod: boolean): boolean {
   const shape = apiShape(args);
   const candidates = shape.ambiguous ? shape.positionals : shape.endpoint === undefined ? [] : [shape.endpoint];
   const hit = candidates.some((e) => {
-    const segs = apiPath(e).split('/');
+    const path = apiPath(e);
+    if (path === undefined) return anyMethod;
+    const segs = path.replace(/^repositories\/([^/]+)(?=\/|$)/i, 'repos/$1/$1').split('/');
     return segs.length === pat.segments.length && pat.segments.every((re, i) => re.test(segs[i] as string));
   });
   return hit && (anyMethod || pat.method === undefined || shape.method === pat.method);

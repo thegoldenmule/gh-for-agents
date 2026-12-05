@@ -7,7 +7,7 @@
 // config file, never a git spawn. Any doubt (unreadable config, no remotes) makes a named repo foreign.
 import { readFileSync, statSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
-import { apiPath, apiShape } from '../gh/guard.ts';
+import { apiShape, readApiPath } from '../gh/guard.ts';
 import { takeRepoFlag } from '../passthrough/policy.ts';
 import { repoRoot } from './repo.ts';
 import type { Invocation } from './shell.ts';
@@ -113,7 +113,9 @@ export function namedRepo(inv: Invocation): string | undefined {
   if (rest[0] === 'api') {
     const shape = apiShape(rest);
     if (shape.ambiguous || shape.endpoint === undefined) return undefined;
-    const m = /^repos\/([^/]+)\/([^/]+)/.exec(apiPath(shape.endpoint));
+    // Only a plain path names another repo: escapes and dot segments can be read more than one way.
+    const path = readApiPath(shape.endpoint);
+    const m = path.plain && path.path !== undefined ? /^repos\/([^/]+)\/([^/]+)/.exec(path.path) : null;
     if (m && !PLACEHOLDER.test(m[1] as string) && !PLACEHOLDER.test(m[2] as string)) {
       return repoSlugOf(`${m[1]}/${m[2]}`);
     }

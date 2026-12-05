@@ -76,28 +76,65 @@ export interface ApiCallShape {
   positionals: string[];
 }
 
+/** An endpoint read the way GitHub routes it (readApiPath). */
+export interface ApiPath {
+  /**
+   * The normalized path; undefined when nothing can say where it lands: a `..` that climbs above the root,
+   * or a `..` in a path with an escaped slash (`repos/evil%2Fx/../o/r` is `repos/o/r` if the server
+   * resolves dots before it decodes, `repos/evil/o/r` if after).
+   */
+  path: string | undefined;
+  /**
+   * Spelled plainly: no percent-escape, no `.` or `..` segment, no whitespace around a segment (a scheme and
+   * host, a query, or extra slashes are fine). Only a plain path may name another repo (src/hook/foreign.ts).
+   */
+  plain: boolean;
+}
+
 /**
- * An endpoint as GitHub routes it, for comparing endpoints however they are spelled: no scheme and host
- * (gh takes a full URL; GHES's /api/v3 prefix goes too), no query or fragment, no leading, trailing or
- * repeated slashes, and each segment percent-decoded. `https://api.github.com/repos/o/r/pulls/1/merge/?x=1`
- * and `/repos/o/r/pulls/1/merge` are both `repos/o/r/pulls/1/merge`.
+ * An endpoint as GitHub routes it, for comparing endpoints however they are spelled. It drops the scheme
+ * and host (gh takes a full URL; GHES's /api/v3 prefix goes too), the query and fragment, and empty
+ * segments; percent-decodes each segment once and splits it again on `/`; trims whitespace (`1%20`,
+ * `%091`); drops `.` and resolves `..`. `https://api.github.com/repos/o/r/pulls/1/merge/?x=1`,
+ * `/repos/o/r/pulls/1/./merge` and `repos/o/r/pulls/1%20/merge` are all `repos/o/r/pulls/1/merge`.
  */
-export function apiPath(endpoint: string): string {
+export function readApiPath(endpoint: string): ApiPath {
   let p = endpoint.trim();
   const url = /^[a-z][a-z0-9+.-]*:\/\/[^/?#]*(.*)$/i.exec(p);
   if (url) p = (url[1] as string).replace(/^\/+api\/v3(?=\/|$)/i, '');
-  const segs = p
-    .replace(/[?#].*$/, '')
-    .split('/')
-    .filter((x) => x !== '')
-    .map((x) => {
-      try {
-        return decodeURIComponent(x);
-      } catch {
-        return x;
+  const segs: string[] = [];
+  let plain = true;
+  let escapedSlash = false;
+  let dotDot = false;
+  for (const raw of p.replace(/[?#].*$/, '').split('/')) {
+    let decoded = raw;
+    try {
+      decoded = decodeURIComponent(raw);
+    } catch {
+      // A malformed escape stays as written.
+    }
+    if (decoded !== raw) plain = false;
+    if (decoded.includes('/')) escapedSlash = true;
+    for (const part of decoded.split('/')) {
+      const seg = part.trim();
+      if (seg !== part) plain = false;
+      if (seg === '') continue;
+      if (seg === '.' || seg === '..') {
+        plain = false;
+        if (seg === '..') dotDot = true;
+        if (seg === '..' && segs.pop() === undefined) return { path: undefined, plain: false };
+        continue;
       }
-    });
-  return segs.join('/');
+      segs.push(seg);
+    }
+  }
+  if (escapedSlash && dotDot) return { path: undefined, plain: false };
+  return { path: segs.join('/'), plain };
+}
+
+/** readApiPath's normalized path; undefined when it cannot be placed. */
+export function apiPath(endpoint: string): string | undefined {
+  return readApiPath(endpoint).path;
 }
 
 /**

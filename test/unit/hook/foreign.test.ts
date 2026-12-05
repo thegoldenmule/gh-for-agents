@@ -80,6 +80,12 @@ test('namedRepo: -R/--repo anywhere, a URL selector, a gh api repos endpoint; el
     ['gh pr merge https://github.com/o/r/pull/1 -R nodejs/node', 'o/r'],
     ['gh -R nodejs/node pr merge https://github.com/o/r/pull/1', 'o/r'],
     ['gh pr merge 1 --body https://github.com/o/r/pull/2 -R nodejs/node', 'nodejs/node'],
+    // Only a plain path names a repo: escapes, whitespace and dot segments can be read more than one way.
+    ['gh api repos/nodejs/node/../../o/r/pulls/1', undefined],
+    ['gh api repos/nodejs/node/./pulls/1', undefined],
+    ['gh api repos/nodejs%2Fnode/pulls/1', undefined],
+    ['gh api repos/nodejs/node%20/pulls/1', undefined],
+    ['gh api ../repos/nodejs/node/pulls/1', undefined],
   ];
   for (const [c, want] of cases) assert.equal(namedRepo(inv(c)), want, c);
 });

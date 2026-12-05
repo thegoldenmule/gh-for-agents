@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { apiPath, apiShape, isGraphqlMutation, isMutating, isReadAllowed } from '../../../src/gh/guard.ts';
+import { apiPath, apiShape, isGraphqlMutation, isMutating, isReadAllowed, readApiPath } from '../../../src/gh/guard.ts';
 
 const READS: string[][] = [
   ['pr', 'view', '1', '--json', 'title'],
@@ -158,6 +158,36 @@ test('apiPath: one spelling per endpoint', () => {
   }
   assert.equal(apiPath('api/v3/repos/o/r'), 'api/v3/repos/o/r', 'only a URL drops /api/v3');
   assert.equal(apiPath('repos/o/r/contents/%E0%A4%A'), 'repos/o/r/contents/%E0%A4%A', 'bad escapes stay');
+});
+
+test('readApiPath: escapes, whitespace and dot segments read the way GitHub routes them', () => {
+  const merge = 'repos/o/r/pulls/1/merge';
+  for (const e of [
+    'repos/o/r/pulls/1%20/merge',
+    'repos/o/r/pulls/%201/merge',
+    'repos/o/r/pulls/%091/merge',
+    'repos/o/r/pulls/1%0A/merge',
+    'repos/o/r/pulls/ 1 /merge',
+    'repos/o/r/pulls%2F1%2Fmerge',
+    'repos/o/r/./pulls/1/merge',
+    './repos/o/r/pulls/1/merge',
+    'repos/o/r/pulls/1/%2E/merge',
+    'repos/o/r/pulls/1/merge%2F.',
+    'repos/o/r/pulls/2/../1/merge',
+    'repos/o/r/pulls/2/%2E%2E/1/merge',
+    'repos/evil/x/../../o/r/pulls/1/merge',
+    'https://github.com/evil/x/../../repos/o/r/pulls/1/merge',
+  ]) {
+    assert.deepEqual(readApiPath(e), { path: merge, plain: false }, e);
+  }
+  for (const e of [merge, `/${merge}/`, `https://api.github.com/${merge}?a=b`, `${merge}#x`]) {
+    assert.deepEqual(readApiPath(e), { path: merge, plain: true }, e);
+  }
+  // Nothing can say where these land.
+  for (const e of ['..', '../repos/o/r', 'repos/../../x', '%2E%2E/x', 'repos/evil%2Fx/../o/r/pulls/1/merge']) {
+    assert.deepEqual(readApiPath(e), { path: undefined, plain: false }, e);
+    assert.equal(apiPath(e), undefined, e);
+  }
 });
 
 test('isGraphqlMutation', () => {

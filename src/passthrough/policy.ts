@@ -9,7 +9,7 @@
 
 import type { GlobalOptions } from '../cli/args.ts';
 import { GhxError } from '../core/errors.ts';
-import { ALLOW_ESCAPE_SEQUENCES as ALLOW_ESCAPES, apiShape, isReadAllowed } from '../gh/guard.ts';
+import { ALLOW_ESCAPE_SEQUENCES as ALLOW_ESCAPES, apiPath, apiShape, isReadAllowed } from '../gh/guard.ts';
 import { mapGhFields } from './gh-fields.ts';
 
 /** 02 §10's allowlisted reads (besides `api`, which is checked by shape). */
@@ -675,17 +675,20 @@ function decideApi(args: string[], g: Globals): Decision {
   const escapes = apiShape(args).escapeFlags;
   const shape = apiShape(escapes.length > 0 ? args.filter((_, i) => !escapes.includes(i)) : args);
   const what = `api ${shape.endpoint ?? ''}`.trim();
-  if (shape.ambiguous) {
+  // The endpoint as the hook reads it (apiPath): a path whose `..` climbs above the root is refused, so
+  // passthrough never runs what the hook cannot place.
+  const path = shape.endpoint === undefined ? undefined : apiPath(shape.endpoint);
+  if (shape.ambiguous || path === undefined) {
     return {
       kind: 'refuse',
       error: writeRefused(
         what,
-        'ghx cannot verify it is a GET (an unrecognised flag, a missing value or endpoint, an extra argument, or --)',
+        'ghx cannot verify it is a GET (an unrecognised flag, a missing value or endpoint, an extra argument, --, or a path with .. above its root)',
         `Use: ${API_USAGE}.`,
       ),
     };
   }
-  if (shape.endpoint === 'graphql') {
+  if (path === 'graphql') {
     return {
       kind: 'refuse',
       error: writeRefused(
