@@ -516,6 +516,49 @@ describe('usage refusals (exit 2)', () => {
   });
 });
 
+describe('--allow-escape-sequences never hides a gh api write', () => {
+  const F = '--allow-escape-sequences';
+
+  // Regression (v0.3.0, #21): decideApi refused the flag before it classified writes, so a gh api write
+  // carrying it was USAGE_UNKNOWN_FLAG, not PASSTHROUGH_WRITE_REFUSED, and the hook let it through as a
+  // read suggestion (allowed outright under GHX_HOOK_MODE=off). gh 2.97 accepts the flag on a PUT.
+  test('a gh api write with the flag is still PASSTHROUGH_WRITE_REFUSED, the same refusal as without it', () => {
+    const writes: string[][] = [
+      ['api', '-X', 'PUT', 'repos/o/r/pulls/1/merge'],
+      ['api', '-X', 'PUT', 'repos/{owner}/{repo}/pulls/1/merge', '-f', 'merge_method=squash'],
+      ['api', '--method=PUT', 'repos/o/r/pulls/1/merge', '-F', 'sha=abc'],
+      ['api', 'repos/o/r/pulls/1/merge', '-f', 'merge_method=merge'],
+      ['api', '-XPOST', 'repos/o/r/actions/runs/1/rerun-failed-jobs'],
+      ['api', 'graphql', '-f', 'query=mutation { x }'],
+      ['api', 'repos/o/r', '--frobnicate'],
+    ];
+    for (const argv of writes) {
+      const plain = refused(decide(argv));
+      assert.equal(plain.code, 'PASSTHROUGH_WRITE_REFUSED', argv.join(' '));
+      for (const flagged of [
+        [...argv, F],
+        [...argv, `${F}=true`],
+        [argv[0] as string, F, ...argv.slice(1)],
+      ]) {
+        const e = refused(decide(flagged));
+        assert.equal(e.code, 'PASSTHROUGH_WRITE_REFUSED', flagged.join(' '));
+        assert.equal(e.exitCode, EXIT.POLICY, flagged.join(' '));
+        assert.equal(e.message, plain.message, flagged.join(' '));
+        assert.deepEqual(e.details, plain.details, flagged.join(' '));
+      }
+    }
+  });
+
+  test('gh api: a header value that spells the flag is not the flag', () => {
+    const d = run(decide(['api', 'repos/o/r/pulls/1', '-H', F]));
+    assert.deepEqual(d.plan.args, ['api', 'repos/o/r/pulls/1', '-H', F]);
+    assert.equal(
+      refused(decide(['api', '-X', 'PUT', '-H', F, 'repos/o/r/pulls/1/merge'])).code,
+      'PASSTHROUGH_WRITE_REFUSED',
+    );
+  });
+});
+
 describe('guessed ghx commands point at the command that exists', () => {
   const GUESSED: [argv: string[], suggestion: string[], alternatives?: string[][]][] = [
     [

@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { fsRegistry } from '../../src/cli/registry.ts';
-import { decideHook, type HookOutput, matchesPattern, REPLACES_TABLE } from '../../src/hook/rules.ts';
+import { decideHook, decideHookRule, type HookOutput, matchesPattern, REPLACES_TABLE } from '../../src/hook/rules.ts';
 import { runInProcess, SRC_COMMANDS } from '../helpers/harness.ts';
 
 const FIX = join(import.meta.dirname, '..', 'fixtures', 'hook');
@@ -390,6 +390,39 @@ test('gh pr create and gh pr edit point at ghx pr create --example, not the sche
   assert.match(edit, /ghx pr edit 12 --input patch\.json/);
   assert.match(edit, /`ghx pr create --example`/);
   assert.match(reason(decideHook(bash('gh -R o/r pr create --title x'), 'deny')), /--input pr\.json -R o\/r/);
+});
+
+// --- --allow-escape-sequences (gh 2.97.0+ on api, pr diff, gist view and release download) ---
+
+const MODES = ['deny', 'ask', 'off'] as const;
+const rule = (c: string, mode: (typeof MODES)[number]) => decideHookRule(bash(c), mode);
+
+// Regression (v0.3.0, #21): passthrough refused the flag before it classified gh api writes, so the hook
+// lost the wrapped-write deny: `replaces` (deny or ask by mode) and nothing at all under GHX_HOOK_MODE=off.
+test('a gh api merge with --allow-escape-sequences is still a wrapped write, denied in every mode', async () => {
+  for (const c of [
+    'gh api -X PUT repos/o/r/pulls/1/merge --allow-escape-sequences',
+    'gh api -X PUT repos/{owner}/{repo}/pulls/1/merge --allow-escape-sequences=true',
+    'gh api --allow-escape-sequences -X PUT repos/o/r/pulls/1/merge -f merge_method=squash',
+    'cd x && gh api repos/o/r/pulls/1/merge -X PUT --allow-escape-sequences=false',
+  ]) {
+    for (const mode of MODES) {
+      const d = rule(c, mode);
+      assert.equal(d.rule, 'wrapped-write', `${mode}: ${c}`);
+      assert.equal(d.out?.hookSpecificOutput.permissionDecision, 'deny', `${mode}: ${c}`);
+      assert.match(reason(d.out), /ghx pr merge/, `${mode}: ${c}`);
+    }
+  }
+  const { out } = await hook(JSON.stringify(bash('gh api -X PUT repos/o/r/pulls/1/merge --allow-escape-sequences')), {
+    GHX_HOOK_MODE: 'off',
+  });
+  assert.equal(out?.hookSpecificOutput.permissionDecision, 'deny');
+});
+
+test('a wrapped gh write that carries the flag still reports wrapped-write', () => {
+  for (const c of ['gh pr merge 1 --allow-escape-sequences', 'gh -R o/r run rerun 5 --allow-escape-sequences']) {
+    for (const mode of MODES) assert.equal(rule(c, mode).rule, 'wrapped-write', `${mode}: ${c}`);
+  }
 });
 
 test('a foreground ghx ci wait chained with a raw write is denied, not rewritten', () => {

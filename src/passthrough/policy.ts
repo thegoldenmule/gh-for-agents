@@ -9,7 +9,7 @@
 
 import type { GlobalOptions } from '../cli/args.ts';
 import { GhxError } from '../core/errors.ts';
-import { apiShape, isReadAllowed } from '../gh/guard.ts';
+import { ALLOW_ESCAPE_SEQUENCES as ALLOW_ESCAPES, apiShape, isReadAllowed } from '../gh/guard.ts';
 import { mapGhFields } from './gh-fields.ts';
 
 /** 02 §10's allowlisted reads (besides `api`, which is checked by shape). */
@@ -609,8 +609,6 @@ const WRITE_HINT =
 /** The `ghx api` form passthrough accepts: the refusal hint and `ghx api --help` (src/cli/run.ts). */
 export const API_USAGE = 'ghx api <endpoint> with only -H, -q/--jq, --paginate, --slurp, -i, --hostname or --cache';
 
-const ALLOW_ESCAPES = '--allow-escape-sequences';
-
 /** `gh api`: GET only, no fields, no graphql, nothing ghx cannot parse. */
 function decideApi(args: string[], g: Globals): Decision {
   if (args.some((a) => a === '-R' || a.startsWith('--repo') || /^-R./.test(a))) {
@@ -624,18 +622,12 @@ function decideApi(args: string[], g: Globals): Decision {
   }
   // The read guard knows --allow-escape-sequences because ghx's own job-log capture uses it (and strips
   // the escapes before anything reads the log). Passthrough would hand the raw ESC/OSC bytes to the
-  // caller, past gh's own protection, so it is refused here in every form. Not a write refusal: the hook
-  // must not mistake it for a wrapped write.
-  if (args.some((a) => a === ALLOW_ESCAPES || a.startsWith(`${ALLOW_ESCAPES}=`))) {
-    return {
-      kind: 'refuse',
-      error: new GhxError('USAGE_UNKNOWN_FLAG', `'ghx api' does not pass ${ALLOW_ESCAPES}.`, {
-        hint: 'For an Actions job log, use ghx ci why job:<id> or ghx ci why run:<id>, which fetch and clean the log.',
-        details: { flag: ALLOW_ESCAPES, suggestions: [] },
-      }),
-    };
-  }
-  const shape = apiShape(args);
+  // caller, past gh's own protection, so it is refused in every form, but only once the call is known
+  // not to be a write: the write checks below run on the argv without it, so `-X PUT …/merge
+  // --allow-escape-sequences` is still PASSTHROUGH_WRITE_REFUSED, which the hook denies as a wrapped
+  // write in every mode. Checking the flag first made it a usage error the hook let through (v0.3.0).
+  const escapes = apiShape(args).escapeFlags;
+  const shape = apiShape(escapes.length > 0 ? args.filter((_, i) => !escapes.includes(i)) : args);
   const what = `api ${shape.endpoint ?? ''}`.trim();
   if (shape.ambiguous) {
     return {
@@ -669,6 +661,15 @@ function decideApi(args: string[], g: Globals): Decision {
   }
   if (shape.method !== 'GET') {
     return { kind: 'refuse', error: writeRefused(what, `method ${shape.method} is not GET`, WRITE_HINT) };
+  }
+  if (escapes.length > 0) {
+    return {
+      kind: 'refuse',
+      error: new GhxError('USAGE_UNKNOWN_FLAG', `'ghx api' does not pass ${ALLOW_ESCAPES}.`, {
+        hint: 'For an Actions job log, use ghx ci why job:<id> or ghx ci why run:<id>, which fetch and clean the log.',
+        details: { flag: ALLOW_ESCAPES, suggestions: [] },
+      }),
+    };
   }
   return guarded({ name: ['api'], args, inject: 'placeholders' }, g);
 }

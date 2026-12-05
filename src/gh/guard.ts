@@ -26,6 +26,9 @@ const API_VALUE_FLAGS = new Set([
   '--preview',
 ]);
 
+/** gh 2.97.0+: print a raw body with terminal escape sequences. Only ghx's own job-log capture passes it. */
+export const ALLOW_ESCAPE_SEQUENCES = '--allow-escape-sequences';
+
 /** Boolean flags of `gh api`. Any flag in neither set makes the parse ambiguous, which is denied. */
 const API_BOOL_FLAGS = new Set([
   '-i',
@@ -34,7 +37,7 @@ const API_BOOL_FLAGS = new Set([
   '--slurp',
   '--silent',
   '--verbose',
-  '--allow-escape-sequences',
+  ALLOW_ESCAPE_SEQUENCES,
 ]);
 
 const READ_SUBCOMMANDS: Readonly<Record<string, readonly string[]>> = {
@@ -61,6 +64,11 @@ export interface ApiCallShape {
   input: boolean;
   /** The argv did not parse cleanly (unknown flag, missing value, extra positional, `--`). Denied. */
   ambiguous: boolean;
+  /**
+   * Indexes into `args` of the tokens pflag reads as --allow-escape-sequences (bare, or `=value`, which is
+   * ambiguous here), not a flag value that happens to spell it (`-H --allow-escape-sequences`).
+   */
+  escapeFlags: number[];
 }
 
 /**
@@ -77,6 +85,7 @@ export function apiShape(args: readonly string[]): ApiCallShape {
   const fields: Record<string, string> = {};
   const fieldList: ApiCallShape['fieldList'] = [];
   const headers: string[] = [];
+  const escapeFlags: number[] = [];
   const take = (flag: string, value: string | undefined): void => {
     if (value === undefined) {
       ambiguous = true;
@@ -108,6 +117,7 @@ export function apiShape(args: readonly string[]): ApiCallShape {
     if (a.startsWith('--')) {
       const eq = a.indexOf('=');
       const flag = eq > 0 ? a.slice(0, eq) : a;
+      if (flag === ALLOW_ESCAPE_SEQUENCES) escapeFlags.push(i);
       if (API_VALUE_FLAGS.has(flag)) take(flag, eq > 0 ? a.slice(eq + 1) : args[++i]);
       else if (!API_BOOL_FLAGS.has(flag) || eq > 0) ambiguous = true;
       continue;
@@ -141,6 +151,7 @@ export function apiShape(args: readonly string[]): ApiCallShape {
     fieldList,
     input,
     ambiguous,
+    escapeFlags,
   };
 }
 
