@@ -5,7 +5,7 @@
 
 import { rmSync } from 'node:fs';
 import type { z } from 'zod';
-import type { Clock } from '../core/clock.ts';
+import { type Clock, holdIo } from '../core/clock.ts';
 import { type ErrorCode, type ErrorDetails, GhxError, mapZodIssues, publicCodeFor } from '../core/errors.ts';
 import { type Logger, nullLogger } from '../core/log.ts';
 import type { Random } from '../core/random.ts';
@@ -503,7 +503,8 @@ function buildGh(deps: GhDeps, shared: GhShared): Gh {
       ...(o.timeoutMs !== undefined ? { timeoutMs: o.timeoutMs } : {}),
       ...(o.retry !== undefined ? { retry: o.retry } : {}),
     });
-    const head = await splitHeadersFromFile(req.toFile);
+    // The split rewrites the file with real stream I/O: hold it so a test's fake clock waits for it.
+    const head = await holdIo(deps.clock, splitHeadersFromFile(req.toFile));
     rates.observe(head.headers, deps.clock.now());
     // exit 1 is accepted above only so a non-2xx can be classified from the file head. After a 2xx it
     // means gh failed while writing the body (e.g. refused escape sequences), and the file is partial.

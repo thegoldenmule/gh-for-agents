@@ -261,6 +261,7 @@ export function createMainComparer(o: MainComparerOptions): MainComparer {
       jobId: job.id,
       job,
       timeoutMs: MAIN_LOG_FETCH_TIMEOUT_MS,
+      clock: o.clock,
       ...(o.logPatterns ? { logPatterns: o.logPatterns } : {}),
     });
     for (const w of a.warnings) o.warn?.({ code: w.code, message: `${o.defaultBranch} comparison: ${w.message}` });
