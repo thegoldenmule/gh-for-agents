@@ -136,6 +136,30 @@ export async function listRunJobs(o: {
 }
 
 /**
+ * GET repos/{o}/{r}/actions/runs/{id}/jobs?filter=latest: the jobs of the run's latest attempt, one row per
+ * job id (the check rollup collapses jobs that share a workflow and name). `complete` is false when more
+ * jobs remain past the page bound.
+ */
+export async function listLatestRunJobs(o: {
+  gh: Gh;
+  repo: RepoRef;
+  runId: number;
+}): Promise<{ jobs: ActionsJob[]; complete: boolean }> {
+  const r = await o.gh.api(
+    {
+      path: `repos/{owner}/{repo}/actions/runs/${o.runId}/jobs`,
+      repo: o.repo,
+      fields: { filter: 'latest' },
+      paginate: { maxPages: 3, itemsKey: 'jobs' },
+    },
+    JobsPage,
+    { notFound: 'RUN_NOT_FOUND' },
+  );
+  if (r.notModified) throw new Error('unreachable: unconditional request returned 304');
+  return { jobs: r.data.jobs, complete: !r.truncated };
+}
+
+/**
  * GET repos/{o}/{r}/actions/runs?head_sha=… (newest first): the runs on one commit, or only those of one
  * trigger with `event` (e.g. merge_group). One page of per_page 20, never more: a commit with more runs
  * is cut to its newest 20.

@@ -90,6 +90,7 @@ test('a failed completed run is rerun with rerun-failed-jobs, in one read-then-P
       isGet('contents/.github/ghx.json'),
       { prefix: ['api', 'graphql'] },
       isGet('actions/runs/500'),
+      isGet('actions/runs/500/jobs'),
       isPost('actions/runs/500/rerun-failed-jobs'),
     ],
     { ordered: true, exhaustive: true },
@@ -616,15 +617,29 @@ test('ignored notify in the run: --job e2e --job unit widens with RERUN_WIDENED 
   assert.deepEqual(r.json.rerun[0].jobs, ['e2e', 'unit', 'notify']);
   const w = r.json.warnings.find((x: { code: string }) => x.code === 'RERUN_WIDENED');
   assert.deepEqual(w.details, { runId: 500, selected: ['e2e', 'unit'], extra: ['notify'] });
+  const inc = r.json.warnings.find((x: { code: string }) => x.code === 'RERUN_INCLUDES_IGNORED');
+  assert.deepEqual(inc?.details, { runId: 500, ignored: ['notify'] });
 });
 
-test('ignored notify in the run: the default rerun lists notify and warns RERUN_INCLUDES_IGNORED', async () => {
+test('ignored notify in the run: the default with one considered failure reruns that job alone', async () => {
   const fake = scene(world([flakyJob(101, 'e2e'), red(102, 'notify')], ignoreNotify));
+  const r = await rerun(fake);
+  assert.equal(r.exitCode, EXIT.OK, r.stdout);
+  assert.deepEqual(posts(fake), [`repos/${SLUG}/actions/jobs/101/rerun`]);
+  assert.deepEqual(
+    r.json.rerun.map((a: { method: string; jobs: string[] }) => [a.method, a.jobs]),
+    [['job', ['e2e']]],
+  );
+  assert.deepEqual(codes(r), []);
+});
+
+test('ignored notify in the run: the default with two considered failures lists notify and warns RERUN_INCLUDES_IGNORED', async () => {
+  const fake = scene(world([flakyJob(101, 'e2e'), red(103, 'unit'), red(102, 'notify')], ignoreNotify));
   const r = await rerun(fake);
   assert.equal(r.exitCode, EXIT.OK, r.stdout);
   assert.deepEqual(posts(fake), [`repos/${SLUG}/actions/runs/500/rerun-failed-jobs`]);
   assert.equal(r.json.rerun[0].method, 'failed-jobs');
-  assert.deepEqual(r.json.rerun[0].jobs, ['e2e', 'notify']);
+  assert.deepEqual(r.json.rerun[0].jobs, ['e2e', 'unit', 'notify']);
   const w = r.json.warnings?.find((x: { code: string }) => x.code === 'RERUN_INCLUDES_IGNORED');
   assert.ok(w, r.stdout);
   assert.deepEqual(w.details, { runId: 500, ignored: ['notify'] });
@@ -674,6 +689,76 @@ test('--job naming an ignored job on a PR target is NO_FAILED_RUNS pointing at r
   assert.equal(r.exitCode, EXIT.STATE, r.stdout);
   assert.equal(r.json.error.code, 'NO_FAILED_RUNS');
   assert.match(r.json.error.hint, /ci\.ignore ignores notify/);
-  assert.match(r.json.error.hint, /ghx ci rerun run:500 --job notify -R o\/r/);
+  assert.match(r.json.error.hint, /ghx ci rerun run:500 --job=notify -R o\/r/);
+  fake.expectNoMutations();
+});
+
+test('--job matching a considered and an ignored job reruns the considered one and warns RERUN_IGNORED_NOT_SELECTED', async () => {
+  const fake = scene(world([flakyJob(101, 'e2e'), red(103, 'unit'), red(102, 'notify')], ignoreNotify));
+  const r = await rerun(fake, ['--job', 'e2e', '--job=notify']);
+  assert.equal(r.exitCode, EXIT.OK, r.stdout);
+  assert.deepEqual(posts(fake), [`repos/${SLUG}/actions/jobs/101/rerun`]);
+  const w = r.json.warnings?.find((x: { code: string }) => x.code === 'RERUN_IGNORED_NOT_SELECTED');
+  assert.deepEqual(w?.details, { runId: 500, jobs: ['notify'], command: 'ghx ci rerun run:500 --job=notify -R o/r' });
+});
+
+// ── The rollup collapses same-named jobs (keyed on workflow and name): a run's red jobs come from its job list ──
+
+test('two runs of one workflow: --flaky and --job e2e rerun run 500’s flaky e2e alone, not its real unit failure', async () => {
+  // The rollup keeps run 500's e2e (801 > 701) and run 700's unit (702 > 102): run 500 looks like e2e alone.
+  const jobs = [
+    flakyJob(801, 'e2e'),
+    red(102, 'unit'),
+    { id: 701, runId: 700, name: 'e2e', conclusion: 'success' },
+    red(702, 'unit', { runId: 700 }),
+  ];
+  for (const args of [['--flaky'], ['--job', 'e2e']]) {
+    const fake = scene(world(jobs));
+    const r = await rerun(fake, args);
+    assert.equal(r.exitCode, EXIT.OK, `${args}: ${r.stdout}`);
+    assert.deepEqual(posts(fake), [`repos/${SLUG}/actions/jobs/801/rerun`], args.join(' '));
+    assert.deepEqual(r.json.rerun[0].jobs, ['e2e']);
+    const read = fake.calls.find((c) => pathOf(c.argv) === `repos/${SLUG}/actions/runs/500/jobs`);
+    assert.ok(
+      read?.argv.some((a) => a.includes('filter=latest')),
+      JSON.stringify(read?.argv),
+    );
+  }
+});
+
+test('two jobs with one name in a run: --flaky reruns the flaky one by job id', async () => {
+  const fake = scene(world([red(101, 'test'), flakyJob(102, 'test')]));
+  const r = await rerun(fake, ['--flaky']);
+  assert.equal(r.exitCode, EXIT.OK, r.stdout);
+  assert.deepEqual(posts(fake), [`repos/${SLUG}/actions/jobs/102/rerun`]);
+  assert.deepEqual(r.json.rerun[0].jobs, ['test']);
+  assert.deepEqual(
+    r.json.rerun[0].flake.map((f: { jobId: number }) => f.jobId),
+    [102],
+  );
+});
+
+test('two jobs with one name in a run: --job test selects both, so rerun-failed-jobs reruns exactly them', async () => {
+  const fake = scene(
+    world([red(101, 'test'), flakyJob(102, 'test'), { id: 103, runId: 500, name: 'lint', conclusion: 'success' }]),
+  );
+  const r = await rerun(fake, ['--job', 'test']);
+  assert.equal(r.exitCode, EXIT.OK, r.stdout);
+  assert.deepEqual(posts(fake), [`repos/${SLUG}/actions/runs/500/rerun-failed-jobs`]);
+  assert.deepEqual(r.json.rerun[0].jobs, ['test', 'test']);
+  assert.deepEqual(codes(r), []);
+});
+
+test('a failed read of a run’s jobs refuses (GH_FAILED) before any POST, never guessing rerun-failed-jobs', async () => {
+  const fake = scene(world([flakyJob(101, 'e2e'), red(102, 'notify')], ignoreNotify));
+  fake.on(isGet('actions/runs/500/jobs'), {
+    exitCode: 1,
+    stdout: httpReply('HTTP/2.0 403 Forbidden', '{"message":"Resource not accessible by integration"}'),
+    stderr: 'gh: Resource not accessible by integration (HTTP 403)\n',
+  });
+  const r = await rerun(fake, ['--flaky']);
+  assert.notEqual(r.exitCode, EXIT.OK, r.stdout);
+  assert.equal(r.json.error.code, 'GH_FAILED');
+  assert.match(r.json.error.message, /Could not read the jobs of run 500: .*Nothing was rerun/);
   fake.expectNoMutations();
 });
