@@ -113,6 +113,35 @@ test('diagnose: every job complete within the budget, partial false, omitted cou
   assert.equal(d.jobs[0]?.sameOnMain.verdict, 'no-main-run');
 });
 
+test('diagnose: log I/O slow in real time does not run out the fake-clock budget (FakeClock waits on hold)', async () => {
+  const jobs = [1, 2, 3].map((id) => job(id, [`src/t${id}.test.ts > fails`]));
+  const { env, diagnoser } = setup(jobs);
+  // Every held I/O (each log's header split and strip) takes 300 ms of real time, as on a loaded machine.
+  const hold = env.clock.hold.bind(env.clock);
+  let held = 0;
+  env.clock.hold = <T>(work: Promise<T>): Promise<T> => {
+    held++;
+    return hold(work.then((v) => new Promise<T>((r) => setTimeout(() => r(v), 300))));
+  };
+  let done = false;
+  const p = diagnoser.diagnose(jobs.map((j) => check(j))).finally(() => {
+    done = true;
+  });
+  // A plain runUntil, with no real-time quiesce: 5 s fake steps would spend the 60 s budget in ~40 ms.
+  await env.clock.runUntil(() => done, { stepMs: 5_000 });
+  const d = await p;
+  assert.ok(held >= jobs.length * 2, `held ${held} times`);
+  assert.equal(d.partial, false);
+  assert.deepEqual(
+    env.warnings.filter((w) => w.code === 'DIAGNOSIS_PARTIAL'),
+    [],
+  );
+  assert.deepEqual(
+    d.jobs.map((j) => j.tests),
+    jobs.map((j) => [`src/t${j.id}.test.ts > fails`]),
+  );
+});
+
 test('diagnose: a log slower than the budget gives partial true; the fast job is whole, the slow one a skeleton', async () => {
   const fast = job(1, ['src/fast.test.ts > a']);
   const slow = job(2, ['src/slow.test.ts > b']);

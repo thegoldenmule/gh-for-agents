@@ -10,6 +10,12 @@ export interface Clock {
   monotonic(): number;
   /** Resolves after `ms`; rejects with `signal.reason` if the signal aborts first. */
   sleep(ms: number, signal?: AbortSignal): Promise<void>;
+  /**
+   * Mark `work` as real (wall-clock) I/O that takes no time on this clock: a test's fake clock does not
+   * advance while it is in flight, so a fake-time budget cannot expire before real I/O it races. The real
+   * clock leaves this out; call it through holdIo().
+   */
+  hold?<T>(work: Promise<T>): Promise<T>;
 }
 
 export const realClock: Clock = {
@@ -26,6 +32,11 @@ export const realClock: Clock = {
     }
   },
 };
+
+/** `clock.hold(work)` when the clock has it, else `work` unchanged (the real clock). */
+export function holdIo<T>(clock: Clock | undefined, work: Promise<T>): Promise<T> {
+  return clock?.hold?.(work) ?? work;
+}
 
 /** ISO-8601 timestamp of `clock.now()`. */
 export function isoNow(clock: Clock): string {

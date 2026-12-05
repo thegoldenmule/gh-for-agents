@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { isoNow, realClock } from '../../../src/core/clock.ts';
+import { holdIo, isoNow, realClock } from '../../../src/core/clock.ts';
 import { FakeClock } from '../../helpers/fake-clock.ts';
 
 test('realClock.sleep rejects with the abort reason', async () => {
@@ -59,6 +59,53 @@ test('runUntil advances until the predicate holds, and gives up', async () => {
     clock.runUntil(() => false, { maxMs: 5_000 }),
     /not met/,
   );
+});
+
+/** Real (wall-clock) time, as slow disk I/O on a loaded machine takes. */
+const realDelay = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+test('FakeClock.advance does not fire timers while held real I/O is in flight', async () => {
+  const clock = new FakeClock(0);
+  const order: string[] = [];
+  const budget = clock.sleep(60_000).then(() => order.push(`budget@${clock.monotonic()}`));
+  // Two held steps back to back (a header split, then a log strip): the second starts after the first.
+  const work = (async () => {
+    await holdIo(clock, realDelay(150));
+    await holdIo(clock, realDelay(150));
+    order.push(`work@${clock.monotonic()}`);
+  })();
+  await clock.advance(120_000);
+  await Promise.all([budget, work]);
+  assert.deepEqual(order, ['work@0', 'budget@60000']);
+  assert.equal(clock.heldCount(), 0);
+});
+
+test('FakeClock: a held promise that rejects is released and keeps its rejection', async () => {
+  const clock = new FakeClock(0);
+  const p = holdIo(
+    clock,
+    realDelay(50).then(() => Promise.reject(new Error('disk full'))),
+  );
+  const expired = clock.sleep(1_000);
+  await Promise.all([assert.rejects(p, /disk full/), clock.advance(1_000), expired]);
+  assert.equal(clock.heldCount(), 0);
+});
+
+test('FakeClock.runUntil waits on held work before stepping time', async () => {
+  const clock = new FakeClock(0);
+  let done = false;
+  void holdIo(clock, realDelay(100)).then(() => {
+    done = true;
+  });
+  await clock.runUntil(() => done, { stepMs: 5_000 });
+  assert.equal(clock.monotonic(), 0);
+});
+
+test('holdIo leaves the work unchanged on the real clock (no hold) or with no clock', () => {
+  const p = Promise.resolve(1);
+  assert.equal(realClock.hold, undefined);
+  assert.equal(holdIo(realClock, p), p);
+  assert.equal(holdIo(undefined, p), p);
 });
 
 test('isoNow formats the clock epoch', () => {

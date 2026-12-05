@@ -298,6 +298,7 @@ async function compareFailing(o: CiSummaryOptions, failing: readonly Check[]): P
           jobId: c.jobId,
           ...(o.config.logPatterns ? { logPatterns: o.config.logPatterns } : {}),
           timeoutMs: DIAGNOSIS_LOG_TIMEOUT_MS,
+          clock: o.clock,
         });
         for (const w of analysis.warnings) o.warn({ code: w.code, message: `${c.name}: ${w.message}` });
         const workflowId = o.ci.runs[String(c.runId)]?.workflowId ?? null;
