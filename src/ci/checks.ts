@@ -211,6 +211,11 @@ export interface NormalisedRollup {
   checks: Check[];
   /** Names of ignored checks (counted in counts.ignored). */
   ignored: string[];
+  /**
+   * The ignored checks themselves (latest attempt), for callers that act on a whole run: ci rerun's
+   * rerun-failed-jobs reruns a run's ignored failed jobs too. Never summarised or gated on.
+   */
+  ignoredChecks: Check[];
   runs: Record<string, WorkflowRunInfo>;
 }
 
@@ -234,10 +239,10 @@ export function normaliseRollup(
   }
   const latest = collapseLatest(nodes.map((n) => normaliseContext(n, o)));
   const checks: Check[] = [];
-  const ignored: string[] = [];
+  const ignoredChecks: Check[] = [];
   for (const c of latest) {
-    if (ignoreRuleFor(c, o.ignore ?? [])) ignored.push(c.name);
+    if (ignoreRuleFor(c, o.ignore ?? [])) ignoredChecks.push(c);
     else checks.push(c);
   }
-  return { checks, ignored, runs };
+  return { checks, ignored: ignoredChecks.map((c) => c.name), ignoredChecks, runs };
 }

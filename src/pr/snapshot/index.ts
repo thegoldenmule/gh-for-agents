@@ -205,7 +205,7 @@ function ciSnapshotOf(o: FetchPrSnapshotOptions, q1: Q1Result): CiSnapshot {
   };
   // completeRollup (in fetchQ1) already warned CI_SHA_MISMATCH.
   if (q1.rollup === null) {
-    return { ...base, forHeadSha: false, checks: [], ignored: [], runs: {}, truncated: false };
+    return { ...base, forHeadSha: false, checks: [], ignored: [], ignoredChecks: [], runs: {}, truncated: false };
   }
   const norm: NormalisedRollup = normaliseRollup(q1.rollup, {
     repo: o.repo,

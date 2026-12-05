@@ -1,25 +1,29 @@
 // ghx ci rerun <pr|run:<id>> (02 §13.1; 03 M5.1): rerun the failed jobs of completed runs, within
 // ci.maxRerunAttempts. A PR: the runs on its head H, read through the rollup [G-SHA], then GET
-// actions/runs/{id} per failing run. A run (run:<id>, a run or job URL): that run alone, read once with its
-// jobs; the run id is the pin (one run, one commit), so there is no head to move and --expect-head checks
-// the run's commit. Then (--flaky) the diagnosis engine's flake signals → POST rerun-failed-jobs or
+// actions/runs/{id} per failing run and GET actions/runs/{id}/jobs?filter=latest per rerunnable one (its red
+// jobs by job id; the rollup collapses same-named jobs). A run (run:<id>, a run or job URL): that run alone,
+// read once with its jobs; the run id is the pin (one run, one commit), so there is no head to move and
+// --expect-head checks the run's commit. Then (--flaky) the diagnosis engine's flake signals → POST rerun-failed-jobs or
 // jobs/{id}/rerun (--dry-run halts at the first). The selection rules and the error precedence live in
 // src/ci/rerun/plan.ts.
 import { z } from 'zod';
 import { createDiagnoser, DIAGNOSIS_BUDGET_MS, DIAGNOSIS_MAX_JOBS } from '../../ci/diagnose.ts';
 import { wildcard } from '../../ci/flake.ts';
-import { type ActionsRun, fetchRun } from '../../ci/github.ts';
+import { type ActionsRun, fetchRun, listLatestRunJobs } from '../../ci/github.ts';
 import { assertExpectHead, parseCommandOverrides } from '../../ci/rerun/overrides.ts';
 import {
   classifyRuns,
   DEFAULT_MAX_RERUN_ATTEMPTS,
   failingRunIds,
   nothingRerunnable,
+  notRerun,
   type RerunAction,
+  type RunJobs,
+  runJobGroups,
   type Skipped,
   selectJobs,
 } from '../../ci/rerun/plan.ts';
-import { readSubject } from '../../ci/subject.ts';
+import { jobCheck, readSubject } from '../../ci/subject.ts';
 import { parseCiTarget, targetRepo } from '../../ci/wait/targets.ts';
 import { defineCommand } from '../../core/command.ts';
 import { rethrowControlFlow } from '../../core/control-flow.ts';
@@ -58,8 +62,12 @@ const Output = z.object({
     z.object({
       runId: z.number().int(),
       workflow: z.string(),
-      method: z.enum(['failed-jobs', 'job']),
-      jobs: z.array(z.string()),
+      method: z
+        .enum(['failed-jobs', 'job'])
+        .describe(
+          'failed-jobs: every failed job of the run, ci.ignore-ignored ones included; job: the one job, and GitHub also reruns the jobs that depend on it',
+        ),
+      jobs: z.array(z.string()).describe('The failed jobs rerun (for job, the one job; its dependents rerun too)'),
       previousAttempt: z.number().int(),
       url: z.string(),
       flake: z.array(Flake.extend({ job: z.string(), jobId: z.number().int() })).nullable(),
@@ -89,9 +97,16 @@ export default defineCommand({
   description:
     'Reruns the failed jobs of completed Actions runs for the current PR head, or of one run (run:<id>, for CI ' +
     'without a PR, such as main). The run id pins a run target to its commit; --expect-head checks it. Runs still in progress are skipped ' +
-    '(RUN_IN_PROGRESS) and runs at ci.maxRerunAttempts (RERUN_LIMIT, default 3). --job reruns matching jobs; ' +
+    '(RUN_IN_PROGRESS) and runs at ci.maxRerunAttempts (RERUN_LIMIT, default 3). --job reruns matching jobs: one ' +
+    'match in a run through jobs/{id}/rerun (GitHub also reruns the jobs that depend on it); several matches in one ' +
+    'run widen to all its failed jobs (RERUN_WIDENED), as GitHub cannot rerun a subset. ' +
     '--flaky only jobs with flake evidence (NO_FLAKY_CANDIDATES if none), never widening to a real failure: ' +
-    'one job per run at a time, the rest DEFERRED until that run completes. A run GitHub rejected before any job ' +
+    'one job per run at a time, the rest DEFERRED until that run completes (each later rerun is another attempt). ' +
+    "A run's failed jobs are read from the run (by job id), not the check rollup. On a PR, a job ci.ignore " +
+    'ignores is never selected, but an ignored failure in the same run still counts: with one other failed job, ' +
+    'that job is rerun alone; with two or more, or when --job widens, the ignored one is rerun too ' +
+    '(RERUN_INCLUDES_IGNORED). --job matching an ignored job in a run not rerun whole warns ' +
+    'RERUN_IGNORED_NOT_SELECTED with the run:<id> command that reruns it. A run GitHub rejected before any job ' +
     'ran is never rerun (WORKFLOW_INVALID): fix the file and push. A rerun reuses the original merge ' +
     'ref: after a base change, use ghx ci retrigger. ci.ignore does not apply to run:<id>, which names the run: ' +
     'its ignored failed jobs are rerun too (as ghx ci wait run:<id> waits on them).',
@@ -132,7 +147,8 @@ export default defineCommand({
     const { repo } = resolved;
     const ci = (await ctx.config({ ref: repo })).config.ci;
     // A named run overrides ci.ignore: ci wait run:<id> waits on its ignored jobs and suggests this rerun (#16).
-    const subject = await readSubject(ctx, resolved, target, target.kind === 'run' ? [] : ci.ignore);
+    const ignore = target.kind === 'run' ? [] : ci.ignore;
+    const subject = await readSubject(ctx, resolved, target, ignore);
     // `ref` in hints and `next`: owner/repo#N, or `run:<id> -R owner/repo`.
     const ref = subject.arg;
     const headSha = subject.headSha;
@@ -145,6 +161,9 @@ export default defineCommand({
       headSha,
       ciState: subject.summary.state,
       checks: subject.checks,
+      // A PR target's ignored red jobs are never candidates, but rerun-failed-jobs reruns them: the planner
+      // counts them to choose between that and jobs/{id}/rerun, and reports them.
+      ignoredChecks: subject.ignoredChecks,
       jobPatterns: (input.job ?? []).map(wildcard),
       maxAttempts: ci.maxRerunAttempts ?? DEFAULT_MAX_RERUN_ATTEMPTS,
       overrideLimit: overrides !== null,
@@ -153,7 +172,23 @@ export default defineCommand({
     for (const runId of failingRunIds(classifyInput)) {
       rows.set(runId, subject.runRows.get(runId) ?? (await fetchRun({ gh: ctx.gh, repo, runId })));
     }
-    const { rerunnable, skipped } = classifyRuns(classifyInput, rows);
+    const classified = classifyRuns(classifyInput, rows);
+    const { skipped } = classified;
+    // Each rerunnable run's latest-attempt jobs, by job id: the rollup collapses same-named jobs, so it can
+    // hide a real failure in the run. One read per rerunnable run (run:<id> has its jobs already).
+    const jobs = new Map<number, RunJobs>();
+    for (const g of classified.rerunnable) {
+      const known = subject.jobsByRun.get(g.runId);
+      jobs.set(
+        g.runId,
+        known
+          ? { checks: known.map((j) => jobCheck(j, repo)), complete: !subject.jobsTruncated.has(g.runId) }
+          : await readRunJobs(ctx.gh, repo, ref, g.runId),
+      );
+    }
+    const regrouped = runJobGroups({ ...classifyInput, ignore }, classified.rerunnable, jobs);
+    const rerunnable = regrouped.groups;
+    if (rerunnable.length === 0) throw nothingRerunnable(classifyInput, skipped);
 
     let flake: Map<number, Flake> | null = null;
     if (input.flaky) {
@@ -187,6 +222,21 @@ export default defineCommand({
         code: 'RERUN_WIDENED',
         message: `Run ${w.runId}: GitHub reruns one job per run at a time, so all its failed jobs are rerun (also ${w.extra.join(', ')}).`,
         details: { runId: w.runId, selected: w.selected, extra: w.extra },
+      });
+    }
+    for (const w of selection.includesIgnored) {
+      ctx.warn({
+        code: 'RERUN_INCLUDES_IGNORED',
+        message: `Run ${w.runId}: rerun-failed-jobs also reruns ${w.ignored.join(', ')}, which ci.ignore ignores; narrow with --job or --flaky to rerun one job.`,
+        details: { runId: w.runId, ignored: w.ignored },
+      });
+    }
+    // After selection: a run that widens to rerun-failed-jobs reruns its ignored jobs (RERUN_INCLUDES_IGNORED).
+    for (const w of notRerun(regrouped.ignoredNotSelected, selection.actions)) {
+      ctx.warn({
+        code: 'RERUN_IGNORED_NOT_SELECTED',
+        message: `Run ${w.runId}: --job also matches ${w.jobs.join(', ')}, which ci.ignore ignores, so it is not rerun. To rerun it: ${w.command}.`,
+        details: { runId: w.runId, jobs: w.jobs, command: w.command },
       });
     }
     ctx.preview({ rerun: selection.actions, skipped: [...skipped, ...selection.skipped] });
@@ -250,6 +300,38 @@ export default defineCommand({
     };
   },
 });
+
+/**
+ * Without a run's job list, which red jobs it has is a guess: refuse (before any POST) rather than risk
+ * rerun-failed-jobs rerunning a real failure. The failure keeps its own code (GH_RATE_LIMITED and its
+ * retryAfterMs, GH_AUTH, RUN_NOT_FOUND, …), with the run in details.
+ */
+async function readRunJobs(
+  gh: Parameters<typeof listLatestRunJobs>[0]['gh'],
+  repo: Parameters<typeof listLatestRunJobs>[0]['repo'],
+  ref: string,
+  runId: number,
+): Promise<RunJobs> {
+  try {
+    const r = await listLatestRunJobs({ gh, repo, runId });
+    return { checks: r.jobs.map((j) => jobCheck(j, repo)), complete: r.complete };
+  } catch (e) {
+    rethrowControlFlow(e);
+    if (!(e instanceof GhxError)) throw e;
+    const message = e instanceof GhFailure ? githubMessage(e) : e.message;
+    throw new GhxError(
+      e.code,
+      `Could not read the jobs of run ${runId}: ${message.replace(/\.$/, '')}. Nothing was rerun.`,
+      {
+        hint:
+          e.hint ??
+          `ghx reruns the selected jobs by job id and reads them from the run, never from the check rollup. Re-run the same command (target ${ref}).`,
+        details: { ...e.details, runId },
+        cause: e,
+      },
+    );
+  }
+}
 
 /** --expect-head for a run target: the run's commit is fixed, so a mismatch names another commit's run. */
 function assertRunCommit(runId: number, head: string, expected: string | undefined): void {

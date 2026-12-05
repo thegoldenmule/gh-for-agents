@@ -173,6 +173,11 @@ test('normaliseRollup: notify-discord is ignored and listed; runs are indexed by
     ['build'],
   );
   assert.deepEqual(out.ignored, ['notify-discord']);
+  // The ignored checks themselves, for ci rerun's run targeting (never summarised).
+  assert.deepEqual(
+    out.ignoredChecks.map((c) => [c.name, c.jobId, c.runId]),
+    [['notify-discord', 2, 7]],
+  );
   assert.deepEqual(out.runs['7'], {
     runId: 7,
     workflowId: 3,

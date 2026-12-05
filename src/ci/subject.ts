@@ -10,7 +10,7 @@ import { enrichNotFound, type ResolvedRepo } from '../gh/repo.ts';
 import type { RepoRef } from '../gh/types.ts';
 import type { Check, CiSummary } from '../schemas/ci.ts';
 import { checkRunBucket, checkRunStatus, ignoreRuleFor, normaliseContext, type WorkflowRunInfo } from './checks.ts';
-import { type ActionsJob, ActionsRun, fetchRun, listRunJobs } from './github.ts';
+import { type ActionsJob, ActionsRun, fetchRun, listRunJobsBounded } from './github.ts';
 import { invalidFromRun, invalidRunNode, invalidRunWarning, isInvalidRun } from './invalid-runs.ts';
 import { fetchCiSnapshot, snapshotSummary } from './snapshot.ts';
 import { summariseCi } from './summary.ts';
@@ -33,10 +33,18 @@ export interface Subject {
   headSha: string;
   defaultBranch: string;
   summary: CiSummary;
+  /** Considered checks (ci.ignore applied). */
   checks: Check[];
+  /**
+   * The checks ci.ignore removed, kept out of `summary` and `checks`. ci rerun counts their red jobs when it
+   * targets a run: rerun-failed-jobs reruns them too.
+   */
+  ignoredChecks: Check[];
   runs: Record<string, Pick<WorkflowRunInfo, 'workflowId'>>;
   /** Job lists already read (run and branch subjects), so key steps need no second call. */
   jobsByRun: Map<number, ActionsJob[]>;
+  /** Runs of `jobsByRun` whose job list was cut at the page bound: more jobs exist than were read. */
+  jobsTruncated: Set<number>;
   /** Run rows already read (run and branch subjects), so ci rerun needs no second call. */
   runRows: Map<number, ActionsRun>;
 }
@@ -99,8 +107,10 @@ async function prSubject(ctx: Context, resolved: ResolvedRepo, number: number, i
     defaultBranch: snapshot.defaultBranch,
     summary: snapshotSummary(snapshot),
     checks: snapshot.checks,
+    ignoredChecks: snapshot.ignoredChecks,
     runs: snapshot.runs,
     jobsByRun: new Map(),
+    jobsTruncated: new Set(),
     runRows: new Map(),
   };
 }
@@ -136,8 +146,9 @@ function fromJobs(
 ) {
   const all = [...jobs.map((j) => jobCheck(j, repo)), ...rejected];
   const checks = all.filter((c) => !ignoreRuleFor(c, ignore));
-  const ignored = all.filter((c) => ignoreRuleFor(c, ignore)).map((c) => c.name);
-  return { checks, summary: summariseCi({ headSha, checks, ignored }) };
+  const ignoredChecks = all.filter((c) => ignoreRuleFor(c, ignore));
+  const ignored = ignoredChecks.map((c) => c.name);
+  return { checks, ignoredChecks, summary: summariseCi({ headSha, checks, ignored }) };
 }
 
 async function runSubject(
@@ -150,9 +161,10 @@ async function runSubject(
   const { runId } = target;
   let run: ActionsRun;
   let jobs: ActionsJob[];
+  let truncated: boolean;
   try {
     run = await fetchRun({ gh: ctx.gh, repo, runId });
-    jobs = await listRunJobs({ gh: ctx.gh, repo, runId });
+    ({ jobs, truncated } = await listRunJobsBounded({ gh: ctx.gh, repo, runId }));
   } catch (e) {
     throw enrichNotFound(e, resolved, `Run ${runId}`);
   }
@@ -171,6 +183,7 @@ async function runSubject(
     ),
     runs: { [String(runId)]: { workflowId: run.workflow_id } },
     jobsByRun: new Map([[runId, jobs]]),
+    jobsTruncated: truncated ? new Set([runId]) : new Set(),
     runRows: new Map([[runId, run]]),
   };
 }
@@ -222,7 +235,12 @@ async function branchSubject(
   }
   const rows = [...newest.values()].sort((a, b) => b.id - a.id).slice(0, BRANCH_MAX_RUNS);
   const jobsByRun = new Map<number, ActionsJob[]>();
-  for (const run of rows) jobsByRun.set(run.id, await listRunJobs({ gh: ctx.gh, repo, runId: run.id }));
+  const jobsTruncated = new Set<number>();
+  for (const run of rows) {
+    const r = await listRunJobsBounded({ gh: ctx.gh, repo, runId: run.id });
+    jobsByRun.set(run.id, r.jobs);
+    if (r.truncated) jobsTruncated.add(run.id);
+  }
   const pinned = { ...target, raw: `branch:${target.branch}@${headSha.slice(0, 7)}`, sha: headSha.slice(0, 7) };
   return {
     ref: null,
@@ -239,6 +257,7 @@ async function branchSubject(
     ),
     runs: Object.fromEntries(rows.map((r) => [String(r.id), { workflowId: r.workflow_id }])),
     jobsByRun,
+    jobsTruncated,
     runRows: new Map(rows.map((r) => [r.id, r])),
   };
 }

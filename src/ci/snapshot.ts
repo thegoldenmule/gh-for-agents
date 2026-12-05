@@ -92,6 +92,8 @@ export interface CiSnapshot {
   /** Considered checks: latest attempt per (workflow, name), ci.ignore applied. */
   checks: Check[];
   ignored: string[];
+  /** The ignored checks (normaliseRollup's ignoredChecks); never summarised. */
+  ignoredChecks: Check[];
   /** Workflow runs behind the Actions checks, keyed by run id. */
   runs: Record<string, WorkflowRunInfo>;
   /** More than MAX_CONTEXT_PAGES pages of contexts existed (warned CI_CHECKS_TRUNCATED). */
@@ -271,7 +273,16 @@ export async function fetchCiSnapshot(o: FetchCiSnapshotOptions): Promise<CiSnap
     defaultBranch: latest.defaultBranch,
   };
   if (!r.forHeadSha)
-    return { ...base, forHeadSha: false, checks: [], ignored: [], runs: {}, truncated: false, queries };
+    return {
+      ...base,
+      forHeadSha: false,
+      checks: [],
+      ignored: [],
+      ignoredChecks: [],
+      runs: {},
+      truncated: false,
+      queries,
+    };
   const norm = normaliseRollup(r.nodes, {
     repo: o.repo,
     headSha: r.headSha,

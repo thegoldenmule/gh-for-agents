@@ -44,6 +44,7 @@ function snapshot(checks: Check[]): CiSnapshot {
     forHeadSha: true,
     checks,
     ignored: [],
+    ignoredChecks: [],
     runs: {},
     truncated: false,
     queries: 1,
