@@ -394,8 +394,10 @@ export function decideHookRule(event: unknown, mode: HookMode, enforce = true, o
       rule: 'wrapped-write',
     };
   // Raw terminal escape sequences, in every mode too. After wrapped writes, so a wrapped write that also
-  // carries the flag still reports wrapped-write; its own rule, since it is not a write (GHX_HOOK_LOG).
-  const escapes = gh.find((inv) => hasAllowEscapes(inv.argv.slice(1)));
+  // carries the flag still reports wrapped-write; its own rule, since it is not a write (GHX_HOOK_LOG). Any
+  // repo's gh call, foreign ones included: the risk is to this transcript, and hostile content is likelier
+  // to come from another repo.
+  const escapes = scan.invocations.map(normalized).find((inv) => isGh(inv) && hasAllowEscapes(inv.argv.slice(1)));
   if (escapes) return { out: nudge('deny', escapesReason(escapes)), rule: 'escape-sequences' };
   if (mode === 'off') return none;
 

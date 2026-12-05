@@ -654,6 +654,30 @@ test('a -R that another flag may take as its value does not exempt a wrapped wri
   }
 });
 
+// Review of #26: the escape rule ran after the foreign-repo exemption, so naming another repo let the
+// flag through. The risk is to this transcript, whichever repo the bytes come from.
+test('--allow-escape-sequences is denied on a gh call to another repo too, in every mode', () => {
+  const sameRepo = (slug: string) => slug === 'o/r';
+  for (const c of [
+    'gh pr diff 1 -R nodejs/node --allow-escape-sequences',
+    'gh -R nodejs/node pr diff 1 --allow-escape-sequences',
+    'gh pr diff https://github.com/nodejs/node/pull/1 --allow-escape-sequences',
+    'gh api repos/nodejs/node/pulls/1 --allow-escape-sequences',
+    'gh api https://api.github.com/repos/nodejs/node/actions/jobs/1/logs --allow-escape-sequences',
+    'gh api /repos/nodejs/node/pulls/1 --allow-escape-sequences=true',
+    'gh release download v1 -R nodejs/node -O - --allow-escape-sequences',
+    'cd x && gh pr diff 1 --repo=nodejs/node --allow-escape-sequences',
+  ]) {
+    for (const mode of MODES) {
+      const d = decideHookRule(bash(c), mode, true, { sameRepo });
+      assert.equal(d.rule, 'escape-sequences', `${mode}: ${c}`);
+      assert.equal(d.out?.hookSpecificOutput.permissionDecision, 'deny', `${mode}: ${c}`);
+    }
+  }
+  // Scope: like every rule, only in a repo that opted in with .github/ghx.json.
+  assert.equal(decideHookRule(bash('gh pr diff 1 --allow-escape-sequences'), 'deny', false).rule, null);
+});
+
 test('gh with --allow-escape-sequences is denied in every mode, naming what ghx offers instead', async () => {
   const cases: [string, RegExp][] = [
     ['gh pr diff 1 --allow-escape-sequences', /ghx pr diff 1 --name-only\. .*git fetch origin pull\/1\/head/],
