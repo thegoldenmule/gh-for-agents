@@ -176,21 +176,26 @@ test('run view <id> --log-failed runs ci why run:<id>; --job <id> --log-failed r
   assert.equal(job.json.warnings[0].details.ran, 'ghx ci why job:7 -R o/run');
 });
 
-test('run view --job <id> --log reads the raw job log through ghx api', async () => {
-  const fake = new FakeGh();
-  fake.on((a) => a[0] === 'api' && a.includes('repos/o/r/actions/jobs/7/logs'), {
-    exitCode: 0,
-    stdout: 'line 1\nline 2\n',
-    stderr: '',
-  });
-  const r = await runInProcess(['run', 'view', '--job', '7', '--log', '-R', 'o/r'], {
+// gh 2.97.0+ refuses a job log with ANSI colour unless passed --allow-escape-sequences, which passthrough
+// refuses, so the raw log through ghx api would fail: ci why fetches it with the flag and cleans it.
+test('run view --job <id> --log runs ci why job:<id>, with the cleaned log at failing.logPath', async () => {
+  const w: WhyWorld = {
+    slug: 'o/run',
+    number: 1,
+    headSha: sha('e'),
+    defaultBranch: 'trunk',
+    jobs: [{ id: 7, runId: 9, name: 'test', conclusion: 'failure', log: { text: vitestLog(['src/a.test.ts > a']) } }],
+  };
+  const fake = installWhy(new FakeGh(), w);
+  const r = await runInProcess(['run', 'view', '--job', '7', '--log', '-R', 'o/run'], {
     gh: fake,
     env: { GHX_ARTIFACT_DIR: mkdtempSync(join(scratchDir(), 'redirect-')) },
   });
   assert.equal(r.exitCode, EXIT.OK, r.stdout);
-  assert.equal(r.json.passthrough.text, 'line 1\nline 2\n');
-  assert.equal(r.json.warnings[0].details.ran, 'ghx api repos/o/r/actions/jobs/7/logs');
-  assert.match(r.json.warnings[0].message, /ghx ci why job:7/);
+  assert.equal(r.json.target, 'job:7');
+  assert.equal(r.json.warnings[0].details.ran, 'ghx ci why job:7 -R o/run');
+  assert.match(r.json.warnings[0].message, /failing\.logPath is its whole log/);
+  assert.equal(typeof r.json.failing[0].logPath, 'string');
   fake.expectNoMutations();
 });
 

@@ -145,11 +145,15 @@ async function ghAllowsEscapeSequences(gh: Gh): Promise<boolean> {
   }
 }
 
-/** gh 2.97.0+'s refusal of a raw body with terminal escape sequences (stderr names the flag). */
+/**
+ * gh 2.97.0+'s refusal of a raw body with terminal escape sequences. Its own wording only: pflag's
+ * `unknown flag: --allow-escape-sequences` (a gh that does not know the flag) is a plain GH_FAILED, with
+ * gh's stderr kept, not a refusal to reword or retry.
+ */
 function isEscapeRefusal(e: unknown): e is GhFailure {
   if (!(e instanceof GhFailure)) return false;
   const stderr = `${e.result?.stderr ?? ''}\n${String(e.details?.stderrTail ?? '')}\n${e.message}`;
-  return /terminal escape sequences|--allow-escape-sequences/.test(stderr);
+  return /the response contains terminal escape sequences/.test(stderr);
 }
 
 /** The refusal without gh's "pass --allow-escape-sequences" advice, which is not the caller's to follow. */
