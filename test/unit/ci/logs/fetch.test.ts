@@ -161,3 +161,21 @@ test('gh 2.97.0+: a failure of the flagged call is not retried', async () => {
   assert.deepEqual(logCalls(env.fake.calls), [FLAGGED]);
   assert.deepEqual(jobFiles(env.artifacts.root), [], 'no partial file');
 });
+
+// A gh that reports 2.97.0+ but lacks the flag (a patched or mislabelled build) fails the flagged call
+// with pflag's usage error. Its stderr names the flag, but it is not a refusal of escape sequences: the
+// error is passed on as gh printed it, never reworded as one.
+test("gh 2.97.0+ without the flag: pflag's unknown flag error is not reworded as an escape-sequence refusal", async () => {
+  const env = ciEnv('logs-api');
+  env.fake.on(['--version'], ghVersion('2.97.0'));
+  const stderr = 'unknown flag: --allow-escape-sequences\n\nUsage:  gh api <endpoint> [flags]\n';
+  env.fake.on(FLAGGED, { exitCode: 1, stdout: '', stderr });
+  await assert.rejects(fetchJobLog({ gh: env.gh, artifacts: env.artifacts, repo: repoOf('o/r'), jobId: 9150 }), (e) => {
+    assert.ok(isGhxError(e));
+    assert.doesNotMatch(e.message, /terminal escape sequences/);
+    assert.match(`${e.message}\n${String(e.details?.stderrTail ?? '')}`, /unknown flag: --allow-escape-sequences/);
+    return true;
+  });
+  assert.deepEqual(logCalls(env.fake.calls), [FLAGGED], 'not retried');
+  assert.deepEqual(jobFiles(env.artifacts.root), [], 'no partial file');
+});

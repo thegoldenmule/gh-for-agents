@@ -2,9 +2,10 @@
 
 The steering kit is opt-in. It has two parts that work separately or together:
 
-1. **`ghx hook claude-pretooluse`, a PreToolUse hook.** It does three things:
+1. **`ghx hook claude-pretooluse`, a PreToolUse hook.** It does four things:
    - It places `ghx ci wait` and `ghx pr land`, in any repo. The main thread's go to the background; a subagent's run in the foreground with `--foreground`, which returns within 9 minutes.
    - In a repo that has `.github/ghx.json`, it denies a raw gh write that ghx wraps, in every mode, including forms with `-R`/`--repo` that deny rules can't match.
+   - In such a repo, it denies any raw gh call that passes `--allow-escape-sequences` (`gh pr diff`, `gh api`, `gh gist view`, `gh release download`), in every mode and whichever repo it names, so raw terminal escapes never reach the agent. The reason points to `ghx ci why job:<id>` for a job log and to `ghx pr diff` without the flag for a diff.
    - In such a repo, it suggests the ghx replacement when an agent reaches for a raw gh read or polls CI in a loop.
 
    Elsewhere it says nothing about gh. Read suggestions are denied by default, so the agent gets the replacement and runs it without stopping for you. The hook fails open.
@@ -99,13 +100,13 @@ The replacements come from two sources, so they stay in step with the commands:
 - the passthrough refusal table in `src/passthrough/policy.ts`, which builds the exact replacement argv;
 - every command spec's `replaces` list, generated into `src/hook/replaces.generated.json` by `pnpm docs:gen`.
 
-**Modes.** `GHX_HOOK_MODE` picks how a read suggestion is delivered. It never changes the reply to a wrapped write, which is always `deny`:
+**Modes.** `GHX_HOOK_MODE` picks how a read suggestion is delivered. It never changes the reply to a wrapped write or to a gh call passing `--allow-escape-sequences`, which is always `deny`:
 
 | `GHX_HOOK_MODE` | Effect on suggestions |
 |---|---|
 | `deny` (default; also any unrecognised value) | `permissionDecision: "deny"`. The agent gets the reason and runs the ghx replacement, with no one in the loop |
 | `ask` | `permissionDecision: "ask"`. You get a permission dialog showing the reason; the agent waits on it and sees the reason only if you refuse. In auto mode and in background subagents, that stalls the run until someone answers |
-| `off` | No suggestions and no wait placement rewrite. Wrapped writes are still denied |
+| `off` | No suggestions and no wait placement rewrite. Wrapped writes and `--allow-escape-sequences` are still denied |
 
 The wait placement rewrite never carries a decision in any mode.
 

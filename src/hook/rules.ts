@@ -4,14 +4,24 @@
 // passthrough refusal table; spec `replaces` entries it doesn't cover come from replaces.generated.json
 // (pnpm docs:gen), so both follow the specs. No gh calls; runHook() never throws (fail open).
 // A raw gh write that ghx wraps is denied in every mode, wherever -R/--repo sits (04 final review):
-// permissions.deny prefix rules cannot match `gh -R o/r pr merge 1`. GHX_HOOK_MODE governs the rest.
+// permissions.deny prefix rules cannot match `gh -R o/r pr merge 1`.
+// A raw gh call passing --allow-escape-sequences is denied in every mode too, whatever repo it names (raw
+// terminal escapes would reach the agent). GHX_HOOK_MODE governs the rest.
 // All of that enforcement applies only in a repo with .github/ghx.json (04 "enforcement scope"); elsewhere
 // the hook only places `ghx ci wait`: the main thread's in the background, a subagent's in the foreground
 // with --foreground and the 10-minute Bash timeout (src/hook/wait.ts). A gh call that names another repo (-R, a URL, a
 // literal gh api repos/o/r path) is judged by that repo, not the cwd: unless it is one of the checkout's
 // own remotes, it is out of scope too (src/hook/foreign.ts).
 import type { Clock } from '../core/clock.ts';
-import { decide, firstPositional, normalizeGhArgv, takeRepoFlag, WRAPPED_WRITES } from '../passthrough/policy.ts';
+import {
+  ALLOW_ESCAPES,
+  decide,
+  firstPositional,
+  normalizeGhArgv,
+  passesEscapeFlag,
+  takeRepoFlag,
+  WRAPPED_WRITES,
+} from '../passthrough/policy.ts';
 import { isForeign, localRepoSlugs } from './foreign.ts';
 import { logHookEvent } from './log.ts';
 import REPLACES from './replaces.generated.json' with { type: 'json' };
@@ -205,6 +215,28 @@ function isWrappedWrite(inv: Invocation): boolean {
   );
 }
 
+/**
+ * A raw gh call passing --allow-escape-sequences (gh api, pr diff, gist view, release download) would put
+ * raw ESC/OSC bytes in front of the agent, past gh 2.97.0+'s own refusal; a PR diff is author-controlled.
+ * Denied in every mode and whatever repo it names: the bytes reach this agent either way.
+ */
+function escapesReason(inv: Invocation): string {
+  const call = ghCallOf(inv);
+  const pr = call?.top === 'pr' && call.sub === 'diff' ? (firstPositional(call.rest) ?? '<pr>') : '<pr>';
+  return (
+    `Raw terminal escape sequences are never passed to the agent: drop ${ALLOW_ESCAPES}. ` +
+    `For an Actions job log, use \`ghx ci why job:<id>\` (or run:<id>), which fetches and cleans the log; ` +
+    `for a PR diff, use \`ghx pr diff ${pr}\` without the flag.`
+  );
+}
+
+/** The group, verb and the args after them of a normalized gh invocation, for naming a selector. */
+function ghCallOf(inv: Invocation): { top: string; sub: string; rest: string[] } | undefined {
+  const [, top, sub, ...rest] = inv.argv;
+  if (top === undefined || sub === undefined) return undefined;
+  return { top, sub, rest: takeRepoFlag(rest).rest };
+}
+
 const WRITE_DENIED =
   ' Raw gh writes that ghx wraps are always denied: the ghx command checks policy, validates input and pins the head SHA (or the run, for run:<id>).';
 
@@ -229,6 +261,7 @@ function nudge(mode: 'ask' | 'deny', reason: string): HookOutput {
 /** Which branch of decideHook produced the reply; null when there is none. Recorded in GHX_HOOK_LOG. */
 export type HookRule =
   | 'wrapped-write'
+  | 'escape-sequences'
   | 'ci-wait-background'
   | 'ci-wait-foreground'
   | 'monitor-ci-wait'
@@ -294,6 +327,9 @@ export function decideHookRule(event: unknown, mode: HookMode, enforce = true, o
       out: nudge('deny', `${compound ?? replacementReason(write) ?? ''}${WRITE_DENIED}`.trim()),
       rule: 'wrapped-write',
     };
+  // Every mode, and foreign repos too: the escape bytes would reach this agent whichever repo they came from.
+  const escapes = scan.invocations.map(normalized).find((inv) => isGh(inv) && passesEscapeFlag(inv.argv.slice(1)));
+  if (escapes) return { out: nudge('deny', escapesReason(escapes)), rule: 'escape-sequences' };
   if (mode === 'off') return none;
 
   const rewrite = tool === 'Bash' ? rewriteWait(event, input) : null;

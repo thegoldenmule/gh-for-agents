@@ -609,7 +609,39 @@ const WRITE_HINT =
 /** The `ghx api` form passthrough accepts: the refusal hint and `ghx api --help` (src/cli/run.ts). */
 export const API_USAGE = 'ghx api <endpoint> with only -H, -q/--jq, --paginate, --slurp, -i, --hostname or --cache';
 
-const ALLOW_ESCAPES = '--allow-escape-sequences';
+/**
+ * gh 2.97.0+ refuses to print output carrying terminal escape sequences unless this flag is passed (gh
+ * api, pr diff, gist view, release download). The read guard knows it because ghx's own job-log capture
+ * uses it and strips the escapes before anything reads the log; passthrough would hand the raw ESC/OSC
+ * bytes to the caller, past gh's own protection. A PR diff is author-controlled, so no verb is exempt.
+ */
+export const ALLOW_ESCAPES = '--allow-escape-sequences';
+
+/** Does a gh argv pass --allow-escape-sequences, in any spelling (bare, =true, =false) or position? */
+export function passesEscapeFlag(args: readonly string[]): boolean {
+  return args.some((a) => a === ALLOW_ESCAPES || a.startsWith(`${ALLOW_ESCAPES}=`));
+}
+
+/**
+ * The refusal of --allow-escape-sequences: a usage error, not a write refusal, so the hook never
+ * mistakes a read carrying it for a wrapped write.
+ */
+function escapesRefused(argv: readonly string[]): Decision {
+  // The command words for the message ('ghx pr diff', 'ghx api'); flags and values stop them.
+  const words: string[] = [];
+  for (const t of argv) {
+    if (t.startsWith('-') || words.length === (words[0] === 'api' ? 1 : 2)) break;
+    words.push(t);
+  }
+  const what = words.length > 0 ? `'ghx ${words.join(' ')}'` : 'ghx passthrough';
+  return {
+    kind: 'refuse',
+    error: new GhxError('USAGE_UNKNOWN_FLAG', `${what} does not pass ${ALLOW_ESCAPES}.`, {
+      hint: `For an Actions job log, use ghx ci why job:<id> or ghx ci why run:<id>, which fetch and clean the log; for a PR diff, run ghx pr diff <pr> without ${ALLOW_ESCAPES}.`,
+      details: { flag: ALLOW_ESCAPES, suggestions: [] },
+    }),
+  };
+}
 
 /** `gh api`: GET only, no fields, no graphql, nothing ghx cannot parse. */
 function decideApi(args: string[], g: Globals): Decision {
@@ -619,19 +651,6 @@ function decideApi(args: string[], g: Globals): Decision {
       error: new GhxError('USAGE_UNKNOWN_FLAG', "'gh api' has no flag '-R'.", {
         hint: 'Put owner/repo in the endpoint (repos/owner/repo/…), or use {owner}/{repo}, which ghx fills from the resolved repo.',
         details: { flag: '-R', suggestions: [] },
-      }),
-    };
-  }
-  // The read guard knows --allow-escape-sequences because ghx's own job-log capture uses it (and strips
-  // the escapes before anything reads the log). Passthrough would hand the raw ESC/OSC bytes to the
-  // caller, past gh's own protection, so it is refused here in every form. Not a write refusal: the hook
-  // must not mistake it for a wrapped write.
-  if (args.some((a) => a === ALLOW_ESCAPES || a.startsWith(`${ALLOW_ESCAPES}=`))) {
-    return {
-      kind: 'refuse',
-      error: new GhxError('USAGE_UNKNOWN_FLAG', `'ghx api' does not pass ${ALLOW_ESCAPES}.`, {
-        hint: 'For an Actions job log, use ghx ci why job:<id> or ghx ci why run:<id>, which fetch and clean the log.',
-        details: { flag: ALLOW_ESCAPES, suggestions: [] },
       }),
     };
   }
@@ -767,7 +786,9 @@ function withJson(args: readonly string[], keys: string): string[] {
 /** Decide what to do with an argv that names no ghx command. */
 export function decide(tokens: readonly string[]): Decision {
   const g = takeGhxGlobals(tokens);
+  // Before anything else, so no verb (allowlisted, wrapped or unknown) and no position slips past it.
   let argv = normalizeGhArgv(g.rest);
+  if (passesEscapeFlag(argv)) return escapesRefused(argv);
   const first = argv[0];
   if (first === undefined || first.startsWith('-')) return { kind: 'unknown', words: [], ghKnown: false };
   const expanded = TOP_ALIASES[first];
