@@ -453,9 +453,38 @@ describe('writes are refused (PASSTHROUGH_WRITE_REFUSED, exit 6)', () => {
   });
 
   test('graphql is recognised in any spelling apiPath reads as graphql', () => {
-    for (const e of ['/graphql', 'graphql/', './graphql', 'https://api.example.com/graphql']) {
+    for (const e of [
+      '/graphql',
+      'graphql/',
+      './graphql',
+      'https://api.example.com/graphql',
+      'https://ghe.example.com/api/v3/graphql',
+      'https://ghe.example.com/api/./v3/graphql',
+      'https://ghe.example.com/x/../api/v3/graphql',
+      'https://ghe.example.com/api%2Fv3/graphql',
+      'https://ghe.example.com/API/V3/graphql',
+    ]) {
       assert.match(refused(decide(['api', e])).message, /always a POST/, e);
     }
+  });
+
+  // Re-review of #26: decideApi reads the GHES /api/v3 prefix as the hook does.
+  test('a GHES merge URL is a refused write however its /api/v3 prefix is spelled; a GHES GET still runs', () => {
+    for (const u of [
+      'https://ghe.example.com/api/./v3/repos/o/r/pulls/1/merge',
+      'https://ghe.example.com/x/../api/v3/repos/o/r/pulls/1/merge',
+      'https://ghe.example.com/api%2Fv3/repos/o/r/pulls/1/merge',
+      'https://ghe.example.com/API/V3/repos/o/r/pulls/1/merge',
+    ]) {
+      for (const argv of [
+        ['api', '-X', 'PUT', u],
+        ['api', u, '--method=put'],
+        ['api', u, '-f', 'merge_method=squash'],
+      ]) {
+        assert.equal(refused(decide(argv)).code, 'PASSTHROUGH_WRITE_REFUSED', argv.join(' '));
+      }
+    }
+    assert.equal(decide(['api', 'https://ghe.example.com/api/v3/repos/o/r/pulls/1']).kind, 'run');
   });
 
   test('-f gets the "gh switches to POST" reason, an explicit -X the method', () => {

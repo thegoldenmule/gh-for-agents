@@ -93,15 +93,16 @@ export interface ApiPath {
 
 /**
  * An endpoint as GitHub routes it, for comparing endpoints however they are spelled. It drops the scheme
- * and host (gh takes a full URL; GHES's /api/v3 prefix goes too), the query and fragment, and empty
- * segments; percent-decodes each segment once and splits it again on `/`; trims whitespace (`1%20`,
- * `%091`); drops `.` and resolves `..`. `https://api.github.com/repos/o/r/pulls/1/merge/?x=1`,
+ * and host (gh takes a full URL), the query and fragment, and empty segments; percent-decodes each
+ * segment once and splits it again on `/`; trims whitespace (`1%20`, `%091`); drops `.` and resolves
+ * `..`. Only then, and only for a full URL, does it drop GHES's leading `api/v3`, so `api/./v3`,
+ * `x/../api/v3` and `api%2Fv3` go too. `https://api.github.com/repos/o/r/pulls/1/merge/?x=1`,
  * `/repos/o/r/pulls/1/./merge` and `repos/o/r/pulls/1%20/merge` are all `repos/o/r/pulls/1/merge`.
  */
 export function readApiPath(endpoint: string): ApiPath {
   let p = endpoint.trim();
   const url = /^[a-z][a-z0-9+.-]*:\/\/[^/?#]*(.*)$/i.exec(p);
-  if (url) p = (url[1] as string).replace(/^\/+api\/v3(?=\/|$)/i, '');
+  if (url) p = url[1] as string;
   const segs: string[] = [];
   let plain = true;
   let escapedSlash = false;
@@ -129,6 +130,7 @@ export function readApiPath(endpoint: string): ApiPath {
     }
   }
   if (escapedSlash && dotDot) return { path: undefined, plain: false };
+  if (url && segs[0]?.toLowerCase() === 'api' && segs[1]?.toLowerCase() === 'v3') segs.splice(0, 2);
   return { path: segs.join('/'), plain };
 }
 

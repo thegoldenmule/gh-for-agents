@@ -183,6 +183,21 @@ test('readApiPath: escapes, whitespace and dot segments read the way GitHub rout
   for (const e of [merge, `/${merge}/`, `https://api.github.com/${merge}?a=b`, `${merge}#x`]) {
     assert.deepEqual(readApiPath(e), { path: merge, plain: true }, e);
   }
+  // GHES's api/v3 prefix comes off a full URL after dots and escapes are resolved, in any case.
+  for (const e of [
+    'https://ghe.example.com/api/./v3/repos/o/r/pulls/1/merge',
+    'https://ghe.example.com/x/../api/v3/repos/o/r/pulls/1/merge',
+    'https://ghe.example.com/api%2Fv3/repos/o/r/pulls/1/merge',
+    'https://ghe.example.com/api/v3/./repos/o/r/pulls/1/merge',
+  ]) {
+    assert.deepEqual(readApiPath(e), { path: merge, plain: false }, e);
+  }
+  assert.deepEqual(readApiPath(`https://ghe.example.com/API/V3/${merge}`), { path: merge, plain: true });
+  assert.deepEqual(readApiPath('https://ghe.example.com/api/v3/repos/o/r/pulls/1'), {
+    path: 'repos/o/r/pulls/1',
+    plain: true,
+  });
+  assert.equal(apiPath('api/./v3/repos/o/r'), 'api/v3/repos/o/r', 'only a URL drops api/v3');
   // Nothing can say where these land.
   for (const e of ['..', '../repos/o/r', 'repos/../../x', '%2E%2E/x', 'repos/evil%2Fx/../o/r/pulls/1/merge']) {
     assert.deepEqual(readApiPath(e), { path: undefined, plain: false }, e);

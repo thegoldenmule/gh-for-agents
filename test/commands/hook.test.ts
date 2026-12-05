@@ -598,6 +598,45 @@ test('an escaped, spaced or dotted gh api merge endpoint is still a wrapped writ
   }
 });
 
+// Re-review of #26: the GHES /api/v3 prefix came off the raw URL before dots and escapes were resolved, so
+// `api/./v3`, `x/../api/v3` and `api%2Fv3` left an `api/v3/…` path that matched no pattern.
+const GHES_MERGE_URLS = [
+  'https://ghe.example.com/api/./v3/repos/o/r/pulls/1/merge',
+  'https://ghe.example.com/x/../api/v3/repos/o/r/pulls/1/merge',
+  'https://ghe.example.com/api%2Fv3/repos/o/r/pulls/1/merge',
+  'https://ghe.example.com/API/V3/repos/o/r/pulls/1/merge',
+  'https://ghe.example.com/api/v3/./repos/o/r/pulls/1/merge',
+];
+
+test('a GHES merge URL is a wrapped write however its /api/v3 prefix is spelled, in every mode', async () => {
+  const sameRepo = (slug: string) => slug === 'o/r';
+  for (const u of GHES_MERGE_URLS) {
+    for (const c of [`gh api -X PUT '${u}'`, `gh api ${u} --method=put`, `gh api ${u} -f merge_method=squash`]) {
+      for (const mode of MODES) {
+        const d = rule(c, mode);
+        assert.equal(d.rule, 'wrapped-write', `${mode}: ${c}`);
+        assert.equal(d.out?.hookSpecificOutput.permissionDecision, 'deny', `${mode}: ${c}`);
+      }
+    }
+  }
+  for (const c of [
+    'gh api -X PUT https://ghe.example.com/api/./v3/repos/nodejs/node/pulls/1/merge',
+    'gh api -X PUT https://ghe.example.com/api/v3/repos/nodejs/node/../../o/r/pulls/1/merge',
+  ]) {
+    for (const mode of MODES) {
+      assert.equal(decideHookRule(bash(c), mode, true, { sameRepo }).rule, 'wrapped-write', `${mode}: ${c}`);
+    }
+  }
+  const { out } = await hook(JSON.stringify(bash(`gh api -X PUT '${GHES_MERGE_URLS[0]}'`)), { GHX_HOOK_MODE: 'off' });
+  assert.equal(out?.hookSpecificOutput.permissionDecision, 'deny');
+  // An ordinary GHES read stays a read, and a plain GHES URL to another repo stays out of scope.
+  for (const mode of MODES) {
+    assert.deepEqual(rule('gh api https://ghe.example.com/api/v3/repos/o/r/pulls/1', mode), { out: null, rule: null });
+  }
+  const foreign = 'gh api -X PUT https://ghe.example.com/api/v3/repos/nodejs/node/pulls/1/merge';
+  assert.equal(decideHookRule(bash(foreign), 'deny', true, { sameRepo }).rule, null);
+});
+
 test('a `..` cannot climb from a decoy foreign repo into this one', () => {
   const sameRepo = (slug: string) => slug === 'o/r';
   for (const c of [
