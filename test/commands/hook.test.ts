@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { fsRegistry } from '../../src/cli/registry.ts';
-import { decideHook, type HookOutput, matchesPattern, REPLACES_TABLE } from '../../src/hook/rules.ts';
+import { decideHook, decideHookRule, type HookOutput, matchesPattern, REPLACES_TABLE } from '../../src/hook/rules.ts';
 import { runInProcess, SRC_COMMANDS } from '../helpers/harness.ts';
 
 const FIX = join(import.meta.dirname, '..', 'fixtures', 'hook');
@@ -379,6 +379,41 @@ test('wrapped gh writes are denied in every mode, wherever -R/--repo sits', asyn
   }
   const { out } = await hook(JSON.stringify(bash('gh -R o/r pr merge 1')), { GHX_HOOK_MODE: 'off' });
   assert.equal(out?.hookSpecificOutput.permissionDecision, 'deny');
+});
+
+// --- --allow-escape-sequences is always denied ---
+
+test('a raw gh call passing --allow-escape-sequences is denied in every mode, for every verb and spelling', async () => {
+  const calls: [string, RegExp][] = [
+    ['gh pr diff 1 --allow-escape-sequences', /`ghx pr diff 1` without the flag/],
+    ['gh pr diff --allow-escape-sequences=true 12', /`ghx pr diff 12` without the flag/],
+    ['gh -R o/r pr diff 7 --allow-escape-sequences=false', /`ghx pr diff 7` without the flag/],
+    ['gh api repos/o/r/pulls/1 --allow-escape-sequences', /`ghx pr diff <pr>` without the flag/],
+    ['gh api repos/{owner}/{repo}/actions/jobs/5/logs --allow-escape-sequences', /`ghx ci why job:<id>`/],
+    ['gh api --allow-escape-sequences=true repos/o/r/actions/jobs/5/logs', /`ghx ci why job:<id>`/],
+    ['gh gist view abc --allow-escape-sequences', /`ghx ci why job:<id>`/],
+    ['gh release download v1 --allow-escape-sequences -D out', /`ghx ci why job:<id>`/],
+    ['cd repo && gh pr diff 3 --allow-escape-sequences | less', /`ghx pr diff 3`/],
+    ['gh pr diff 1 -R other/repo --allow-escape-sequences', /`ghx pr diff 1`/],
+  ];
+  for (const mode of ['ask', 'deny', 'off'] as const) {
+    for (const [c, re] of calls) {
+      for (const make of [bash, monitor]) {
+        const d = decideHookRule(make(c), mode, true, { sameRepo: (slug) => slug === 'o/r' });
+        assert.equal(d.rule, 'escape-sequences', `${mode}: ${c}`);
+        assert.equal(d.out?.hookSpecificOutput.permissionDecision, 'deny', `${mode}: ${c}`);
+        assert.match(reason(d.out), re, `${mode}: ${c}`);
+        assert.match(reason(d.out), /drop --allow-escape-sequences/, `${mode}: ${c}`);
+      }
+    }
+  }
+  const { out } = await hook(JSON.stringify(bash('gh pr diff 1 --allow-escape-sequences')), { GHX_HOOK_MODE: 'off' });
+  assert.equal(out?.hookSpecificOutput.permissionDecision, 'deny');
+  // Without the flag, an allowlisted read still passes silently; ghx's own form is refused by ghx itself.
+  for (const mode of ['ask', 'deny', 'off'] as const) {
+    assert.equal(decideHook(bash('gh pr diff 1'), mode), null, mode);
+    assert.equal(decideHook(bash('ghx pr diff 1'), mode), null, mode);
+  }
 });
 
 test('gh pr create and gh pr edit point at ghx pr create --example, not the schema', () => {
