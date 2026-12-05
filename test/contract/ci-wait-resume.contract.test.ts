@@ -4,7 +4,8 @@
 // The scenario is recorded from two in-process runs on the sim (run 2's conditional GETs carry
 // If-None-Match, a different fake-gh key from run 1's), so the spawned runs replay exactly those replies.
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import type { ChildProcess } from 'node:child_process';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { createShutdown } from '../../src/core/signals.ts';
@@ -52,14 +53,59 @@ const logLines = (path: string) =>
         .map((l) => JSON.parse(l))
     : [];
 
-// Generous: every gh call spawns a fake-gh process, which takes far longer while the whole suite runs in
-// parallel (15 s logged only 11 of 19 calls there; alone the test takes ~3 s).
-async function waitForCalls(path: string, n: number, timeoutMs = 60_000): Promise<void> {
+/** Poll (real time) until `done()` holds; throws `fail()` after `timeoutMs`. */
+async function pollUntil(done: () => boolean, fail: () => string, timeoutMs: number): Promise<void> {
   const t0 = Date.now();
-  while (logLines(path).length < n) {
-    if (Date.now() - t0 > timeoutMs) throw new Error(`only ${logLines(path).length}/${n} gh calls logged`);
+  while (!done()) {
+    if (Date.now() - t0 > timeoutMs) throw new Error(fail());
     await new Promise((r) => setTimeout(r, 25));
   }
+}
+
+// Generous: every gh call spawns a fake-gh process, which takes far longer while the whole suite runs in
+// parallel (15 s logged only 11 of 19 calls there; alone the test takes ~3 s).
+const waitForCalls = (path: string, n: number, timeoutMs = 60_000): Promise<void> =>
+  pollUntil(
+    () => logLines(path).length >= n,
+    () => `only ${logLines(path).length}/${n} gh calls logged`,
+    timeoutMs,
+  );
+
+/**
+ * Whether a saved wait state under `artifacts` carries job `jobId`'s diagnosis and is the one its index
+ * names (the save writes the state, then the index): the first tick's last save, which a resume reads.
+ */
+function diagnosisSaved(artifacts: string, jobId: number): boolean {
+  if (!existsSync(artifacts)) return false;
+  const read = (f: string): { boundSha?: string; diagnoses?: Record<string, unknown> } | undefined => {
+    try {
+      return JSON.parse(readFileSync(join(artifacts, f), 'utf8'));
+    } catch {
+      return undefined; // not written yet
+    }
+  };
+  const files = readdirSync(artifacts, { recursive: true, encoding: 'utf8' }).filter((f) =>
+    /(^|[/\\])ci-wait[/\\][^/\\]+\.json$/.test(f),
+  );
+  const indexed = new Set(files.filter((f) => f.endsWith('.index.json')).map((f) => read(f)?.boundSha));
+  return files.some((f) => {
+    if (f.endsWith('.index.json')) return false;
+    const st = read(f);
+    return st?.diagnoses?.[String(jobId)] !== undefined && indexed.has(st.boundSha);
+  });
+}
+
+/**
+ * Run `then` once `ready` resolves, with the child still running. A failure kills the child (so the spawn
+ * returns at once) and is the caller's to await: a timeout fails the test, not the process.
+ */
+function whenReady(child: ChildProcess, ready: Promise<void>, then: () => void): Promise<void> {
+  const p = ready.then(then, (e: unknown) => {
+    child.kill('SIGKILL');
+    throw e;
+  });
+  p.catch(() => {}); // awaited after the spawn returns
+  return p;
 }
 
 // ~3 s: two spawned runs, each replaying its calls through fake-gh processes.
@@ -80,31 +126,43 @@ test('SIGKILL mid-wait, then the identical command resumes with no repeated base
   writeScenario(scenario, rec, 'recorded from two runs of the ci wait GitHub sim');
 
   const d = dirs();
+  const artifacts = d.env(scenario).GHX_ARTIFACT_DIR;
+  let killed1: Promise<void> | undefined;
   const r1 = await spawnGhx(['ci', 'wait', ...ARGV], {
     fakeGh: true,
     env: d.env(scenario),
     timeoutMs: 75_000,
     onSpawn: (child) => {
       // Killed once its first tick (diagnosis and the state save after it) is done: no signal handler runs.
-      void waitForCalls(d.log, run1Calls).then(() => setTimeout(() => child.kill('SIGKILL'), 500));
+      const saved = waitForCalls(d.log, run1Calls).then(() =>
+        pollUntil(
+          () => diagnosisSaved(artifacts, 31),
+          () => 'run 1 logged its calls but never saved the diagnosis of job 31',
+          60_000,
+        ),
+      );
+      killed1 = whenReady(child, saved, () => child.kill('SIGKILL'));
     },
   });
+  await killed1;
   assert.equal(r1.signal, 'SIGKILL');
   assert.equal(r1.stdout, '', 'a killed wait prints nothing');
   const setupBefore = logLines(d.log).filter((c) => SETUP.test(c.argv.join(' '))).length;
   assert.ok(setupBefore > 0);
 
   const before = logLines(d.log).length;
+  let killed2: Promise<void> | undefined;
   const r2 = await spawnGhx(['ci', 'wait', ...ARGV], {
     fakeGh: true,
     env: d.env(scenario),
     timeoutMs: 75_000,
     onSpawn: (child) => {
-      void waitForCalls(d.log, before + rec.length - run1Calls).then(() =>
+      killed2 = whenReady(child, waitForCalls(d.log, before + rec.length - run1Calls), () =>
         setTimeout(() => child.kill('SIGTERM'), 200),
       );
     },
   });
+  await killed2;
   assert.equal(r2.exitCode, EXIT.SIGTERM, r2.stdout + r2.stderr);
   const s = JSON.parse(r2.stdout);
   assert.equal(s.resumed, true);
