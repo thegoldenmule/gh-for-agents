@@ -62,18 +62,6 @@ function setup(jobs: WJob[], o: Partial<World> = {}) {
   return { env, diagnoser };
 }
 
-/** Real-time wait until `count()` stops changing (in-flight fs work settles). */
-async function quiesce(count: () => number): Promise<void> {
-  let last = -1;
-  let stable = 0;
-  for (let i = 0; i < 250 && stable < 5; i++) {
-    await new Promise((r) => setTimeout(r, 10));
-    const n = count();
-    stable = n === last ? stable + 1 : 0;
-    last = n;
-  }
-}
-
 test('isDiagnosable: red Actions checks with job and run ids only', () => {
   const j = job(1, []);
   assert.equal(isDiagnosable(check(j)), true);
@@ -125,8 +113,6 @@ test('diagnose: a log slower than the budget gives partial true; the fast job is
   const p = diagnoser.diagnose([check(fast), check(slow)], { budgetMs: 60_000 }).finally(() => {
     done = true;
   });
-  // The fast job's log is streamed through real fs I/O, which FakeClock does not drive: let it land.
-  await quiesce(() => env.fake.calls.length);
   await env.clock.advance(59_000);
   assert.equal(done, false, 'still within the budget');
   await env.clock.advance(2_000);
@@ -229,7 +215,6 @@ test('diagnose: a budget overrun kills the slow log download instead of leaving 
   const { env, diagnoser, killed } = setupWatched([slow]);
   env.fake.on((a) => a.includes('repos/o/r/actions/jobs/2/logs'), { exitCode: 0, stdout: '', stderr: '', hang: true });
   const p = diagnoser.diagnose([check(slow)], { budgetMs: 1_000 });
-  await quiesce(() => env.fake.calls.length);
   await env.clock.advance(1_500);
   const d = await p;
   assert.equal(d.partial, true);
@@ -241,7 +226,6 @@ test('job(): a budget gives DIAGNOSIS_PARTIAL and the skeleton, and kills the in
   const { env, diagnoser, killed } = setupWatched([slow]);
   env.fake.on((a) => a.includes('repos/o/r/actions/jobs/2/logs'), { exitCode: 0, stdout: '', stderr: '', hang: true });
   const p = diagnoser.job(check(slow), { budgetMs: 5_000 });
-  await quiesce(() => env.fake.calls.length);
   await env.clock.advance(6_000);
   const f = await p;
   assert.deepEqual(f.tests, []);
@@ -256,11 +240,11 @@ test('job(): a caller abort kills the stages and rejects with its reason', async
   env.fake.on((a) => a.includes('repos/o/r/actions/jobs/2/logs'), { exitCode: 0, stdout: '', stderr: '', hang: true });
   const c = new AbortController();
   const p = diagnoser.job(check(slow), { signal: c.signal });
-  await quiesce(() => env.fake.calls.length);
+  await env.clock.settle();
   const reason = new DOMException('stop', 'AbortError');
   c.abort(reason);
   await assert.rejects(p, (e) => e === reason);
-  await quiesce(() => killed.length);
+  await env.clock.settle();
   assert.equal(killed.length, 1);
 });
 
