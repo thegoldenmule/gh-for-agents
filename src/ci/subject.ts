@@ -33,7 +33,13 @@ export interface Subject {
   headSha: string;
   defaultBranch: string;
   summary: CiSummary;
+  /** Considered checks (ci.ignore applied). */
   checks: Check[];
+  /**
+   * The checks ci.ignore removed, kept out of `summary` and `checks`. ci rerun counts their red jobs when it
+   * targets a run: rerun-failed-jobs reruns them too.
+   */
+  ignoredChecks: Check[];
   runs: Record<string, Pick<WorkflowRunInfo, 'workflowId'>>;
   /** Job lists already read (run and branch subjects), so key steps need no second call. */
   jobsByRun: Map<number, ActionsJob[]>;
@@ -99,6 +105,7 @@ async function prSubject(ctx: Context, resolved: ResolvedRepo, number: number, i
     defaultBranch: snapshot.defaultBranch,
     summary: snapshotSummary(snapshot),
     checks: snapshot.checks,
+    ignoredChecks: snapshot.ignoredChecks,
     runs: snapshot.runs,
     jobsByRun: new Map(),
     runRows: new Map(),
@@ -136,8 +143,9 @@ function fromJobs(
 ) {
   const all = [...jobs.map((j) => jobCheck(j, repo)), ...rejected];
   const checks = all.filter((c) => !ignoreRuleFor(c, ignore));
-  const ignored = all.filter((c) => ignoreRuleFor(c, ignore)).map((c) => c.name);
-  return { checks, summary: summariseCi({ headSha, checks, ignored }) };
+  const ignoredChecks = all.filter((c) => ignoreRuleFor(c, ignore));
+  const ignored = ignoredChecks.map((c) => c.name);
+  return { checks, ignoredChecks, summary: summariseCi({ headSha, checks, ignored }) };
 }
 
 async function runSubject(
