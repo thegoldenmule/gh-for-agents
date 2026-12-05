@@ -221,7 +221,10 @@ export interface RunJobs {
   complete: boolean;
 }
 
-/** --job matched ignored red jobs that are not rerun (RERUN_IGNORED_NOT_SELECTED), one entry per run. */
+/**
+ * Ignored red jobs --job matched, one entry per run. Not selected; RERUN_IGNORED_NOT_SELECTED once notRerun
+ * drops the runs rerun-failed-jobs reruns whole.
+ */
 export interface IgnoredNotSelected {
   runId: number;
   jobs: string[];
@@ -232,8 +235,8 @@ export interface IgnoredNotSelected {
 /**
  * Rebuild each rerunnable run from its job list, by job id: `red` is every red job of the latest attempt,
  * `ignored` those ci.ignore matches, `matched` the considered ones --job selects. A run whose list holds no
- * candidate (the rollup was stale) is dropped. With --job, also the ignored red jobs it matched, which are
- * not rerun: from the job lists of the runs read, from the rollup for the others.
+ * candidate (the rollup was stale) is dropped. With --job, also the ignored red jobs it matched (never
+ * selected): from the job lists of the runs read, from the rollup for the others.
  */
 export function runJobGroups(
   i: ClassifyInput & { ignore: Parameters<typeof ignoreRuleFor>[1] },
@@ -259,6 +262,15 @@ export function runJobGroups(
     );
   }
   return { groups: out, ignoredNotSelected: byRun(i.repo, notSelected) };
+}
+
+/**
+ * The ignored jobs --job matched that stay red: those of runs not rerun with rerun-failed-jobs, which reruns
+ * every failed job of the run (reported as RERUN_INCLUDES_IGNORED instead).
+ */
+export function notRerun(list: readonly IgnoredNotSelected[], actions: readonly RerunAction[]): IgnoredNotSelected[] {
+  const whole = new Set(actions.filter((a) => a.method === 'failed-jobs').map((a) => a.runId));
+  return list.filter((w) => !whole.has(w.runId));
 }
 
 /** A rejected run, skipped: a rerun replays the same file, so GitHub would reject it again. `workflow` is the file. */

@@ -16,6 +16,7 @@ import {
   DEFAULT_MAX_RERUN_ATTEMPTS,
   failingRunIds,
   nothingRerunnable,
+  notRerun,
   type RerunAction,
   type RunJobs,
   runJobGroups,
@@ -104,8 +105,8 @@ export default defineCommand({
     "A run's failed jobs are read from the run (by job id), not the check rollup. On a PR, a job ci.ignore " +
     'ignores is never selected, but an ignored failure in the same run still counts: with one other failed job, ' +
     'that job is rerun alone; with two or more, or when --job widens, the ignored one is rerun too ' +
-    '(RERUN_INCLUDES_IGNORED). --job matching an ignored job warns RERUN_IGNORED_NOT_SELECTED with the run:<id> ' +
-    'command that reruns it. A run GitHub rejected before any job ' +
+    '(RERUN_INCLUDES_IGNORED). --job matching an ignored job in a run not rerun whole warns ' +
+    'RERUN_IGNORED_NOT_SELECTED with the run:<id> command that reruns it. A run GitHub rejected before any job ' +
     'ran is never rerun (WORKFLOW_INVALID): fix the file and push. A rerun reuses the original merge ' +
     'ref: after a base change, use ghx ci retrigger. ci.ignore does not apply to run:<id>, which names the run: ' +
     'its ignored failed jobs are rerun too (as ghx ci wait run:<id> waits on them).',
@@ -181,20 +182,13 @@ export default defineCommand({
       jobs.set(
         g.runId,
         known
-          ? { checks: known.map((j) => jobCheck(j, repo)), complete: true }
+          ? { checks: known.map((j) => jobCheck(j, repo)), complete: !subject.jobsTruncated.has(g.runId) }
           : await readRunJobs(ctx.gh, repo, ref, g.runId),
       );
     }
     const regrouped = runJobGroups({ ...classifyInput, ignore }, classified.rerunnable, jobs);
     const rerunnable = regrouped.groups;
     if (rerunnable.length === 0) throw nothingRerunnable(classifyInput, skipped);
-    for (const w of regrouped.ignoredNotSelected) {
-      ctx.warn({
-        code: 'RERUN_IGNORED_NOT_SELECTED',
-        message: `Run ${w.runId}: --job also matches ${w.jobs.join(', ')}, which ci.ignore ignores, so it is not rerun. To rerun it: ${w.command}.`,
-        details: { runId: w.runId, jobs: w.jobs, command: w.command },
-      });
-    }
 
     let flake: Map<number, Flake> | null = null;
     if (input.flaky) {
@@ -235,6 +229,14 @@ export default defineCommand({
         code: 'RERUN_INCLUDES_IGNORED',
         message: `Run ${w.runId}: rerun-failed-jobs also reruns ${w.ignored.join(', ')}, which ci.ignore ignores; narrow with --job or --flaky to rerun one job.`,
         details: { runId: w.runId, ignored: w.ignored },
+      });
+    }
+    // After selection: a run that widens to rerun-failed-jobs reruns its ignored jobs (RERUN_INCLUDES_IGNORED).
+    for (const w of notRerun(regrouped.ignoredNotSelected, selection.actions)) {
+      ctx.warn({
+        code: 'RERUN_IGNORED_NOT_SELECTED',
+        message: `Run ${w.runId}: --job also matches ${w.jobs.join(', ')}, which ci.ignore ignores, so it is not rerun. To rerun it: ${w.command}.`,
+        details: { runId: w.runId, jobs: w.jobs, command: w.command },
       });
     }
     ctx.preview({ rerun: selection.actions, skipped: [...skipped, ...selection.skipped] });
@@ -301,7 +303,8 @@ export default defineCommand({
 
 /**
  * Without a run's job list, which red jobs it has is a guess: refuse (before any POST) rather than risk
- * rerun-failed-jobs rerunning a real failure.
+ * rerun-failed-jobs rerunning a real failure. The failure keeps its own code (GH_RATE_LIMITED and its
+ * retryAfterMs, GH_AUTH, RUN_NOT_FOUND, …), with the run in details.
  */
 async function readRunJobs(
   gh: Parameters<typeof listLatestRunJobs>[0]['gh'],
@@ -314,11 +317,19 @@ async function readRunJobs(
     return { checks: r.jobs.map((j) => jobCheck(j, repo)), complete: r.complete };
   } catch (e) {
     rethrowControlFlow(e);
-    const message = e instanceof GhFailure ? githubMessage(e) : e instanceof Error ? e.message : String(e);
-    throw new GhxError('GH_FAILED', `Could not read the jobs of run ${runId}: ${message}. Nothing was rerun.`, {
-      hint: `ghx reruns the selected jobs by job id and reads them from the run, never from the check rollup. Re-run the same command (target ${ref}); if the read keeps failing, check the run page.`,
-      details: { runId },
-    });
+    if (!(e instanceof GhxError)) throw e;
+    const message = e instanceof GhFailure ? githubMessage(e) : e.message;
+    throw new GhxError(
+      e.code,
+      `Could not read the jobs of run ${runId}: ${message.replace(/\.$/, '')}. Nothing was rerun.`,
+      {
+        hint:
+          e.hint ??
+          `ghx reruns the selected jobs by job id and reads them from the run, never from the check rollup. Re-run the same command (target ${ref}).`,
+        details: { ...e.details, runId },
+        cause: e,
+      },
+    );
   }
 }
 

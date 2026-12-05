@@ -4,6 +4,7 @@ import { mkdtempSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { EXIT } from '../contract/exit-table.ts';
+import { FakeClock } from '../helpers/fake-clock.ts';
 import { FakeGh, type GhReply } from '../helpers/fake-gh.ts';
 import { runInProcess, scratchDir } from '../helpers/harness.ts';
 import {
@@ -14,6 +15,7 @@ import {
   noRunnerRow,
   okJson,
   prRun,
+  serverError,
   sha,
   vitestLog,
   type WJob,
@@ -476,6 +478,24 @@ test('run:<id> --job reruns one matching job through jobs/{id}/rerun', async () 
   assert.deepEqual(posts(fake), [`repos/${SLUG}/actions/jobs/103/rerun`]);
 });
 
+test('run:<id> whose job list is cut at the page bound is never "every red job": --job e2e reruns that job alone', async () => {
+  // Page 1 has the one red job read; pages 2 and 3 are empty but GitHub still links a next page (> 300 jobs).
+  const w = world([flakyJob(101, 'e2e'), { id: 102, runId: 500, name: 'lint', conclusion: 'success' }]);
+  const fake = scene(w);
+  const next = `https://api.github.com/repos/${SLUG}/actions/runs/500/jobs?per_page=100&page=2`;
+  const page = (jobs: unknown[]): GhReply => ({
+    exitCode: 0,
+    stdout: httpReply('HTTP/2.0 200 OK', JSON.stringify({ total_count: 400, jobs }), { Link: `<${next}>; rel="next"` }),
+    stderr: '',
+  });
+  fake.on(isGet('actions/runs/500/jobs'), page(w.jobs.map((j) => jobRow(w, j))));
+  fake.on((a) => a.includes(next), page([]));
+  const r = await rerunRun(fake, 'run:500', ['--job', 'e2e']);
+  assert.equal(r.exitCode, EXIT.OK, r.stdout);
+  assert.deepEqual(posts(fake), [`repos/${SLUG}/actions/jobs/101/rerun`]);
+  assert.equal(fake.calls.filter((c) => c.argv.includes(next)).length, 2, 'pages 2 and 3, then the bound');
+});
+
 test('run:<id> with a sibling job still running is RUN_IN_PROGRESS; the hint waits on the run in the background', async () => {
   const fake = scene(world([red(101, 'test'), { id: 102, runId: 500, name: 'e2e', conclusion: null }]));
   const r = await rerunRun(fake, 'run:500');
@@ -702,6 +722,21 @@ test('--job matching a considered and an ignored job reruns the considered one a
   assert.deepEqual(w?.details, { runId: 500, jobs: ['notify'], command: 'ghx ci rerun run:500 --job=notify -R o/r' });
 });
 
+test('--job matching an ignored job in a run that widens reruns it there: RERUN_INCLUDES_IGNORED, no RERUN_IGNORED_NOT_SELECTED', async () => {
+  for (const args of [
+    ['--job', '*'],
+    ['--job', 'e2e', '--job', 'unit', '--job', 'notify'],
+  ]) {
+    const fake = scene(world([flakyJob(101, 'e2e'), red(103, 'unit'), red(102, 'notify')], ignoreNotify));
+    const r = await rerun(fake, args);
+    assert.equal(r.exitCode, EXIT.OK, r.stdout);
+    assert.deepEqual(posts(fake), [`repos/${SLUG}/actions/runs/500/rerun-failed-jobs`], args.join(' '));
+    assert.deepEqual(r.json.rerun[0].jobs, ['e2e', 'unit', 'notify']);
+    assert.ok(codes(r).includes('RERUN_INCLUDES_IGNORED'), r.stdout);
+    assert.ok(!codes(r).includes('RERUN_IGNORED_NOT_SELECTED'), r.stdout);
+  }
+});
+
 // ── The rollup collapses same-named jobs (keyed on workflow and name): a run's red jobs come from its job list ──
 
 test('two runs of one workflow: --flaky and --job e2e rerun run 500’s flaky e2e alone, not its real unit failure', async () => {
@@ -749,16 +784,59 @@ test('two jobs with one name in a run: --job test selects both, so rerun-failed-
   assert.deepEqual(codes(r), []);
 });
 
-test('a failed read of a run’s jobs refuses (GH_FAILED) before any POST, never guessing rerun-failed-jobs', async () => {
-  const fake = scene(world([flakyJob(101, 'e2e'), red(102, 'notify')], ignoreNotify));
-  fake.on(isGet('actions/runs/500/jobs'), {
-    exitCode: 1,
-    stdout: httpReply('HTTP/2.0 403 Forbidden', '{"message":"Resource not accessible by integration"}'),
-    stderr: 'gh: Resource not accessible by integration (HTTP 403)\n',
+/** rerun with a FakeClock advanced until the command finishes (retry backoff, Retry-After). */
+async function rerunClocked(fake: FakeGh, args: string[]) {
+  const clock = new FakeClock();
+  let done = false;
+  const p = runInProcess(['ci', 'rerun', `${SLUG}#7`, ...args], {
+    gh: fake,
+    clock,
+    env: { GHX_ARTIFACT_DIR: mkdtempSync(join(scratchDir(), 'rerun-')) },
+  }).finally(() => {
+    done = true;
   });
-  const r = await rerun(fake, ['--flaky']);
-  assert.notEqual(r.exitCode, EXIT.OK, r.stdout);
+  await clock.runUntil(() => done, { stepMs: 250, maxMs: 600_000 });
+  return p;
+}
+
+test('a 5xx on a run’s jobs read is retried, then refuses (GH_FAILED, exit 7) before any POST', async () => {
+  const fake = scene(world([flakyJob(101, 'e2e'), red(102, 'notify')], ignoreNotify));
+  fake.on(isGet('actions/runs/500/jobs'), serverError());
+  const r = await rerunClocked(fake, ['--flaky']);
+  assert.equal(r.exitCode, EXIT.GH_FAILED, r.stdout);
   assert.equal(r.json.error.code, 'GH_FAILED');
-  assert.match(r.json.error.message, /Could not read the jobs of run 500: .*Nothing was rerun/);
+  assert.match(r.json.error.message, /^Could not read the jobs of run 500: .*\. Nothing was rerun\.$/);
+  assert.equal(r.json.error.details.runId, 500);
+  assert.equal(fake.calls.filter((c) => isGet('actions/runs/500/jobs')(c.argv)).length, 3);
   fake.expectNoMutations();
+});
+
+test('a failed jobs read keeps its own error code (RUN_NOT_FOUND, rate limit), with the run in details', async () => {
+  const notFound = scene(world([flakyJob(101, 'e2e'), red(102, 'notify')], ignoreNotify));
+  notFound.on(isGet('actions/runs/500/jobs'), {
+    exitCode: 1,
+    stdout: httpReply('HTTP/2.0 404 Not Found', '{"message":"Not Found"}'),
+    stderr: 'gh: Not Found (HTTP 404)\n',
+  });
+  const r = await rerunClocked(notFound, ['--flaky']);
+  assert.equal(r.json.error.code, 'RUN_NOT_FOUND', r.stdout);
+  assert.equal(r.json.error.details.runId, 500);
+  assert.match(r.json.error.message, /Nothing was rerun/);
+  notFound.expectNoMutations();
+
+  const limited = scene(world([flakyJob(101, 'e2e'), red(102, 'notify')], ignoreNotify));
+  limited.on(isGet('actions/runs/500/jobs'), {
+    exitCode: 1,
+    stdout: httpReply('HTTP/2.0 403 Forbidden', '{"message":"API rate limit exceeded for user."}', {
+      'X-Ratelimit-Remaining': '0',
+      'X-Ratelimit-Reset': '1792690064',
+      'Retry-After': '60',
+    }),
+    stderr: 'gh: API rate limit exceeded for user. (HTTP 403)\n',
+  });
+  const rl = await rerunClocked(limited, ['--flaky']);
+  assert.equal(rl.json.error.code, 'GH_RATE_LIMITED', rl.stdout);
+  assert.equal(rl.json.error.details.runId, 500);
+  assert.equal(typeof rl.json.error.details.retryAfterMs, 'number', rl.stdout);
+  limited.expectNoMutations();
 });

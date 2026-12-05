@@ -117,22 +117,40 @@ export async function listWorkflowRuns(o: {
   return r.data.workflow_runs;
 }
 
-/** The jobs of a run (latest attempt), or of one attempt with `attempt`. Bounded to 3 pages. */
+/** Pages of 100 jobs read per run: 300 jobs. */
+export const RUN_JOBS_MAX_PAGES = 3;
+
+/**
+ * The jobs of a run (latest attempt), or of one attempt with `attempt`, bounded to RUN_JOBS_MAX_PAGES pages;
+ * `truncated` when more jobs remain past the bound.
+ */
+export async function listRunJobsBounded(o: {
+  gh: Gh;
+  repo: RepoRef;
+  runId: number;
+  attempt?: number;
+}): Promise<{ jobs: ActionsJob[]; truncated: boolean }> {
+  const path =
+    o.attempt === undefined
+      ? `repos/{owner}/{repo}/actions/runs/${o.runId}/jobs`
+      : `repos/{owner}/{repo}/actions/runs/${o.runId}/attempts/${o.attempt}/jobs`;
+  const r = await o.gh.api(
+    { path, repo: o.repo, paginate: { maxPages: RUN_JOBS_MAX_PAGES, itemsKey: 'jobs' } },
+    JobsPage,
+    { notFound: 'RUN_NOT_FOUND' },
+  );
+  if (r.notModified) throw new Error('unreachable: unconditional request returned 304');
+  return { jobs: r.data.jobs, truncated: r.truncated };
+}
+
+/** listRunJobsBounded's jobs, for callers that do not act on a whole run. */
 export async function listRunJobs(o: {
   gh: Gh;
   repo: RepoRef;
   runId: number;
   attempt?: number;
 }): Promise<ActionsJob[]> {
-  const path =
-    o.attempt === undefined
-      ? `repos/{owner}/{repo}/actions/runs/${o.runId}/jobs`
-      : `repos/{owner}/{repo}/actions/runs/${o.runId}/attempts/${o.attempt}/jobs`;
-  const r = await o.gh.api({ path, repo: o.repo, paginate: { maxPages: 3, itemsKey: 'jobs' } }, JobsPage, {
-    notFound: 'RUN_NOT_FOUND',
-  });
-  if (r.notModified) throw new Error('unreachable: unconditional request returned 304');
-  return r.data.jobs;
+  return (await listRunJobsBounded(o)).jobs;
 }
 
 /**
@@ -150,7 +168,7 @@ export async function listLatestRunJobs(o: {
       path: `repos/{owner}/{repo}/actions/runs/${o.runId}/jobs`,
       repo: o.repo,
       fields: { filter: 'latest' },
-      paginate: { maxPages: 3, itemsKey: 'jobs' },
+      paginate: { maxPages: RUN_JOBS_MAX_PAGES, itemsKey: 'jobs' },
     },
     JobsPage,
     { notFound: 'RUN_NOT_FOUND' },

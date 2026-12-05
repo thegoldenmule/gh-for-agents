@@ -9,6 +9,7 @@ import {
   classifyRuns,
   failingRunIds,
   nothingRerunnable,
+  notRerun,
   type RunGroup,
   runJobGroups,
   selectJobs,
@@ -504,6 +505,27 @@ test('runJobGroups: red, ignored and candidates come from the run’s job list b
     new Map([[10, { checks: [check(102, 10, 'pass', 'test')], complete: true }]]),
   );
   assert.deepEqual(stale.groups, []);
+});
+
+test('notRerun: an ignored job --job matched is reported only where its run is not rerun whole', () => {
+  const notify = check(2, 10, 'fail', 'notify');
+  const e2e = check(1, 10, 'fail', 'e2e');
+  const unit = check(3, 10, 'fail', 'unit');
+  const i = { ...input([e2e, unit], { jobPatterns: [/.*/] }), ignore: ['notify'] };
+  const list = { checks: [e2e, unit, notify], complete: true };
+  const { groups, ignoredNotSelected } = runJobGroups(i, [group([e2e, unit])], new Map([[10, list]]));
+  assert.equal(ignoredNotSelected.length, 1);
+  // --job '*' selects e2e and unit: the run widens to rerun-failed-jobs, which reruns notify too.
+  const widened = selectJobs(groups, sel(true, null));
+  assert.equal(widened.actions[0]?.method, 'failed-jobs');
+  assert.deepEqual(notRerun(ignoredNotSelected, widened.actions), []);
+  // One job rerun by id: notify stays red, so it is reported.
+  const one = selectJobs([{ ...(groups[0] as RunGroup), matched: [e2e] as RunGroup['matched'] }], sel(true, null));
+  assert.equal(one.actions[0]?.method, 'job');
+  assert.deepEqual(
+    notRerun(ignoredNotSelected, one.actions).map((w) => w.jobs),
+    [['notify']],
+  );
 });
 
 test('overrides: an allowed code with a reason; reason missing, too long or code not allowed is VALIDATION', () => {
