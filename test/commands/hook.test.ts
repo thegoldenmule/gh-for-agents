@@ -620,6 +620,40 @@ test('a `..` cannot climb from a decoy foreign repo into this one', () => {
   );
 });
 
+// Review of #26: pflag gives a string flag the next word even when it starts with `-`, so in
+// `gh pr merge 1 -b -Revil/x` the -R is the body and gh merges in this repo. A -R names a repo only when
+// the word before it cannot be a flag still waiting for its value.
+test('a -R that another flag may take as its value does not exempt a wrapped write', () => {
+  const sameRepo = (slug: string) => slug === 'o/r';
+  for (const c of [
+    'gh pr merge 1 -b -Rnodejs/node',
+    'gh pr merge 1 -b -R nodejs/node',
+    'gh pr merge 1 --body -Rnodejs/node',
+    'gh pr merge 1 --body --repo=nodejs/node',
+    'gh pr merge 1 --subject --repo=nodejs/node',
+    'gh pr merge 1 -t -R nodejs/node',
+    'gh pr merge 1 -sb -Rnodejs/node',
+    'gh pr comment 12 -b --repo nodejs/node',
+    'gh pr merge 1 -R o/r -b -Rnodejs/node',
+    // A boolean flag before -R is denied too: without each command's flag table it could be a string one.
+    'gh pr merge 1 --squash -R nodejs/node',
+  ]) {
+    for (const mode of MODES) {
+      assert.equal(decideHookRule(bash(c), mode, true, { sameRepo }).rule, 'wrapped-write', `${mode}: ${c}`);
+    }
+  }
+  for (const c of [
+    'gh pr merge 1 -R nodejs/node',
+    'gh pr merge 1 -R nodejs/node --squash',
+    'gh pr merge 1 --body=x -R nodejs/node',
+    'gh pr merge 1 --repo=nodejs/node -b x',
+    'gh -R nodejs/node pr merge 1 --squash',
+    'gh pr merge 1 -R nodejs/node -- -b',
+  ]) {
+    assert.equal(decideHookRule(bash(c), 'deny', true, { sameRepo }).rule, null, c);
+  }
+});
+
 test('gh with --allow-escape-sequences is denied in every mode, naming what ghx offers instead', async () => {
   const cases: [string, RegExp][] = [
     ['gh pr diff 1 --allow-escape-sequences', /ghx pr diff 1 --name-only\. .*git fetch origin pull\/1\/head/],

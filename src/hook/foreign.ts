@@ -94,6 +94,25 @@ export function localRepoSlugs(cwd: unknown): Set<string> {
   return out;
 }
 
+/**
+ * Is every -R/--repo in a gh argv (without 'gh', as typed) certainly that flag? pflag gives a string flag
+ * the next word as its value even when it starts with `-`, so in `gh pr merge 1 -b -Revil/x` the -R is the
+ * body and gh merges in this repo. Without each command's flag table, a -R is certain only when the word
+ * before it cannot be a flag still waiting for its value: not a flag at all, or a long flag with its
+ * `=value` attached. Before any `--`, where gh stops reading flags.
+ */
+function repoFlagsCertain(args: readonly string[]): boolean {
+  for (let i = 0; i < args.length; i++) {
+    const t = args[i] as string;
+    if (t === '--') return true;
+    if (!(t === '-R' || t === '--repo' || t.startsWith('--repo=') || (t.startsWith('-R') && t.length > 2))) continue;
+    const prev = args[i - 1];
+    if (prev?.startsWith('-') && !(prev.startsWith('--') && prev.includes('='))) return false;
+    if ((t === '-R' || t === '--repo') && args[i + 1] !== undefined) i++;
+  }
+  return true;
+}
+
 /** A placeholder path segment (`{owner}`, `:owner`, `<o>`) names the current repo, not another one. */
 const PLACEHOLDER = /^[{:<]/;
 
@@ -109,6 +128,7 @@ const PLACEHOLDER = /^[{:<]/;
  * - else -R/--repo.
  */
 export function namedRepo(inv: Invocation): string | undefined {
+  if (!repoFlagsCertain(inv.argv.slice(1))) return undefined;
   const { rest, repo } = takeRepoFlag(inv.argv.slice(1));
   if (rest[0] === 'api') {
     const shape = apiShape(rest);

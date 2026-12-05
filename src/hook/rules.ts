@@ -380,9 +380,10 @@ export function decideHookRule(event: unknown, mode: HookMode, enforce = true, o
   if (!enforce) return mode === 'off' || tool !== 'Bash' ? none : (rewriteWait(event, input) ?? none);
 
   const scan = scanShell(command);
-  // A gh call aimed at another repo is judged by that repo, which never opted into ghx here.
+  // A gh call aimed at another repo is judged by that repo, which never opted into ghx here. Judged on the
+  // argv as typed: normalizing moves -R, which would hide whether another flag could take it as a value.
   const sameRepo = opts.sameRepo ?? (() => true);
-  const invocations = scan.invocations.map(normalized).filter((inv) => !isGh(inv) || !isForeign(inv, sameRepo));
+  const invocations = scan.invocations.filter((inv) => !isGh(inv) || !isForeign(inv, sameRepo)).map(normalized);
   const gh = invocations.filter(isGh);
   const compound = compoundReason(gh);
   // Wrapped writes first and in every mode, so neither the rewrite nor GHX_HOOK_MODE=off lets one through.

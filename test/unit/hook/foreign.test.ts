@@ -86,6 +86,16 @@ test('namedRepo: -R/--repo anywhere, a URL selector, a gh api repos endpoint; el
     ['gh api repos/nodejs%2Fnode/pulls/1', undefined],
     ['gh api repos/nodejs/node%20/pulls/1', undefined],
     ['gh api ../repos/nodejs/node/pulls/1', undefined],
+    // A -R names a repo only when no flag before it can take it as a value (pflag gives a string flag
+    // the next word, even one that starts with -).
+    ['gh pr merge 1 -b -Rnodejs/node', undefined],
+    ['gh pr merge 1 --subject --repo=nodejs/node', undefined],
+    ['gh pr merge 1 -t -R nodejs/node', undefined],
+    ['gh pr merge 1 --squash -R nodejs/node', undefined],
+    ['gh pr merge 1 -R o/r -b -Rnodejs/node', undefined],
+    ['gh pr merge 1 --body=x -R nodejs/node', 'nodejs/node'],
+    ['gh pr merge 1 -R nodejs/node --squash', 'nodejs/node'],
+    ['gh pr merge 1 -R nodejs/node -- -b -Ro/r', 'nodejs/node'],
   ];
   for (const [c, want] of cases) assert.equal(namedRepo(inv(c)), want, c);
 });
