@@ -436,19 +436,19 @@ function wrapped(top: string, sub: string, args: readonly string[], repo: string
     case 'run view': {
       if (!has(args, '--log', '--log-failed')) return undefined;
       const job = flagArg(args, '--job') ?? flagArg(args, '-j');
-      const raw = `ghx api repos/{owner}/{repo}/actions/jobs/${job ?? '<job-id>'}/logs`;
+      // No raw-log alternative: gh 2.97.0+ refuses a job log with ANSI colour unless passed
+      // --allow-escape-sequences, which passthrough refuses. ci why writes the whole log, cleaned, to a file.
       if (job !== undefined) {
         return {
           message: `'ghx run view --log' is not passed through.`,
           suggestion: ['ghx', 'ci', 'why', `job:${job}`, ...R],
-          hint: `the job's failing step, error lines and failed tests; its raw log is ${raw}`,
-          alternatives: [raw.split(' ')],
+          hint: "the job's failing step, error lines and failed tests; failing.logPath is its whole log, cleaned of escape sequences",
         };
       }
       return {
         message: `'ghx run view --log' is not passed through.`,
         suggestion: ['ghx', 'ci', 'why', runTarget ?? '<pr|run:<run-id>>', ...R],
-        hint: `the failing step, error lines and failed tests, read from the jobs-logs API (works while the run is in progress); one job's raw log is ${raw} (job ids: ghx run view ${sel ?? '<run-id>'} --json jobs)`,
+        hint: `the failing step, error lines and failed tests, read from the jobs-logs API (works while the run is in progress); failing.logPath is each failing job's whole log, cleaned of escape sequences. For one job: ghx ci why job:<job-id> (job ids: ghx run view ${sel ?? '<run-id>'} --json jobs)`,
       };
     }
     case 'run watch':
@@ -609,6 +609,52 @@ const WRITE_HINT =
 /** The `ghx api` form passthrough accepts: the refusal hint and `ghx api --help` (src/cli/run.ts). */
 export const API_USAGE = 'ghx api <endpoint> with only -H, -q/--jq, --paginate, --slurp, -i, --hostname or --cache';
 
+/**
+ * Does a gh argv (without 'gh') carry --allow-escape-sequences, bare or `=value`, before any `--`? gh
+ * 2.97.0+ takes it on api, pr diff, gist view and release download, to print output that holds terminal
+ * escape sequences (which can rewrite what a terminal or transcript shows). ghx never forwards it.
+ */
+export function hasAllowEscapes(args: readonly string[]): boolean {
+  for (const t of args) {
+    if (t === '--') return false;
+    if (t === ALLOW_ESCAPES || t.startsWith(`${ALLOW_ESCAPES}=`)) return true;
+  }
+  return false;
+}
+
+/** The refusal of --allow-escape-sequences on a passthrough read. Not a write refusal (see decideApi). */
+function escapesRefused(what: string, hint: string): Decision {
+  return {
+    kind: 'refuse',
+    error: new GhxError('USAGE_UNKNOWN_FLAG', `'ghx ${what}' does not pass ${ALLOW_ESCAPES}.`, {
+      hint,
+      details: { flag: ALLOW_ESCAPES, suggestions: [] },
+    }),
+  };
+}
+
+/**
+ * What ghx offers instead of output gh prints only with --allow-escape-sequences, for the two passthrough
+ * reads gh 2.97.0+ refuses it on (`pr diff`, and `api` for a raw body); undefined for any other read.
+ * `args` follow the command words, without -R.
+ */
+export function escapeAlternatives(name: string, args: readonly string[], repo?: string): string | undefined {
+  if (name === 'api') {
+    return (
+      'For an Actions job log: ghx ci why job:<id> (or run:<id>), which writes the whole log, cleaned of escape ' +
+      "sequences, to failing.logPath. For a file's raw contents, read it from a checkout (git show <ref>:<path>)."
+    );
+  }
+  if (name !== 'pr diff') return undefined;
+  const sel = firstPositional(args);
+  const n = (sel !== undefined ? (/^#?(\d+)$/.exec(sel)?.[1] ?? /\/pull\/(\d+)/.exec(sel)?.[1]) : undefined) ?? '<n>';
+  const R = repo !== undefined ? ` -R ${repo}` : '';
+  return (
+    `For the file names: ghx pr diff ${n} --name-only${R}. For the diff itself, diff locally: ` +
+    `git fetch origin pull/${n}/head && git diff origin/<base>...FETCH_HEAD (ghx pr status ${n}${R} names the base).`
+  );
+}
+
 /** `gh api`: GET only, no fields, no graphql, nothing ghx cannot parse. */
 function decideApi(args: string[], g: Globals): Decision {
   if (args.some((a) => a === '-R' || a.startsWith('--repo') || /^-R./.test(a))) {
@@ -663,13 +709,7 @@ function decideApi(args: string[], g: Globals): Decision {
     return { kind: 'refuse', error: writeRefused(what, `method ${shape.method} is not GET`, WRITE_HINT) };
   }
   if (escapes.length > 0) {
-    return {
-      kind: 'refuse',
-      error: new GhxError('USAGE_UNKNOWN_FLAG', `'ghx api' does not pass ${ALLOW_ESCAPES}.`, {
-        hint: 'For an Actions job log, use ghx ci why job:<id> or ghx ci why run:<id>, which fetch and clean the log.',
-        details: { flag: ALLOW_ESCAPES, suggestions: [] },
-      }),
-    };
+    return escapesRefused('api', `JSON responses never need it. ${escapeAlternatives('api', [])}`);
   }
   return guarded({ name: ['api'], args, inject: 'placeholders' }, g);
 }
@@ -792,6 +832,13 @@ export function decide(tokens: readonly string[]): Decision {
   if (ALLOWED_READS[top]?.includes(sub)) {
     const globals: Partial<GlobalOptions> = { ...g.globals, ...(repo !== undefined ? { repo } : {}) };
     const gg: Globals = { ...g, globals };
+    if (hasAllowEscapes(args)) {
+      return escapesRefused(
+        `${top} ${sub}`,
+        escapeAlternatives(`${top} ${sub}`, args, repo) ??
+          'ghx never prints raw terminal escape sequences, and gh takes the flag only on api, pr diff, gist view and release download: drop it.',
+      );
+    }
     if (wantsWeb(args, `${top} ${sub}` === 'run list')) {
       return {
         kind: 'refuse',

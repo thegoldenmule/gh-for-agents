@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import { onUnknown } from '../../../src/cli/unknown.ts';
 import { isReadAllowed } from '../../../src/gh/guard.ts';
-import { ALLOWED_READS, type Decision, decide } from '../../../src/passthrough/policy.ts';
+import { ALLOWED_READS, type Decision, decide, hasAllowEscapes } from '../../../src/passthrough/policy.ts';
 import { readRedirect } from '../../../src/passthrough/redirect.ts';
 import { finalArgs } from '../../../src/passthrough/run.ts';
 import { EXIT } from '../../contract/exit-table.ts';
@@ -340,12 +340,25 @@ describe('wrapped commands are refused with the replacement argv', () => {
   test('run view --log is not "not a ghx command": run view without --log is passed through', () => {
     const e = refused(decide(['run', 'view', '--job', '456', '--log']));
     assert.equal(e.message, "'ghx run view --log' is not passed through.");
-    assert.deepEqual(e.details?.alternatives, [['ghx', 'api', 'repos/{owner}/{repo}/actions/jobs/456/logs']]);
+    assert.deepEqual(e.details?.suggestion, ['ghx', 'ci', 'why', 'job:456']);
+    assert.equal(e.details?.alternatives, undefined);
     const run = refused(decide(['run', 'view', '123', '--log']));
-    assert.match(
-      run.hint ?? '',
-      /one job's raw log is ghx api repos\/\{owner\}\/\{repo\}\/actions\/jobs\/<job-id>\/logs \(job ids: ghx run view 123 --json jobs\)/,
-    );
+    assert.match(run.hint ?? '', /For one job: ghx ci why job:<job-id> \(job ids: ghx run view 123 --json jobs\)/);
+  });
+
+  // gh 2.97.0+ refuses a job log with ANSI colour unless passed --allow-escape-sequences, which passthrough
+  // refuses: ghx api …/jobs/<id>/logs would fail, so it is never suggested.
+  test('run view --log never suggests the raw job log through ghx api', () => {
+    for (const argv of [
+      ['run', 'view', '--job', '456', '--log'],
+      ['run', 'view', '-j', '456', '--log-failed'],
+      ['run', 'view', '123', '--log'],
+      ['run', 'view', '--log'],
+    ]) {
+      const e = refused(decide(argv));
+      assert.doesNotMatch(JSON.stringify([e.hint, e.details]), /actions\/jobs|ghx api/, argv.join(' '));
+      assert.match(e.hint ?? '', /failing\.logPath/, argv.join(' '));
+    }
   });
 });
 
@@ -516,8 +529,82 @@ describe('usage refusals (exit 2)', () => {
   });
 });
 
-describe('--allow-escape-sequences never hides a gh api write', () => {
+// gh 2.97.0+'s --allow-escape-sequences prints raw terminal escape sequences (OSC 8 links, cursor and
+// screen control). Passthrough never forwards it, on any verb; and it never hides a write.
+describe('--allow-escape-sequences is never passed through', () => {
   const F = '--allow-escape-sequences';
+  /** One allowlisted read per verb, with the arguments it needs to run without the flag. */
+  const reads = Object.entries(ALLOWED_READS).flatMap(([top, subs]) =>
+    subs.map((sub) => {
+      const extra = top === 'run' && sub === 'download' ? ['1', '-D', 'out'] : top === 'search' ? ['x'] : ['1'];
+      return [top, sub, ...extra];
+    }),
+  );
+
+  test('every allowlisted read with the flag (bare or =value) is USAGE_UNKNOWN_FLAG, exit 2', () => {
+    for (const argv of reads) {
+      for (const form of [F, `${F}=true`, `${F}=false`]) {
+        for (const a of [
+          [...argv, form],
+          // -R first, as gh takes it, and the flag before the selector.
+          ['-R', 'o/r', ...argv, form],
+          [argv[0] as string, argv[1] as string, form, ...argv.slice(2)],
+        ]) {
+          const e = refused(decide(a));
+          const label = a.join(' ');
+          assert.equal(e.code, 'USAGE_UNKNOWN_FLAG', label);
+          assert.equal(e.exitCode, EXIT.USAGE, label);
+          assert.equal(e.message, `'ghx ${argv[0]} ${argv[1]}' does not pass ${F}.`, label);
+          assert.deepEqual(e.details, { flag: F, suggestions: [] }, label);
+          assert.doesNotMatch(e.hint ?? '', /pass --allow-escape-sequences/, label);
+        }
+      }
+      // The same read without the flag still runs.
+      run(decide(argv));
+    }
+  });
+
+  test('pr diff points at --name-only and a local git diff, with the PR and the repo', () => {
+    const e = refused(decide(['-R', 'o/r', 'pr', 'diff', F, '12']));
+    assert.equal(
+      e.hint,
+      'For the file names: ghx pr diff 12 --name-only -R o/r. For the diff itself, diff locally: git fetch origin pull/12/head && git diff origin/<base>...FETCH_HEAD (ghx pr status 12 -R o/r names the base).',
+    );
+    assert.match(
+      refused(decide(['pr', 'diff', 'https://github.com/o/r/pull/7', F])).hint ?? '',
+      /ghx pr diff 7 --name-only\. .*git fetch origin pull\/7\/head/,
+    );
+  });
+
+  test('a token after -- is not the flag', () => {
+    const d = run(decide(['pr', 'diff', '1', '--', F]));
+    assert.deepEqual(d.plan.args, ['pr', 'diff', '1', '--', F]);
+    assert.ok(hasAllowEscapes(['pr', 'diff', '1', `${F}=1`]));
+    assert.ok(!hasAllowEscapes(['pr', 'diff', '1', '--', F]));
+    assert.ok(!hasAllowEscapes(['pr', 'diff', '1', `${F}s`, `-${F}`]));
+  });
+
+  test('wrapped and guessed commands keep their own refusal (the hook reads `wrapped`)', () => {
+    const merge = decide(['pr', 'merge', '1', F]);
+    assert.equal(merge.kind === 'refuse' && merge.wrapped, 'pr merge');
+    const view = decide(['run', 'view', '--job', '5', '--log', F]);
+    assert.equal(view.kind === 'refuse' && view.wrapped, 'run view');
+    assert.equal(refused(decide(['ci', 'logs', '12', F])).code, 'USAGE_UNKNOWN_COMMAND');
+  });
+
+  test('ghx pr diff 1 --allow-escape-sequences makes no gh call (through runCli)', async () => {
+    for (const argv of [
+      ['pr', 'diff', '1', F],
+      ['pr', 'diff', '1', `${F}=true`, '-R', 'o/r'],
+      ['-R', 'o/r', 'pr', 'diff', F, '1'],
+    ]) {
+      const fake = new FakeGh();
+      const r = await runInProcess(argv, { gh: fake });
+      assert.equal(r.exitCode, EXIT.USAGE, r.stdout);
+      assert.equal(r.json.error.code, 'USAGE_UNKNOWN_FLAG');
+      assert.deepEqual(fake.calls, [], argv.join(' '));
+    }
+  });
 
   // Regression (v0.3.0, #21): decideApi refused the flag before it classified writes, so a gh api write
   // carrying it was USAGE_UNKNOWN_FLAG, not PASSTHROUGH_WRITE_REFUSED, and the hook let it through as a
