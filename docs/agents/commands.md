@@ -112,7 +112,7 @@ Flags:
 - `--compare-main` (default `true`): Compare failures with the default branch; --no-compare-main skips it
 - `--stream` (default `false`): Print every event as NDJSON (for humans; agents use the default)
 - `--expect-head <string>`: One PR: judge CI only once its head is this SHA or has moved past it (default: the local HEAD when the cwd is on the PR branch and pushed)
-- `--through-approval` (default `false`): Wait through deployment approvals instead of returning awaiting-approval (exit 16). The wait still reports approvals.
+- `--through-approval` (default `false`): Keep waiting through deployment approvals (exit 16 by default). GitHub provides no job-to-environment mapping. Each pending environment lists the same considered waiting jobs for that run.
 - `--foreground` (default `false`): Return pending (exit 15) after 9 min, under the Bash tool cap: for a foreground call in a subagent; re-run the identical command
 
 Input: Flags and positionals only; --input file.json is also accepted.
@@ -440,7 +440,7 @@ Flags:
 - `--override <string>` (repeatable): Overridable blocker codes the user accepted (CODE or CODE,CODE); needs --reason
 - `--reason <string>`: Why the override is allowed (who asked); one line, ≤200 chars
 - `--delete-branch`: Delete the same-repo head branch after merging (default: merge.deleteBranch); remote ref only. Not needed when the repo deletes head branches on merge: headBranch reports the state either way
-- `--through-approval` (default `false`): Wait through deployment approvals instead of returning awaiting-approval (exit 16). The wait still reports approvals.
+- `--through-approval` (default `false`): Keep waiting through deployment approvals (exit 16 by default). GitHub provides no job-to-environment mapping. Each pending environment lists the same considered waiting jobs for that run.
 - `--foreground` (default `false`): Return pending (exit 15) after 9 min, under the Bash tool cap (a subagent); re-run the identical command
 
 Input: Flags and positionals only; --input file.json is also accepted.

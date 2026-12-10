@@ -23,7 +23,7 @@ import { MergePlan } from '../../policy/schemas.ts';
 import { planMerge } from '../../pr/merge/plan.ts';
 import { waitForQueue } from '../../pr/merge/queue.ts';
 import { PrMergeOutput } from '../../pr/merge/schema.ts';
-import { TargetSummary, WaitEvent } from '../../schemas/ci.ts';
+import { TargetSummary, ThroughApproval, WaitEvent } from '../../schemas/ci.ts';
 import { Sha, ShaInput } from '../../schemas/common.ts';
 import { mergePr } from './merge.ts';
 
@@ -47,12 +47,7 @@ const Input = z.strictObject({
       'Delete the same-repo head branch after merging (default: merge.deleteBranch); remote ref only. ' +
         'Not needed when the repo deletes head branches on merge: headBranch reports the state either way',
     ),
-  throughApproval: z
-    .boolean()
-    .default(false)
-    .describe(
-      'Wait through deployment approvals instead of returning awaiting-approval (exit 16). The wait still reports approvals.',
-    ),
+  throughApproval: ThroughApproval,
   foreground: z
     .boolean()
     .default(false)

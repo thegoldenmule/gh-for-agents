@@ -54,6 +54,13 @@ export const Check = z.object({
   completedAt: Iso.nullable(),
 });
 
+export const ThroughApproval = z
+  .boolean()
+  .default(false)
+  .describe(
+    'Keep waiting through deployment approvals (exit 16 by default). GitHub provides no job-to-environment mapping. Each pending environment lists the same considered waiting jobs for that run.',
+  );
+
 const ApprovalGate = z.enum(['reviewers', 'wait-timer', 'unknown']);
 export const PendingApproval = z.object({
   environment: z.string().nullable(),

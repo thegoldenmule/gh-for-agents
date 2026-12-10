@@ -182,7 +182,8 @@ on the same PR follows the first instead of polling again. `ghx pr land <pr>`
 waits until the PR is mergeable and then merges it.
 A deployment approval returns `awaiting-approval` (exit 16) with the environment and run URL in
 `results[].approvals` for `ci wait` or `wait.approvals` for PR-head checks in `pr land`.
-Use `--through-approval` to keep waiting.
+Use `--through-approval` to keep waiting. GitHub provides no mapping from pending deployments to individual jobs.
+When a run waits on several environments, each environment lists the same considered waiting jobs for that run.
 
 Where the base branch has a merge queue (a ruleset's "Require merge queue"),
 GitHub refuses a direct merge, so `ghx pr merge` adds the PR to the queue

@@ -8,7 +8,7 @@ import { runWait } from '../../ci/wait/driver.ts';
 import { createMergeGate } from '../../ci/wait/mergeable.ts';
 import { defineStreamCommand } from '../../core/command.ts';
 import type { ExitCode } from '../../core/exit.ts';
-import { WaitEvent, WaitSummary } from '../../schemas/ci.ts';
+import { ThroughApproval, WaitEvent, WaitSummary } from '../../schemas/ci.ts';
 import { ShaInput } from '../../schemas/common.ts';
 
 /** 02 §11.0, verbatim but for the internal §6.1 citation (M12 asserts the same string in the agent docs). */
@@ -52,12 +52,7 @@ const Input = z.strictObject({
   expectHead: ShaInput.optional().describe(
     'One PR: judge CI only once its head is this SHA or has moved past it (default: the local HEAD when the cwd is on the PR branch and pushed)',
   ),
-  throughApproval: z
-    .boolean()
-    .default(false)
-    .describe(
-      'Wait through deployment approvals instead of returning awaiting-approval (exit 16). The wait still reports approvals.',
-    ),
+  throughApproval: ThroughApproval,
   foreground: z
     .boolean()
     .default(false)

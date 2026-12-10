@@ -976,10 +976,10 @@ Why not Monitor:
 | `no-checks` | 13 | Nothing registered within `--grace` (default 120 s). On a PR GitHub reports as conflicting, `reason` is `merge-conflict`: GitHub runs no `pull_request` workflow on a conflicting PR, so a `MERGE_CONFLICT` warning says to merge or rebase the base and push, and `next` names that merge instead of `ci retrigger` |
 | `stalled` | 14 | See the stall rules below |
 | `pending` | 15 | Self-return in an unattended session (below). Re-run the identical command |
-| `awaiting-approval` | 16 | A considered deployment needs reviewers (`deployment-approval`) or its protection rule is unknown on two consecutive reads (`deployment-protection`). A timer alone keeps waiting |
+| `awaiting-approval` | 16 | A considered deployment needs reviewers (`deployment-approval`) or a confirmed pending deployment has an unknown protection rule (`deployment-protection`). A timer alone keeps waiting |
 | `interrupted` | 130/143 | SIGINT or SIGTERM |
 
-Aggregate precedence is 10 > 16 > 14 > 13 > 12 > 15 > 11 > 0. A new failure in first-failure mode wins over a deployment gate on the same target.
+Aggregate precedence is 10 > 16 > 14 > 13 > 12 > 15 > 11 > 0. In every `--until` mode, a considered red check plus a confirmed blocking deployment on the same target returns `red` (exit 10).
 
 **PR landing.** For a gated PR-head check, `pr land` returns `awaiting-approval` before attempting a merge. Read `wait.approvals` or re-run the land command with `--through-approval`. This applies to non-required checks too, subject to `ci.ignore`.
 
@@ -1057,7 +1057,9 @@ Phases:
 | `branch:<name>@<sha>` | `<sha>` | `stay` |
 | `run:<id>` | The run's `head_sha` | Never changes. A rerun is a new attempt of the same run: its jobs replace the old ones, and the wait follows them |
 
-Deployment details come from `GET repos/{owner}/{repo}/actions/runs/{id}/pending_deployments` only for considered waiting jobs. Without `--check`, a waiting run also counts before its waiting job appears. The wait caches details for the same set of job IDs across ticks and resumes. An empty or unreadable response gets one confirming read on the next tick. A read failure warns `APPROVAL_DETAILS_UNAVAILABLE`.
+The wait reads `GET repos/{owner}/{repo}/actions/runs/{id}/pending_deployments` for considered waiting jobs. Without `--check`, it also checks a run that reports `waiting` before its waiting job appears. On PR and branch targets, ghx skips this fallback when every visible check-run for that run matches `ci.ignore`, or when the run’s workflow name matches the workflow pattern of a scoped ignore rule. A job-name rule alone needs visible jobs to match.
+
+The cache follows the set of waiting job IDs across ticks and resumes. For a visible waiting job, an empty list, HTTP 403 or HTTP 404 counts as one read toward an unknown gate. Two such reads for the same set confirm it. For a run-only signal, HTTP 403 and 404 use the same rule. An empty list clears the gate, as does the disappearance of previously waiting jobs while the run still reports `waiting`. A returned deployment row with neither reviewers nor a timer confirms pending protection directly. Transient errors preserve the last classification and retry on the next poll. Rate limits use the wait’s backoff. Failed reads warn `APPROVAL_DETAILS_UNAVAILABLE` except when the driver emits a `rate-limit` event. The wait refreshes a cached unknown after five minutes.
 
 **Run targets.** `ci wait run:<id>` waits for one workflow run, all its jobs, with the same summary, diagnosis and exit codes; `target` is `run:<id>`. Each tick sends two conditional GETs, `actions/runs/{id}` and `actions/runs/{id}/jobs?filter=latest`; the jobs carry their run, so no suite mapping, and there is no GraphQL fallback (a failed tick is retried). There is no expected set (required and baseline checks belong to other workflows). Without `--check`, a run whose status is not `completed` is never settled, even when every job listed so far is done, because jobs that `needs` others, a dynamic matrix and a rerun's new attempt appear later; and while it has no jobs yet it is waiting, not `no-checks`. With `--check`, only jobs from the run's current attempt count as selector matches, so the wait follows the rerun even while GitHub still lists the previous attempt's jobs. Once every selector has a match, only the matching jobs determine when the wait settles. In particular, a glob that matches some jobs settles once those complete; name a later job exactly to wait for it. `--until first-failure` still returns at the first failure, so after `ci rerun run:<id>` use `--until settled` to wait for the whole run. `next` names `ghx ci rerun run:<id> -R o/r --flaky` for flake candidates. `ci.ignore` does not apply: the caller named the run, so its jobs are waited on and counted even when the rules match them (an advisory workflow's run that fails is red, exit 10, not `no-checks`), and the target summary carries `ignoredByConfig: true` when they do. PR and branch targets, `pr land` and the merge gate keep `ci.ignore`. `ci why` and `ci rerun` treat a named run the same way, so the suggested rerun finds the failed jobs.
 
@@ -1143,6 +1145,15 @@ const Outcome = z.enum(["green","red","red-shared","superseded","closed","no-che
 const CompactDiagnosis = z.object({ job: z.string(), workflow: z.string(), jobId: z.number(), step: z.string().nullable(),
   tests: z.array(z.string()).max(5), firstError: z.string().nullable(), logPath: z.string().nullable(),
   sameOnMain: SameOnMain.shape.verdict, flake: Flake.shape.score });
+const PendingApproval = z.object({
+  environment: z.string().nullable(), runId: z.number().int(), workflow: z.string().nullable(),
+  jobs: z.array(z.string()).max(10), required: z.boolean(), gate: z.enum(["reviewers", "wait-timer", "unknown"]),
+  url: z.string(), environmentUrl: z.string().nullable(),
+  reviewers: z.array(z.object({ type: z.string(), name: z.string() })).max(10).nullable(),
+  currentUserCanApprove: z.boolean().nullable(), waitTimerMinutes: z.number().int().min(0).nullable(),
+  waitingSince: Iso.nullable(), waitingSec: z.number().min(0).nullable(),
+});
+const CompactApproval = PendingApproval.pick({ environment: true, url: true, currentUserCanApprove: true }).strict();
 const TargetSummary = z.object({ target: z.string(), outcome: Outcome, reason: z.string().nullable(), headSha: Sha,
   restarts: z.number(), elapsedSec: z.number(),
   ci: z.object({ state: CiSummary.shape.state, phase: CiSummary.shape.phase, counts: CiSummary.shape.counts,
@@ -1158,7 +1169,7 @@ const WaitSummary = z.object({ outcome: Outcome, exitCode: z.number(), results: 
   eventsPath: z.string(), resumed: z.boolean() });   // the only stdout of the default (non --stream) protocol
 ```
 
-- While a gate is present, each target reports up to five `approvals`, including on red or pending outcomes. Each entry names the environment, run ID and URL (the **Review deployments** page), environment URL, workflow, waiting jobs, required-check status, gate, reviewers, current user eligibility and wait timer in minutes. GitHub reports rules per run. The jobs listed are the considered waiting jobs in that run.
+- While a gate is present, each target reports up to five `approvals`, including on red or pending outcomes. Each entry names the environment, run ID and URL (the **Review deployments** page), environment URL, workflow, waiting jobs, required-check status, gate, reviewers, current user eligibility and wait timer in minutes. GitHub provides no mapping from pending deployments to individual jobs. When a run waits on several environments, each environment’s `pending_deployments` row lists the same considered waiting jobs for that run (up to ten).
 - `waitingSince` and `waitingSec` are approximate, from the job start or creation time when available, otherwise from its first observation. An approval event reports when the waiting set appears, changes or clears. `--through-approval` keeps waiting and reporting these events. At maximum compaction, the summary keeps one environment, run URL and `currentUserCanApprove`.
 - `progress` is emitted at most every 60 s when nothing else happens.
 - A single-target summary fits in 4 KB. A multi-target one may not (§15, ask 2).
