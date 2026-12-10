@@ -8,6 +8,7 @@ import { WaitEvent, WaitSummary } from '../../src/schemas/ci.ts';
 import { EXIT } from '../contract/exit-table.ts';
 import { FakeClock } from '../helpers/fake-clock.ts';
 import {
+  forbidden,
   GitHubSim,
   type ProcResultLike,
   reviewerDeployment,
@@ -646,12 +647,17 @@ test('the full diagnosis records an unavailable deployment warning once per run'
   assert.equal(warnings.filter((w: { code: string }) => w.code === 'APPROVAL_DETAILS_UNAVAILABLE').length, 1);
 });
 
-test('a rate-limited deployment read backs off before retrying', async () => {
+test('a rate-limited REST deployment read uses the core reset while the poller is on GraphQL', async () => {
   const { sim } = world(
     [running(1, 'deploy', { status: 'waiting' })],
     {},
     { deployments: { 600: [reviewerDeployment] } },
   );
+  sim.override(
+    (argv) => argv.includes('repos/o/r/pulls/7'),
+    () => forbidden(),
+  );
+  const resetAt = sim.clock.now() + 7 * MIN;
   let limited = true;
   sim.override(
     (argv) => limited && argv.some((arg) => arg.endsWith('/pending_deployments')),
@@ -660,7 +666,15 @@ test('a rate-limited deployment read backs off before retrying', async () => {
       return {
         status: 403,
         exitCode: 1,
-        stdout: 'HTTP/2.0 403 Forbidden\r\n\r\n{}',
+        stdout: [
+          'HTTP/2.0 403 Forbidden',
+          'x-ratelimit-resource: core',
+          'x-ratelimit-remaining: 0',
+          'x-ratelimit-limit: 5000',
+          `x-ratelimit-reset: ${resetAt / 1000}`,
+          '',
+          '{}',
+        ].join('\r\n'),
         stderr: 'gh: API rate limit exceeded (HTTP 403)',
       };
     },
@@ -670,5 +684,5 @@ test('a rate-limited deployment read backs off before retrying', async () => {
   const calls = sim.callsTo(/pending_deployments$/);
   assert.equal(calls.length, 2);
   assert.ok(calls[1]!.at - calls[0]!.at >= MIN);
-  assert.ok(events(r).some((e) => e.type === 'rate-limit'));
+  assert.equal(events(r).find((e) => e.type === 'rate-limit')?.resetAt, new Date(resetAt).toISOString());
 });

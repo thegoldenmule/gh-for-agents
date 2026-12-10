@@ -265,6 +265,9 @@ function buildGh(deps: GhDeps, shared: GhShared): Gh {
       now: deps.clock.now(),
       ...(included?.status != null ? { status: included.status, headers: included.headers } : {}),
     });
+    if (info.code === 'GH_RATE_LIMITED') {
+      info.resource = included?.headers['x-ratelimit-resource'] ?? (argv.includes('graphql') ? 'graphql' : 'core');
+    }
     const code = publicCodeFor(info.code, call.notFound);
     const details: ErrorDetails = { argv: ['gh', ...argv], exitCode: res.exitCode, stderrTail: tail(res.stderr) };
     if (info.status !== undefined) details.status = info.status;
@@ -572,7 +575,7 @@ function buildGh(deps: GhDeps, shared: GhShared): Gh {
     const info: GhFailureInfo = types.includes('NOT_FOUND')
       ? { code: 'GH_NOT_FOUND', transient: false }
       : types.includes('RATE_LIMITED')
-        ? { code: 'GH_RATE_LIMITED', transient: true }
+        ? { code: 'GH_RATE_LIMITED', transient: true, resource: 'graphql' }
         : types.includes('FORBIDDEN')
           ? { code: 'GH_FORBIDDEN', transient: false }
           : { code: 'GH_FAILED', transient: false };

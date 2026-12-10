@@ -1001,8 +1001,8 @@ export async function* runWait(
       yield* pollTarget(r);
     } catch (e) {
       if (e instanceof GhFailure && e.failure.code === 'GH_RATE_LIMITED') {
-        const b = ctx.gh.rateBudget(r.poller.mode === 'rest' ? 'core' : 'graphql');
-        const until = Math.max(clock.now() + 60_000, b?.resetAt ?? 0);
+        const b = ctx.gh.rateBudget(e.failure.resource);
+        const until = Math.max(clock.now() + Math.max(60_000, e.failure.retryAfterMs ?? 0), b?.resetAt ?? 0);
         r.nextAt = clock.monotonic() + (until - clock.now());
         yield {
           type: 'rate-limit',
