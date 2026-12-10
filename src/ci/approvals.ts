@@ -1,6 +1,8 @@
 // GitHub reports deployment rules per run, without a mapping from jobs to environments.
 import { z } from 'zod';
+import type { Context } from '../core/command.ts';
 import { rethrowControlFlow } from '../core/control-flow.ts';
+import { createDeadline } from '../core/signals.ts';
 import { type Gh, GhFailure } from '../gh/index.ts';
 import type { RepoRef } from '../gh/types.ts';
 import type { Check, PendingApproval } from '../schemas/ci.ts';
@@ -46,12 +48,13 @@ export async function fetchPendingDeployments(o: {
   gh: Gh;
   repo: RepoRef;
   runId: number;
+  timeoutMs?: number;
 }): Promise<{ ok: true; rows: Row[] } | { ok: false; reason: string; unavailable: boolean }> {
   try {
     const res = await o.gh.api(
       { repo: o.repo, path: `repos/{owner}/{repo}/actions/runs/${o.runId}/pending_deployments` },
       Rows,
-      { retry: 'none' },
+      { retry: 'none', ...(o.timeoutMs !== undefined ? { timeoutMs: o.timeoutMs } : {}) },
     );
     if (!res.notModified) return { ok: true, rows: res.data };
     return { ok: false, reason: 'No deployment details returned', unavailable: true };
@@ -107,8 +110,10 @@ interface Observation {
   firstSeen?: (check: Check) => number | undefined;
 }
 
+type DeploymentDetails = Pick<ApprovalCache[string], 'rows' | 'emptyReads' | 'firstSeenAt' | 'fetchedAt'>;
+
 /** Flatten observed environments. Keep blocking entries first when a summary must truncate. */
-export function toApprovals(o: Observation & { deployments: ApprovalCache }): PendingApproval[] {
+export function toApprovals(o: Observation & { deployments: Record<string, DeploymentDetails> }): PendingApproval[] {
   const approvals: PendingApproval[] = [];
   for (const [runId, checks] of o.groups) {
     const entry = o.deployments[runId];
@@ -148,6 +153,50 @@ export function toApprovals(o: Observation & { deployments: ApprovalCache }): Pe
   }
   const order = { reviewers: 0, unknown: 1, 'wait-timer': 2 };
   return approvals.sort((a, b) => order[a.gate] - order[b.gate]);
+}
+
+/** A single status read has no polling cache. Bound the whole pass, including time queued for a gh child. */
+export async function readSummaryApprovals(
+  o: Pick<Context, 'gh' | 'clock' | 'deadline' | 'signal' | 'warn'> & Pick<Observation, 'repo' | 'groups'>,
+): Promise<PendingApproval[]> {
+  if (o.groups.size === 0) return [];
+  const left = (o.deadline ?? Infinity) - o.clock.monotonic();
+  const timeoutMs = Math.min(10_000, Math.floor(left / 2));
+  if (timeoutMs <= 0) {
+    o.warn({ code: 'APPROVAL_DETAILS_UNAVAILABLE', message: 'No time left to read pending deployments.' });
+    return [];
+  }
+  const budget = createDeadline(o.clock, timeoutMs, o.signal, 'Reading pending deployments');
+  const gh = o.gh.withSignal?.(budget.signal) ?? o.gh;
+  const groups = new Map([...o.groups].slice(0, 5));
+  const deployments: Record<string, DeploymentDetails> = {};
+  const fetchedAt = o.clock.now();
+  try {
+    for (const runId of groups.keys()) {
+      try {
+        budget.signal.throwIfAborted();
+        const result = await fetchPendingDeployments({ gh, repo: o.repo, runId, timeoutMs });
+        if (!result.ok) {
+          o.warn({ code: 'APPROVAL_DETAILS_UNAVAILABLE', message: `Run ${runId}: ${result.reason}` });
+        }
+        // One read, no retry: any failure is reported as an unknown gate, so a waiting run never drops out.
+        deployments[runId] = { fetchedAt, rows: result.ok ? result.rows : null, emptyReads: result.ok ? 0 : 1 };
+      } catch (e) {
+        o.signal.throwIfAborted();
+        if (!budget.signal.aborted) rethrowControlFlow(e);
+        o.warn({
+          code: 'APPROVAL_DETAILS_UNAVAILABLE',
+          message: `Run ${runId}: ${e instanceof Error ? e.message : String(e)}`,
+        });
+        if (budget.signal.aborted) break;
+      }
+    }
+    // Runs not read (a failed read, or the budget ran out) are still waiting: report them as unknown gates.
+    for (const runId of groups.keys()) deployments[runId] ??= { fetchedAt, rows: null, emptyReads: 1 };
+    return toApprovals({ repo: o.repo, now: o.clock.now(), groups, deployments }).slice(0, 5);
+  } finally {
+    budget.cancel();
+  }
 }
 
 /** Recheck unknown protection rules even if the waiting job IDs stay the same. */

@@ -160,6 +160,7 @@ export const CiSummary = z.object({
   counts: CiCounts,
   failing: z.array(FailingCheck),
   pending: z.array(PendingCheck),
+  pendingApprovals: z.array(PendingApproval).min(1).max(5).optional(),
   ignored: z.array(z.string()),
   expectedMissing: z.array(ExpectedCheck),
   eta: Eta.nullable(),
