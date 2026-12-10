@@ -234,7 +234,7 @@ test('#12: --expect-head that never becomes the head (only in the commits list) 
 test('#12: the pushed local HEAD that never becomes the head is EXPECT_HEAD_NOT_SEEN after the default bound, exit 12; no PUT', async () => {
   const w = world();
   const { clock, sim } = w;
-  const run = startLand(w, ['o/r#7'], { git: pushedCheckout() });
+  const run = startLand(w, ['7', '-R', 'o/r', '--dry-run'], { git: pushedCheckout() });
   await clock.advance(EXPECT_HEAD_DEFAULT_WAIT_MS - 20_000);
   assert.equal(run.isDone(), false);
   await drive(sim, run.isDone, { stepMs: 5_000, maxMs: 5 * MIN });
@@ -254,7 +254,7 @@ test('#12: the pushed local HEAD that never becomes the head is EXPECT_HEAD_NOT_
     warning?.message ?? '',
     new RegExp(`To land ${PREV.slice(0, 7)}, pass --expect-head ${PREV.slice(0, 7)}`),
   );
-  assert.deepEqual(s.next, ['ghx pr status o/r#7', `ghx pr land o/r#7 --expect-head ${PREV.slice(0, 7)}`]);
+  assert.deepEqual(s.next, ['ghx pr status o/r#7', `ghx pr land 7 --expect-head ${PREV.slice(0, 7)} -R o/r --dry-run`]);
   assert.ok(clock.monotonic() < EXPECT_HEAD_WAIT_MS, 'the default keeps its own, shorter bound');
   assert.equal(sim.callsTo('repos/o/r/pulls/7/commits').length, 0, 'the commits list is not consulted');
   assert.equal(puts(sim), 0);

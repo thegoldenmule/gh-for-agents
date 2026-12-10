@@ -296,7 +296,7 @@ export default defineStreamCommand({
       // The pushed local HEAD never became the head (a stale checkout; someone pushed on top): after
       // checking it, landing the head as it is takes an explicit --expect-head.
       if (t.reason === 'expect-head-not-seen' && !input.expectHead && t.headSha) {
-        next.push(landCommand({ ...input, expectHead: t.headSha.slice(0, 7) }));
+        next.push(landCommand({ ...input, expectHead: t.headSha.slice(0, 7) }, globals));
       }
       doc = { ...base, outcome: 'not-merged', exitCode: waited.exitCode, reason: t.reason, next };
     } else {
