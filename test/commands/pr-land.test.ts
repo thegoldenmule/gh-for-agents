@@ -439,6 +439,7 @@ function queueWorld(
     /** The drop's removal event; beforeCommit is served by the one-off removal commit read only. */
     removed?: { reason: string | null; actor: { login: string } | null; beforeCommit?: string | null };
     entry?: QueueEntryFixture | null;
+    enqueuedEntry?: QueueEntryFixture;
     /** The removal event GitHub shows while the PR is out of the queue but not merged yet. */
     limboRemoved?: { reason: string | null; actor: { login: string } | null };
   } = {},
@@ -467,7 +468,7 @@ function queueWorld(
   };
   sim.override(isEnqueue, () => {
     q.enqueues++;
-    q.entry = { state: 'AWAITING_CHECKS', position: 1 };
+    q.entry = o.enqueuedEntry ?? { state: 'AWAITING_CHECKS', position: 1 };
     q.at = clock.monotonic();
     return reply(enqueueReply(q.entry));
   });
@@ -603,22 +604,38 @@ const runsReply =
 
 const waitingGroupRun = { ...groupRun(802, null), status: 'waiting' };
 
-function approvalQueue(state = 'AWAITING_CHECKS') {
-  const w = queueWorld((ms) => (ms < 5 * MIN ? 'queued' : 'merged'), {
-    entry: { state, position: 1, headCommit: { oid: MG } },
+function approvalQueue(
+  o: { after?: Parameters<typeof queueWorld>[0]; fresh?: boolean; state?: string; job?: string } = {},
+) {
+  const entry = { state: o.state ?? 'AWAITING_CHECKS', position: 1, headCommit: { oid: MG } };
+  const w = queueWorld(o.after ?? ((ms) => (ms < 5 * MIN ? 'queued' : 'merged')), {
+    entry: o.fresh ? null : entry,
+    enqueuedEntry: entry,
   });
-  w.sim.at(0, (s) => ({ ...s, deployments: { 802: [reviewerDeployment] } }));
+  w.sim.at(0, (s) => ({
+    ...s,
+    checks: {
+      ...s.checks,
+      [MG]: [
+        { id: 81, runId: 802, name: o.job ?? 'test', workflow: 'job metadata', status: 'waiting', createdAt: -2 * MIN },
+        { id: 82, runId: 802, name: 'build', status: 'completed' },
+      ],
+    },
+    deployments: { 802: [reviewerDeployment] },
+  }));
   green(w.sim, w.t, 0);
   w.sim.override(isGroupLookup, runsReply(waitingGroupRun));
   return w;
 }
 
 test('a merge group waiting for a deployment approval returns exit 16 with the PR still queued', async () => {
-  const { sim } = approvalQueue();
+  const { sim, q } = approvalQueue({ fresh: true });
+  sim.o.required = ['test'];
   sim.override(
     isGroupLookup,
     runsReply(
       groupRun(803, null),
+      groupRun(806, 'failure', { sha: H }),
       { ...waitingGroupRun, id: 804, head_sha: H },
       { ...waitingGroupRun, id: 805, event: 'pull_request' },
       waitingGroupRun,
@@ -634,6 +651,19 @@ test('a merge group waiting for a deployment approval returns exit 16 with the P
   assert.equal(s.wait?.approvals, undefined);
   assert.equal(s.approvals?.[0]?.environment, 'production');
   assert.equal(s.approvals?.[0]?.url, 'https://github.com/o/r/actions/runs/802');
+  const gate = s.approvals?.[0];
+  assert.ok(gate && 'jobs' in gate);
+  assert.equal(gate.required, true);
+  assert.equal(gate.workflow, waitingGroupRun.name);
+  assert.deepEqual(gate.jobs, ['test']);
+  assert.equal(gate.waitingSince, sim.iso(-2 * MIN));
+  assert.ok((gate.waitingSec ?? 0) >= 120);
+  assert.equal(q.enqueues, 1);
+  const jobs = sim.calls.filter((c) => endpoint(c.argv) === 'repos/o/r/actions/runs/802/jobs');
+  assert.deepEqual(
+    jobs.map((c) => query(c.argv).filter),
+    ['latest'],
+  );
   assert.deepEqual(s.next, ['ghx pr land 7 --method rebase --through-approval --foreground -R o/r']);
   assert.match(JSON.stringify(r.json.warnings), /drop.*if nobody approves.*status-check timeout/);
   assert.deepEqual(
@@ -649,27 +679,142 @@ test('a merge group waiting for a deployment approval returns exit 16 with the P
 
 test('--through-approval waits for the queue to merge and checks merge-group runs at most once per minute', async () => {
   const { sim } = approvalQueue();
-  sim.at(2 * MIN, (s) => ({ ...s, deployments: {} }));
+  sim.at(2 * MIN, (s) => ({
+    ...s,
+    deployments: {
+      802: [{ ...reviewerDeployment, environment: { name: 'release' } }],
+    },
+  }));
+  sim.at(4 * MIN, (s) => ({ ...s, deployments: {} }));
   sim.override(isGroupLookup, () =>
-    runsReply(sim.clock.monotonic() < 2 * MIN ? waitingGroupRun : groupRun(802, 'success'))(),
+    runsReply(sim.clock.monotonic() < 4 * MIN ? waitingGroupRun : groupRun(802, 'success'))(),
   );
   const r = await land(sim, ['o/r#7', '--method', 'rebase', '--through-approval']);
   assert.equal(r.exitCode, EXIT.OK, r.stdout);
   const s = LandSummary.parse(r.json);
   assert.equal(s.outcome, 'merged');
   assert.equal(s.merge?.mergeCommit, MC);
-  assert.equal(s.approvals, undefined);
-  assert.match(JSON.stringify(r.json.warnings), /MERGE_QUEUE_APPROVAL/);
+  assert.deepEqual(
+    s.approvals?.map((a) => a.environment),
+    ['release', 'production'],
+  );
+  assert.match(JSON.stringify(r.json.warnings), /non-required job/);
+  assert.doesNotMatch(JSON.stringify(r.json.warnings), /queue will drop/);
   const lookups = mergeGroupLookups(sim);
   assert.ok(lookups.length >= 2);
   for (const [i, call] of lookups.slice(1).entries()) assert.ok(call.at - lookups[i]!.at >= MIN);
 });
 
 test('a queued entry with a head commit skips approval lookups until AWAITING_CHECKS', async () => {
-  const { sim } = approvalQueue('QUEUED');
+  const { sim, q } = approvalQueue({ state: 'QUEUED' });
+  const r = await land(
+    sim,
+    ['o/r#7', '--method', 'rebase'],
+    {},
+    {
+      onCall: (req) => {
+        if (isQueueRead([...req.args]) && sim.clock.monotonic() >= 2 * MIN && q.entry)
+          q.entry.state = 'AWAITING_CHECKS';
+      },
+    },
+  );
+  assert.equal(r.exitCode, EXIT.CI_AWAITING_APPROVAL, r.stdout);
+  const [lookup] = mergeGroupLookups(sim);
+  assert.ok(lookup && lookup.at >= 2 * MIN);
+  assert.ok(sim.calls.some((c) => isQueueRead(c.argv) && c.at < 2 * MIN));
+});
+
+test('a considered non-required job stops land and falls back to the merge-group creation time', async () => {
+  const { sim } = approvalQueue();
+  const since = sim.iso(-3 * MIN);
+  sim.override(isGroupLookup, runsReply({ ...waitingGroupRun, created_at: since! }));
+  sim.override(
+    (args) => endpoint(args)?.endsWith('/802/jobs') === true,
+    () => ({
+      status: 200,
+      ...okJson({
+        total_count: 1,
+        jobs: [{ id: 81, run_id: 802, head_sha: MG, name: 'preview', status: 'waiting', conclusion: null }],
+      }),
+    }),
+  );
+  const r = await land(sim, ['o/r#7', '--method', 'rebase']);
+  assert.equal(r.exitCode, EXIT.CI_AWAITING_APPROVAL, r.stdout);
+  assert.equal(r.json.approvals[0].required, false);
+  assert.equal(r.json.approvals[0].waitingSince, since);
+  assert.ok(r.json.approvals[0].waitingSec >= 180);
+  assert.match(JSON.stringify(r.json.warnings), /non-required job/);
+});
+
+test('ci.ignore excludes a non-required waiting queue job by workflow and name', async () => {
+  const { sim } = approvalQueue({ job: 'deploy-preview' });
+  sim.o.config = { ...REBASE, ci: { ignore: [{ workflow: 'CI', name: 'deploy-*', reason: 'optional preview' }] } };
   const r = await land(sim, ['o/r#7', '--method', 'rebase']);
   assert.equal(r.exitCode, EXIT.OK, r.stdout);
-  assert.equal(mergeGroupLookups(sim).length, 0);
+  assert.equal(r.json.outcome, 'merged');
+  assert.equal(r.json.approvals, undefined);
+  assert.ok(!sim.calls.some((c) => endpoint(c.argv)?.endsWith('/802/pending_deployments')));
+});
+
+test('a failed run on the same merge group leaves the drop in charge of reporting', async () => {
+  const { sim } = approvalQueue({ after: (ms) => (ms < 3 * MIN ? 'queued' : 'dropped') });
+  sim.override(isGroupLookup, runsReply(waitingGroupRun, groupRun(803, 'failure')));
+  const r = await land(sim, ['o/r#7', '--method', 'rebase']);
+  assert.equal(r.exitCode, EXIT.STATE, r.stdout);
+  assert.equal(r.json.error.code, 'MERGE_QUEUE_DROPPED');
+  assert.equal(r.json.approvals, undefined);
+});
+
+test('a failed run on a later page of the same merge group prevents an approval stop', async () => {
+  const { sim } = approvalQueue({ after: (ms) => (ms < 3 * MIN ? 'queued' : 'dropped') });
+  const next = `https://api.github.com/repos/o/r/actions/runs?event=merge_group&head_sha=${MG}&page=2`;
+  sim.override(isGroupLookup, () => ({
+    status: 200,
+    exitCode: 0,
+    stderr: '',
+    stdout: httpReply('HTTP/2.0 200 OK', JSON.stringify({ total_count: 2, workflow_runs: [waitingGroupRun] }), {
+      Link: `<${next}>; rel="next"`,
+    }),
+  }));
+  sim.override((args) => args.includes(next), runsReply(groupRun(803, 'failure')));
+  const r = await land(sim, ['o/r#7', '--method', 'rebase']);
+  assert.equal(r.exitCode, EXIT.STATE, r.stdout);
+  assert.equal(r.json.error.code, 'MERGE_QUEUE_DROPPED');
+  assert.ok(sim.calls.some((c) => c.argv.includes(next)));
+  assert.ok(!sim.calls.some((c) => endpoint(c.argv)?.endsWith('/802/pending_deployments')));
+});
+
+test('an incomplete merge-group run list leaves land waiting for the queue result', async () => {
+  const { sim } = approvalQueue();
+  sim.override(isGroupLookup, () => ({
+    status: 200,
+    ...okJson({ total_count: 2, workflow_runs: [waitingGroupRun] }),
+  }));
+  const r = await land(sim, ['o/r#7', '--method', 'rebase']);
+  assert.equal(r.exitCode, EXIT.OK, r.stdout);
+  assert.equal(r.json.outcome, 'merged');
+  assert.equal(r.json.approvals, undefined);
+});
+
+test('--through-approval retains the observed environment and run on a queue drop', async () => {
+  const { sim } = approvalQueue({ after: (ms) => (ms < 3 * MIN ? 'queued' : 'dropped') });
+  const r = await land(sim, ['o/r#7', '--method', 'rebase', '--through-approval']);
+  assert.equal(r.exitCode, EXIT.STATE, r.stdout);
+  const s = LandSummary.parse(r.json);
+  assert.equal(s.approvals?.[0]?.environment, 'production');
+  assert.equal(s.error?.code, 'MERGE_QUEUE_DROPPED');
+  assert.match(s.error.message, /waiting (?:on|for) approval/i);
+  assert.match(s.error.message, /production/);
+  assert.ok(s.error.message.includes('https://github.com/o/r/actions/runs/802'));
+  assert.match(s.error.hint ?? '', /status-check timeout likely dropped.*waiting for approval/i);
+});
+
+test('--through-approval retains the queue gate on foreground self-return', async () => {
+  const { sim } = approvalQueue({ after: () => 'queued' });
+  const r = await land(sim, ['o/r#7', '--method', 'rebase', '--through-approval', '--foreground']);
+  assert.equal(r.exitCode, EXIT.CI_PENDING_RESUME, r.stdout);
+  assert.equal(r.json.reason, 'in-merge-queue');
+  assert.equal(r.json.approvals?.[0]?.environment, 'production');
 });
 
 test('a merge group wait timer keeps waiting and detects a later reviewer gate on the same run', async () => {
@@ -680,6 +825,54 @@ test('a merge group wait timer keeps waiting and detects a later reviewer gate o
   assert.equal(r.exitCode, EXIT.CI_AWAITING_APPROVAL, r.stdout);
   assert.equal(r.json.approvals[0].gate, 'reviewers');
   assert.ok(mergeGroupLookups(sim).length >= 2);
+});
+
+for (const step of ['runs', 'jobs', 'pending_deployments']) {
+  test(`the 15-second approval lookup deadline aborts a stalled ${step} read and resumes queue polling`, async () => {
+    const { sim } = approvalQueue();
+    const matches = (args: readonly string[]) =>
+      step === 'runs' ? isGroupLookup(args) : endpoint(args) === `repos/o/r/actions/runs/802/${step}`;
+    sim.override(matches, () => ({ status: 200, exitCode: 0, stdout: '', stderr: '', hang: true }));
+    const elapsed: number[] = [];
+    const r = await land(
+      sim,
+      ['o/r#7', '--method', 'rebase'],
+      {},
+      {
+        onCall: (req) => {
+          if (!matches(req.args)) return;
+          const start = sim.clock.monotonic();
+          req.signal.addEventListener('abort', () => elapsed.push(sim.clock.monotonic() - start), { once: true });
+        },
+      },
+    );
+    assert.equal(r.exitCode, EXIT.OK, r.stdout);
+    assert.equal(r.json.outcome, 'merged');
+    assert.ok(elapsed.length > 0);
+    for (const ms of elapsed) assert.equal(ms, 15_000);
+  });
+}
+
+test('a transient deployment error retries on the next lookup across a wall-clock correction', async () => {
+  const { sim, clock } = approvalQueue();
+  const wallTime = clock.now.bind(clock);
+  const attempts: number[] = [];
+  sim.override(
+    (args) => endpoint(args)?.endsWith('/802/pending_deployments') === true,
+    () => {
+      attempts.push(clock.monotonic());
+      if (attempts.length > 1) return;
+      clock.now = () => wallTime() - MIN;
+      return { status: 502, exitCode: 1, stderr: 'gh: Bad Gateway (HTTP 502)', stdout: '' };
+    },
+  );
+  const r = await land(sim, ['o/r#7', '--method', 'rebase']);
+  assert.equal(r.exitCode, EXIT.CI_AWAITING_APPROVAL, r.stdout);
+  assert.deepEqual(
+    attempts,
+    mergeGroupLookups(sim).map((c) => c.at),
+  );
+  assert.equal(attempts.length, 2);
 });
 
 test('a failed merge-group run lookup leaves the queue wait running', async () => {

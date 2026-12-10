@@ -107,6 +107,7 @@ export interface CiSummaryOptions {
 export interface CiSummaryResult {
   summary: CiSummary;
   facts: CiFacts;
+  requiredContexts: string[];
 }
 
 const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
@@ -167,7 +168,13 @@ async function requiredSources(
  * of CI time. When that holds, every baseline check is reported or absent, so the baseline is not read
  * (the quiet read); otherwise it is read through the shared `baseline:v3:` cache.
  */
-async function expectedSet(o: CiSummaryOptions, graceOver: boolean): Promise<ExpectedCheck[]> {
+async function expectedSet(
+  o: CiSummaryOptions,
+  graceOver: boolean,
+  required: string[],
+  cache: JsonCache,
+  baseHeadSha?: string | null,
+): Promise<ExpectedCheck[]> {
   const checks = o.ci.checks;
   const entries = o.config.expected ?? [];
   const unreported = entries.some(
@@ -178,10 +185,8 @@ async function expectedSet(o: CiSummaryOptions, graceOver: boolean): Promise<Exp
         fetchChangedFiles({ gh: o.gh, repo: o.repo, number: o.number }),
       )
     : null;
-  const cache = await repoCache({ artifacts: o.artifacts, repo: o.repo, clock: o.clock, ns: PR_CI_CACHE_NS });
-  const req = await requiredSources(o, cache);
   const input = {
-    required: requiredChecks(req.sources, checks),
+    required,
     config: configExpected(entries, changedFiles),
     ignore: o.config.ignore,
   };
@@ -198,23 +203,12 @@ async function expectedSet(o: CiSummaryOptions, graceOver: boolean): Promise<Exp
       headSha: o.ci.headSha,
       previousHeads: previousHeadCandidates(commits, o.ci.headSha),
       number: o.number,
-      ...(req.baseHeadSha !== undefined ? { baseHeadSha: req.baseHeadSha } : {}),
+      ...(baseHeadSha !== undefined ? { baseHeadSha } : {}),
       cache,
     });
   });
   const defs = buildExpectedSet({ ...input, baseline });
   return expectedState(withoutIgnoredBaselines(defs, o.ci.ignored), checks, o.agedOut ?? []);
-}
-
-/**
- * A caller's bound definitions plus the required contexts read now (cached as pr status reads them). It
- * only ever adds: a set bound from a partial or old required read cannot drop a required check at the
- * merge gate or at pr land's final merge.
- */
-async function withFreshRequired(o: CiSummaryOptions, defs: readonly ExpectedDef[]): Promise<ExpectedDef[]> {
-  const cache = await repoCache({ artifacts: o.artifacts, repo: o.repo, clock: o.clock, ns: PR_CI_CACHE_NS });
-  const required = requiredChecks((await requiredSources(o, cache)).sources, o.ci.checks);
-  return addRequired(defs, required, o.config.ignore);
 }
 
 /**
@@ -363,23 +357,28 @@ async function ciFacts(o: CiSummaryOptions, summary: CiSummary): Promise<CiFacts
 /** The full CiSummary and the policy's CiFacts for a PR snapshot's CI part. */
 export async function buildCiSummary(o: CiSummaryOptions): Promise<CiSummaryResult> {
   const s = o.ci;
+  const boundRequired = (o.expectedDefs ?? []).filter((def) => def.source === 'required').map((def) => def.name);
   if (!s.forHeadSha) {
     return {
       summary: snapshotSummary(s, { next: [`ghx ci wait ${o.ref}`] }),
       facts: { workflowsTotal: null, keyStepsSkipped: null },
+      requiredContexts: boundRequired,
     };
   }
   const pending = s.checks.filter((c) => c.bucket === 'pending');
   const at = settledAt(s.checks);
   const graceOver = at !== null && o.clock.now() - at >= EXPECT_GRACE_MS;
+  const cache = await repoCache({ artifacts: o.artifacts, repo: o.repo, clock: o.clock, ns: PR_CI_CACHE_NS });
+  const req = await requiredSources(o, cache);
+  const required = requiredChecks(req.sources, s.checks);
   const expected = o.expectedDefs
     ? boundExpected(
-        await withFreshRequired(o, withoutIgnoredBaselines(o.expectedDefs, s.ignored)),
+        addRequired(withoutIgnoredBaselines(o.expectedDefs, s.ignored), required, o.config.ignore),
         s.checks,
         o.agedOut,
         graceOver,
       )
-    : await expectedSet(o, graceOver);
+    : await expectedSet(o, graceOver, required, cache, req.baseHeadSha);
   const summary = snapshotSummary(s, { expected, eta: pending.length > 0 ? await etaOf(o, pending) : null });
   const red = s.checks.filter(isRed);
   if (o.compareMain !== false && red.length > 0) {
@@ -391,5 +390,9 @@ export async function buildCiSummary(o: CiSummaryOptions): Promise<CiSummaryResu
   }
   if (summary.state === 'red') summary.next.push(`ghx ci why ${o.ref}`);
   else if (summary.state !== 'green') summary.next.push(`ghx ci wait ${o.ref}`);
-  return { summary, facts: await ciFacts(o, summary) };
+  return {
+    summary,
+    facts: await ciFacts(o, summary),
+    requiredContexts: [...new Set([...required, ...boundRequired])],
+  };
 }

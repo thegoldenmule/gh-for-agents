@@ -16,19 +16,24 @@
 //   details.runIds and the hint names ghx ci why run:<id> -R <repo>. Best effort: beforeCommit is read
 //   once, after the drop (never in the poll); no commit, no run, a failed lookup or an interrupt during it
 //   leaves runIds out, and the error is MERGE_QUEUE_DROPPED (exit 9) all the same.
+// - The poll assumes MergeQueueEntry.headCommit, present since the queue shipped. An older GHES schema
+//   without that field would reject the poll query.
 // Field, enum and mutation names were read from the live schema (GraphQL introspection), not from memory.
 import { z } from 'zod';
 import { type ApprovalCache, isBlocking, resolveApprovals, waitingGroups } from '../../ci/approvals.ts';
-import { listRunsForSha } from '../../ci/github.ts';
+import { checkRunBucket, type IgnoreRule, ignoreRuleFor } from '../../ci/checks.ts';
+import { type ActionsRun, listRunJobs, listRunsForSha } from '../../ci/github.ts';
+import { jobCheck } from '../../ci/subject.ts';
+import { isRed } from '../../ci/summary.ts';
 import type { Context } from '../../core/command.ts';
 import { rethrowControlFlow } from '../../core/control-flow.ts';
 import { GhxError } from '../../core/errors.ts';
 import { createDeadline, isAbort } from '../../core/signals.ts';
-import { GhFailure } from '../../gh/index.ts';
+import { type Gh, GhFailure } from '../../gh/index.ts';
 import { type RepoRef, repoSlug } from '../../gh/types.ts';
 import { ENQUEUE_MUTATION } from '../../policy/merge.ts';
 import type { MergePlan } from '../../policy/schemas.ts';
-import type { PendingApproval } from '../../schemas/ci.ts';
+import type { Check, PendingApproval } from '../../schemas/ci.ts';
 import { RawQueueEntry } from '../snapshot/query.ts';
 import { headMovedError } from './plan.ts';
 import { blockedAtPut } from './put.ts';
@@ -37,6 +42,7 @@ import { blockedAtPut } from './put.ts';
 export const QUEUE_POLL_MS = 10_000;
 /** Minimum interval between approval lookups on the merge group. */
 export const QUEUE_APPROVAL_CHECK_MS = 60_000;
+const APPROVAL_LOOKUP_MS = 15_000;
 /** Reads in a row that must show an open PR out of the queue before it counts as dropped. */
 export const DROP_CONFIRM_READS = 2;
 /**
@@ -259,7 +265,7 @@ export async function enqueue(o: QueueTarget & { plan: MergePlan }): Promise<Enq
 
 export type QueueWait =
   | { kind: 'merged'; mergeCommit: string | null; mergedAt: string | null }
-  /** The PR is still queued. Approvals are set when a deployment gate ended the wait. */
+  /** Approvals are set when a deployment gate ended the wait. */
   | { kind: 'pending'; entry: QueueEntry | null; approvals?: PendingApproval[] };
 
 export interface QueueWaitOptions extends QueueTarget {
@@ -267,28 +273,58 @@ export interface QueueWaitOptions extends QueueTarget {
   returnAt: number;
   /** The entry as last seen (from the enqueue or the snapshot), for the first report. */
   entry: QueueEntry | null;
+  requiredContexts?: readonly string[];
+  ignore?: readonly IgnoreRule[];
   /** Called with each read that shows the PR in the queue. */
   onEntry?: (entry: QueueEntry) => void;
   approvals?: { stop: boolean; onFound: (approvals: PendingApproval[]) => void };
 }
 
-async function queueApprovals(o: QueueWaitOptions, headSha: string, cache: ApprovalCache) {
+async function waitingChecks(o: QueueWaitOptions, gh: Gh, run: ActionsRun): Promise<Check[]> {
+  const jobs = await listRunJobs({ gh, repo: o.repo, runId: run.id, filter: 'latest' }, { retry: 'none' });
+  const checks: Check[] = [];
+  for (const job of jobs) {
+    if (job.status !== 'waiting') continue;
+    const check = jobCheck(job, o.repo);
+    check.workflow = run.name ?? check.workflow;
+    if (ignoreRuleFor(check, o.ignore ?? [])) continue;
+    check.required = o.requiredContexts?.includes(job.name) ?? false;
+    check.startedAt = job.started_at ?? job.created_at ?? run.run_started_at ?? run.created_at;
+    checks.push(check);
+  }
+  return checks;
+}
+
+async function queueApprovals(o: QueueWaitOptions, headSha: string, cache: ApprovalCache, now: number) {
   const { clock, signal } = o.ctx;
-  const ms = Math.min(QUEUE_APPROVAL_CHECK_MS, o.returnAt - clock.monotonic());
+  const ms = Math.min(APPROVAL_LOOKUP_MS, o.returnAt - clock.monotonic());
   if (ms <= 0) return;
   const deadline = createDeadline(clock, ms, signal, 'Merge queue approval lookup');
   const gh = o.ctx.gh.withSignal?.(deadline.signal) ?? o.ctx.gh;
   try {
-    const runs = await listRunsForSha({ gh, repo: o.repo, headSha, event: 'merge_group' }, { retry: 'none' });
-    const waitingRuns = runs
-      .filter((r) => r.head_sha === headSha && r.event === 'merge_group' && r.status === 'waiting')
-      .map((r) => r.id);
-    // The queue sees only run status. A later job can wait on another environment in the same run.
+    const runs = await listRunsForSha(
+      { gh, repo: o.repo, headSha, event: 'merge_group', requireComplete: true },
+      { retry: 'none' },
+    );
+    const groupRuns = runs.filter((r) => r.head_sha === headSha && r.event === 'merge_group');
+    if (groupRuns.some((r) => r.conclusion && isRed({ bucket: checkRunBucket('completed', r.conclusion) }))) return;
+    const checks: Check[] = [];
+    for (const run of groupRuns) {
+      if (run.status !== 'waiting') continue;
+      try {
+        checks.push(...(await waitingChecks(o, gh, run)));
+      } catch (e) {
+        deadline.signal.throwIfAborted();
+        rethrowControlFlow(e);
+        if (e instanceof GhFailure && e.failure.code === 'GH_RATE_LIMITED') throw e;
+        // Other waiting runs can still identify a gate when this job list is unavailable.
+      }
+    }
     return await resolveApprovals({
       gh,
       repo: o.repo,
-      groups: waitingGroups([], { waitingRuns }),
-      now: clock.now(),
+      groups: waitingGroups(checks),
+      now,
       cache,
       refresh: true,
     });
@@ -299,6 +335,14 @@ async function queueApprovals(o: QueueWaitOptions, headSha: string, cache: Appro
   } finally {
     deadline.cancel();
   }
+}
+
+/** Keep current blocking gates first, followed by earlier gates and any accompanying timers. */
+function observedApprovals(current: PendingApproval[], previous: PendingApproval[]): PendingApproval[] {
+  const earlier = previous.filter(
+    (old) => isBlocking(old) && !current.some((a) => a.runId === old.runId && a.environment === old.environment),
+  );
+  return [...current.filter(isBlocking), ...earlier, ...current.filter((a) => !isBlocking(a))].slice(0, 5);
 }
 
 /** The timeline's last removal, when it is this entry's: not older than the entry it would have ended. */
@@ -376,27 +420,40 @@ function runsHint(o: QueueTarget, runs: readonly GroupRun[]): string {
   return `See why its merge group failed: ghx ci why run:${first.id} -R ${repoSlug(o.repo)}${others}. `;
 }
 
-async function droppedError(o: QueueWaitOptions, last: QueueEntry | null, read: QueueRead): Promise<GhxError> {
+async function droppedError(
+  o: QueueWaitOptions,
+  last: QueueEntry | null,
+  read: QueueRead,
+  gate?: PendingApproval,
+): Promise<GhxError> {
   const ev = removalOf(last, read);
   const why = ev?.reason ? `: ${ev.reason}` : '';
   const by = ev?.by ? ` by ${ev.by}` : '';
   const runs = await mergeGroupRuns(o, ev);
   const runIds = runs.map((r) => r.id);
   const run = runsHint(o, runs);
-  return new GhxError('MERGE_QUEUE_DROPPED', `${o.ref} was removed from the merge queue${by} without merging${why}.`, {
-    hint:
-      `${run}See what blocks it: ghx pr status ${o.ref} (the checks of its merge group failed, it conflicts ` +
-      `with the base, or someone removed it). Fix that, then queue it again: ghx pr land ${o.ref}.`,
-    details: {
-      ref: o.ref,
-      headSha: o.head,
-      reason: ev?.reason ?? null,
-      removedBy: ev?.by ?? null,
-      removedAt: ev?.at ?? null,
-      lastState: last?.state ?? null,
-      ...(runIds.length ? { runIds } : {}),
+  const approval = gate
+    ? ` Its merge group was waiting for approval of ${gate.environment ?? 'a deployment'} (${gate.url}).`
+    : '';
+  const timeout = gate ? "The queue's status-check timeout likely dropped the PR while waiting for approval. " : '';
+  return new GhxError(
+    'MERGE_QUEUE_DROPPED',
+    `${o.ref} was removed from the merge queue${by} without merging${why}.${approval}`,
+    {
+      hint:
+        `${timeout}${run}See what blocks it: ghx pr status ${o.ref} (the checks of its merge group failed, it conflicts ` +
+        `with the base, or someone removed it). Fix that, then queue it again: ghx pr land ${o.ref}.`,
+      details: {
+        ref: o.ref,
+        headSha: o.head,
+        reason: ev?.reason ?? null,
+        removedBy: ev?.by ?? null,
+        removedAt: ev?.at ?? null,
+        lastState: last?.state ?? null,
+        ...(runIds.length ? { runIds } : {}),
+      },
     },
-  });
+  );
 }
 
 /**
@@ -408,7 +465,11 @@ export async function waitForQueue(o: QueueWaitOptions): Promise<QueueWait> {
   let last = o.entry;
   let out = 0;
   let failures = 0;
+  // Use one monotonic timeline for the throttle and cache age, anchored to epoch time for waitingSec.
+  const epochOffset = clock.now() - clock.monotonic();
   let nextApprovalCheck = 0;
+  let seen: PendingApproval[] = [];
+  let warnedRequired: boolean | undefined;
   let approvalCache: ApprovalCache = {};
   for (;;) {
     let read: QueueRead | null = null;
@@ -451,21 +512,32 @@ export async function waitForQueue(o: QueueWaitOptions): Promise<QueueWait> {
           o.approvals &&
           clock.monotonic() >= nextApprovalCheck
         ) {
+          const found = await queueApprovals(o, read.headCommit, approvalCache, epochOffset + clock.monotonic());
           nextApprovalCheck = clock.monotonic() + QUEUE_APPROVAL_CHECK_MS;
-          const found = await queueApprovals(o, read.headCommit, approvalCache);
           if (found) {
             approvalCache = found.cache;
-            if (found.confirmed.some(isBlocking)) {
-              const approvals = found.confirmed.slice(0, 5);
-              o.approvals.onFound(approvals);
-              if (o.approvals.stop) return { kind: 'pending', entry: read.entry, approvals };
+            const gates = found.confirmed.filter(isBlocking);
+            if (gates.length) {
+              const required = gates.some((a) => a.required);
+              if (warnedRequired === undefined || (required && !warnedRequired)) {
+                warnedRequired = required;
+                o.ctx.warn({
+                  code: 'MERGE_QUEUE_APPROVAL',
+                  message: required
+                    ? `The merge queue will drop ${o.ref} if nobody approves before its status-check timeout.`
+                    : `A non-required job in the merge queue for ${o.ref} is waiting for deployment approval.`,
+                });
+              }
+              seen = observedApprovals(found.confirmed, seen);
+              o.approvals.onFound(seen);
+              if (o.approvals.stop) return { kind: 'pending', entry: read.entry, approvals: seen };
             }
           }
         }
       } else {
         const mergedEvent = removalOf(last, read)?.reason?.toLowerCase() === 'merged';
         if (++out >= (mergedEvent ? MERGED_EVENT_CONFIRM_READS : DROP_CONFIRM_READS))
-          throw await droppedError(o, last, read);
+          throw await droppedError(o, last, read, seen[0]);
       }
     }
     if (clock.monotonic() + QUEUE_POLL_MS > o.returnAt) return { kind: 'pending', entry: last };

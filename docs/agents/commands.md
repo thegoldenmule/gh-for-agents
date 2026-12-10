@@ -440,7 +440,7 @@ Flags:
 - `--override <string>` (repeatable): Overridable blocker codes the user accepted (CODE or CODE,CODE); needs --reason
 - `--reason <string>`: Why the override is allowed (who asked); one line, ≤200 chars
 - `--delete-branch`: Delete the same-repo head branch after merging (default: merge.deleteBranch); remote ref only. Not needed when the repo deletes head branches on merge: headBranch reports the state either way
-- `--through-approval` (default `false`): Keep waiting through deployment approvals (exit 16 by default). GitHub provides no job-to-environment mapping. Each pending environment lists the same considered waiting jobs for that run.
+- `--through-approval` (default `false`): Keep waiting through deployment approvals on both the PR head and the merge queue (exit 16 by default). Each environment lists the considered waiting jobs for its run.
 - `--foreground` (default `false`): Return pending (exit 15) after 9 min, under the Bash tool cap (a subagent); re-run the identical command
 
 Input: Flags and positionals only; --input file.json is also accepted.
