@@ -70,12 +70,14 @@ import {
   checkKey,
   type Decision,
   decide,
+  failureKey,
   initialState,
   type MachineConfig,
   type MachineEvent,
   markReported,
   observe,
   openPhase,
+  redOutcome,
   type UntilMode,
   WAIT_DEFAULTS,
 } from './machine.ts';
@@ -502,6 +504,15 @@ export async function* runWait(
 
   const notObserved = () => ({ state: 'pending' as const, phase: 'registering' as const, observed: false });
 
+  const nextContext = (r: Run, headSha: string, reason: string | null) => ({
+    prRef: prRef(r),
+    rerunRef: rerunRef(r),
+    conflictBase: conflicted(r)?.baseRef ?? null,
+    headSha,
+    identical: identical(),
+    gatedRedRef: reason === 'red-while-gated' ? targetArg(r.target, r.repo, headSha) : undefined,
+  });
+
   /** The result for one target in this process (terminal, or pending/interrupted for an unfinished one). */
   const summarise = (r: Run, outcome: Outcome, reason: string | null, d: Decision | null): TargetSummary => {
     const st = r.st as WaitState;
@@ -541,15 +552,10 @@ export async function* runWait(
       merge: null,
       next: nextFor({
         outcome,
-        prRef: prRef(r),
-        rerunRef: rerunRef(r),
-        conflictBase: conflicted(r)?.baseRef ?? null,
-        headSha: st.boundSha,
+        ...nextContext(r, st.boundSha, reason),
         settled: d?.settled ?? false,
         flaky: flaky.length > 0,
-        identical: identical(),
         workflowInvalid: invalidRunNext(rejected),
-        gatedRedRef: reason === 'red-while-gated' ? targetArg(r.target, r.repo, st.boundSha) : undefined,
       }),
     };
   };
@@ -1159,17 +1165,20 @@ export async function* runWait(
     if (
       o.throughApproval &&
       blocking &&
-      !checks.some(isRed) &&
       r.lease &&
-      (!d || d.outcome === 'stalled') &&
+      (!d || d.outcome === 'stalled' || d.reason === 'first-failure') &&
       (!res.pull || res.pull.headSha === st.boundSha)
     ) {
-      // Approval precedes a stall for the follower, even when this poll ends the leader's wait.
+      // Followers can stop on this observation even when this poll also ends the leader's wait.
+      const failing = checks.filter(isRed);
       st.liveApproval = {
         lease: r.lease.nonce,
         headRef: res.pull?.headRef ?? null,
         check: globs,
         includeRequired,
+        ...(failing.length
+          ? { red: { outcome: redOutcome(failing, diagnosis), failureKeys: failing.map(failureKey) } }
+          : {}),
         summary: summarise(r, 'pending', blockingReason(blocking), null),
       };
     }
@@ -1347,10 +1356,33 @@ export async function* runWait(
       const expected = o.expectHead ?? (r.defaultLooked ? null : await localHeadDefault(r, liveApproval.headRef));
       if (!expected || boundSha.startsWith(expected.toLowerCase())) {
         r.st = loaded.state;
+        const { red, summary } = liveApproval;
+        let outcome: Outcome = 'awaiting-approval';
+        let reason = summary.reason;
+        if (red?.outcome === 'red') {
+          const firstFailure = o.until === 'first-failure';
+          // finish() already marked a simultaneous first-failure terminal as reported for its leader.
+          const reportedByLeader = terminal?.summary.reason === 'first-failure' && savedAt >= follower.since;
+          if (
+            !firstFailure ||
+            reportedByLeader ||
+            red.failureKeys.some((key) => !loaded.state.machine.reported.includes(key))
+          ) {
+            outcome = 'red';
+            reason = firstFailure ? 'first-failure' : 'red-while-gated';
+            r.store.reportFailures(boundKey(r.target, sha), sha, red.failureKeys);
+          }
+        }
         r.summary = {
-          ...liveApproval.summary,
-          outcome: 'awaiting-approval',
-          next: [`${identical()} --through-approval`],
+          ...summary,
+          outcome,
+          reason,
+          next: nextFor({
+            ...nextContext(r, boundSha, reason),
+            outcome,
+            settled: false,
+            flaky: summary.rerunCandidates.length > 0,
+          }),
         };
       }
     }

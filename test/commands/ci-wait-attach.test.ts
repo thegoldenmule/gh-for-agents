@@ -290,6 +290,52 @@ for (const leaderThrough of [true, false]) {
     assert.equal(first.json.results[0].reason, leaderThrough ? 'settled' : 'red-while-gated');
     const r = await follower.p;
     assert.equal(r.exitCode, EXIT.CI_RED, r.stdout);
-    assert.equal(r.json.results[0].reason, 'settled');
+    assert.equal(r.json.results[0].reason, leaderThrough ? 'red-while-gated' : 'settled');
+    if (leaderThrough) assert.deepEqual(r.json.results[0].next, ['ghx ci why o/r#7']);
+  });
+}
+
+for (const shared of [false, true]) {
+  test(`a first-failure follower handles a ${shared ? 'shared' : 'new'} failure while the leader waits through approval`, async () => {
+    const { clock, sim, a, b } = world();
+    const failed: SimJob = {
+      ...b,
+      status: 'completed',
+      conclusion: 'failure',
+      completedAt: 2 * MIN,
+      tests: ['src/a.test.ts > adds'],
+    };
+    if (shared)
+      sim.o.mainRuns = [
+        { id: 950, jobs: [{ ...failed, id: 9501, runId: 950, startedAt: -60 * MIN, completedAt: -50 * MIN }] },
+      ];
+    sim.at(2 * MIN, (s) => ({
+      ...s,
+      checks: { [H]: [{ ...a, status: 'waiting' }, failed] },
+      deployments: { 600: [reviewerDeployment] },
+    }));
+    const shutdown = createShutdown();
+    const leader = startWait(sim, ['o/r#7', '--until', 'settled', '--through-approval'], { shutdown });
+    await clock.advance(10_000);
+    const args = ['o/r#7', '--foreground'];
+    const follower = startWait(sim, args, { artifacts: leader.artifacts });
+    await clock.runUntil(follower.isDone, { stepMs: 5_000, maxMs: 12 * MIN });
+    const r = await follower.p;
+    assert.equal(r.exitCode, shared ? EXIT.CI_AWAITING_APPROVAL : EXIT.CI_RED, r.stdout);
+    const result = r.json.results[0];
+    assert.equal(result.reason, shared ? 'deployment-approval' : 'first-failure');
+    assert.equal(result.ci.failing[0].name, 'e2e');
+    assert.deepEqual(result.next, [
+      shared ? 'ghx ci wait o/r#7 --foreground --through-approval' : 'ghx ci wait o/r#7 --foreground',
+    ]);
+    assert.ok(codes(r).includes('WAIT_ATTACHED'));
+    assert.equal(leader.isDone(), false);
+    if (!shared) {
+      const again = await wait(sim, args, { artifacts: leader.artifacts });
+      assert.equal(again.exitCode, EXIT.CI_AWAITING_APPROVAL, again.stdout);
+    }
+    shutdown.trigger('SIGTERM');
+    await clock.runUntil(leader.isDone, { stepMs: 1_000, maxMs: MIN });
+    assert.equal((await leader.p).exitCode, EXIT.SIGTERM);
   });
 }

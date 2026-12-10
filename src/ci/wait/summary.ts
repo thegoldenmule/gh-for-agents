@@ -103,7 +103,7 @@ export function nextFor(n: NextInput): string[] {
     case 'red':
       // Neither a re-wait nor a rerun changes a rejected workflow file.
       if (n.workflowInvalid && n.workflowInvalid.length > 0) return [...n.workflowInvalid];
-      if (n.gatedRedRef) return [`ghx ci why ${n.gatedRedRef}`];
+      if (n.gatedRedRef) return [...rerunFlaky, `ghx ci why ${n.gatedRedRef}`];
       // An early red: the identical command continues to the next failure or to settle.
       return [...rerunFlaky, ...(n.settled ? [] : [n.identical])];
     case 'stalled':

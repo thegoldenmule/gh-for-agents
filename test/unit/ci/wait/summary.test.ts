@@ -27,6 +27,21 @@ test('awaiting-approval next keeps the wait flags and offers a through-approval 
   );
 });
 
+test('red-while-gated offers a flaky rerun before the diagnosis command', () => {
+  assert.deepEqual(
+    nextFor({
+      outcome: 'red',
+      prRef: 'o/r#7',
+      headSha: 'a'.repeat(40),
+      settled: false,
+      flaky: true,
+      identical: 'ghx ci wait o/r#7 --until settled',
+      gatedRedRef: 'o/r#7',
+    }),
+    ['ghx ci rerun o/r#7 --flaky', 'ghx ci why o/r#7'],
+  );
+});
+
 test('every compaction level validates and keeps deployment details and a usable run link', () => {
   const a = {
     environment: 'prod',

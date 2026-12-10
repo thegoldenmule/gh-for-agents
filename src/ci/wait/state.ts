@@ -102,6 +102,8 @@ export const WaitStateSchema = z.object({
       headRef: z.string().nullable(),
       check: z.array(z.string()),
       includeRequired: z.boolean(),
+      // Older observations were only published when there were no failures.
+      red: z.object({ outcome: z.enum(['red', 'red-shared']), failureKeys: z.array(z.string()) }).optional(),
       summary: TargetSummary,
     })
     .optional(),
@@ -179,6 +181,8 @@ export interface WaitStore {
    * at this binding (an unpinned branch target, whose state lives under its pinned key).
    */
   save(key: string, state: WaitState, alsoIndex?: string): void;
+  /** Record failures returned by a follower without overwriting the leader's latest observation. */
+  reportFailures(key: string, boundSha: string, failureKeys: string[]): void;
   /** Run `fn` holding the target's lock (load and save take it themselves). */
   withLock<T>(key: string, fn: () => T): T;
   /**
@@ -394,6 +398,17 @@ export async function createWaitStore(o: {
     withLock,
     load(key, boundSha) {
       return withLock(key, () => loadUnlocked(key, boundSha));
+    },
+    reportFailures(key, boundSha, failureKeys) {
+      withLock(key, () => {
+        const loaded = loadUnlocked(key, boundSha);
+        if (loaded.kind !== 'hit') return;
+        const state = loaded.state;
+        const reported = new Set([...state.machine.reported, ...failureKeys]);
+        if (reported.size === state.machine.reported.length) return;
+        state.machine.reported = [...reported];
+        writeAtomic(statePath(key, boundSha), state);
+      });
     },
     save(key, state, alsoIndex) {
       const index = { v: 1, boundSha: state.boundSha, savedAt: state.savedAt };

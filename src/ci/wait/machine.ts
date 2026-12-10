@@ -277,11 +277,13 @@ export function redOutcome(
  * The terminal outcome for this tick, or null to keep waiting. Order:
  * 0. a run GitHub rejected before any job ran (invalid-runs.ts): red at once, in every mode and on every
  *    re-run, since only a fixed workflow file can change it;
- * 1. first-failure: a red check not yet reported ends the wait early;
- * 2. settled (all complete, expected checks reported or aged out): green, red-shared or red;
- * 3. a blocking deployment approval unless waiting through it;
- * 4. a stall (from stall.ts): stalled;
- * 5. nothing reported within the grace: no-checks (never green, never stalled).
+ * 1. Before settlement, first-failure reports a new red once. A blocking approval takes precedence
+ *    over a shared red unless the caller waits through approval.
+ * 2. In settled and mergeable modes, an unshared red alongside a blocking approval returns
+ *    red-while-gated unless the caller waits through approval.
+ * 3. Once all checks settle and expected checks have reported or aged out, return green, red-shared or red.
+ * 4. Return a blocking approval unless waiting through it. This includes a previously reported first failure.
+ * 5. Return a stall, or no-checks when the registration grace expires with no checks and no open run.
  */
 export function decide(
   state: MachineState,
@@ -304,7 +306,7 @@ export function decide(
   const settled = phase === 'settled';
   const blocking = o.approvals?.find(isBlocking);
   const outcome = red.length ? redOutcome(red, o.diagnosis) : 'green';
-  if (o.cfg.until === 'first-failure' && !settled && (!blocking || outcome === 'red')) {
+  if (o.cfg.until === 'first-failure' && !settled && (!blocking || outcome === 'red' || o.cfg.throughApproval)) {
     const reported = new Set(state.reported);
     if (red.some((c) => !reported.has(failureKey(c)))) {
       return { outcome, reason: 'first-failure', settled: false, ...none, failing: red };

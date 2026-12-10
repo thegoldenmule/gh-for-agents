@@ -157,6 +157,7 @@ const TRANSIENT_RETRY_MS = 60_000;
 export async function resolveApprovals(o: Observation & { gh: Gh; cache: ApprovalCache }) {
   const cache: ApprovalCache = {};
   const changed = new Set<number>();
+  const stale = new Set<number>();
   const errors = new Map<number, string>();
   for (const [runId, checks] of o.groups) {
     const ids = checks.flatMap((c) => (c.jobId === null ? [] : [c.jobId])).sort((a, b) => a - b);
@@ -167,6 +168,7 @@ export async function resolveApprovals(o: Observation & { gh: Gh; cache: Approva
       continue;
     }
     const same = old && ids.length === old.waitingJobs.length && ids.every((id, i) => id === old.waitingJobs[i]);
+    if (old && !same) stale.add(runId);
     const refresh =
       old &&
       (!old.rows?.length || old.rows.some((row) => gate(row) === 'unknown')) &&
@@ -182,7 +184,6 @@ export async function resolveApprovals(o: Observation & { gh: Gh; cache: Approva
     const result = await fetchPendingDeployments({ gh: o.gh, repo: o.repo, runId });
     let transient: NonNullable<typeof old>['transient'];
     if (!result.ok) {
-      errors.set(runId, result.reason);
       if (!result.unavailable) {
         transient = { since: old?.transient?.since ?? o.now, failures: (old?.transient?.failures ?? 0) + 1 };
         if (transient.failures < 3 && o.now - transient.since < APPROVAL_REFRESH_MS) {
@@ -196,7 +197,9 @@ export async function resolveApprovals(o: Observation & { gh: Gh; cache: Approva
           continue;
         }
       }
+      errors.set(runId, result.reason);
     }
+    stale.delete(runId);
     const rows = result.ok ? result.rows : null;
     const empty = rows === null || (checks.length > 0 && rows.length === 0);
     cache[runId] = {
@@ -212,7 +215,9 @@ export async function resolveApprovals(o: Observation & { gh: Gh; cache: Approva
   }
   const approvals = toApprovals({ ...o, deployments: cache });
   const confirmed = approvals.filter(
-    (a) => a.gate !== 'unknown' || cache[a.runId]?.rows?.length || (cache[a.runId]?.emptyReads ?? 0) >= 2,
+    (a) =>
+      !stale.has(a.runId) &&
+      (a.gate !== 'unknown' || cache[a.runId]?.rows?.length || (cache[a.runId]?.emptyReads ?? 0) >= 2),
   );
   // A transient failure leaves a run-only signal unresolved. A successful empty list clears it.
   const open = [...o.groups].some(([id, checks]) => checks.length > 0 || cache[id]?.rows?.length !== 0);

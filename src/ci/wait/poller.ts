@@ -619,25 +619,24 @@ export function createPoller(o: PollerOptions): Poller {
           if (r.status !== 'waiting' || (r.check_suite_id != null && outside(r.check_suite_id))) return false;
           const ignore = o.ignore ?? [];
           const workflow = r.name ?? null;
-          if (
-            workflow &&
-            ignore.some(
-              (rule) =>
-                typeof rule !== 'string' &&
-                /^\*+$/.test(rule.name) &&
-                rule.workflow !== undefined &&
-                globOrEqual(workflow, rule.workflow),
-            )
-          )
-            return false;
           const visible = runs.filter(
             (j) =>
               j.check_suite &&
               (j.check_suite.id === r.check_suite_id || st.suites[j.check_suite.id]?.databaseId === r.id),
           );
-          return (
-            !visible.some((j) => j.status === 'waiting') &&
-            !(visible.length > 0 && visible.every((j) => ignoreRuleFor({ name: j.name, workflow }, ignore)))
+          if (visible.length > 0) {
+            return (
+              !visible.some((j) => j.status === 'waiting') &&
+              visible.some((j) => !ignoreRuleFor({ name: j.name, workflow }, ignore))
+            );
+          }
+          return !ignore.some(
+            (rule) =>
+              typeof rule !== 'string' &&
+              /^\*+$/.test(rule.name) &&
+              rule.workflow !== undefined &&
+              workflow !== null &&
+              globOrEqual(workflow, rule.workflow),
           );
         })
         .map((r) => r.id),
