@@ -198,3 +198,26 @@ test('through-approval follower takes over from a leader that returns on approva
   assert.equal(r.exitCode, EXIT.OK, r.stdout);
   assert.equal(sim.callsTo(/pending_deployments$/).length, 1);
 });
+
+test('a follower returns a confirmed approval while its through-approval leader keeps polling', async () => {
+  const { clock, sim, a, b } = world();
+  sim.at(2 * MIN, (s) => ({
+    ...s,
+    checks: { [H]: [{ ...a, status: 'waiting' }, b] },
+    deployments: { 600: [reviewerDeployment] },
+  }));
+  greenAt(sim, a, b, 15 * MIN);
+  const leader = startWait(sim, ['o/r#7', '--through-approval']);
+  await clock.advance(10_000);
+  const follower = startWait(sim, ['o/r#7', '--foreground'], { artifacts: leader.artifacts });
+  await clock.runUntil(follower.isDone, { stepMs: 5_000, maxMs: 12 * MIN });
+  const r = await follower.p;
+  assert.equal(r.exitCode, EXIT.CI_AWAITING_APPROVAL, r.stdout);
+  assert.equal(r.json.results[0].approvals[0].environment, 'production');
+  assert.equal(leader.isDone(), false);
+  assert.ok(codes(r).includes('WAIT_ATTACHED'));
+  assert.deepEqual(r.json.results[0].next, ['ghx ci wait o/r#7 --foreground --through-approval']);
+  assert.equal(sim.callsTo(/pending_deployments$/).length, 1);
+  await clock.runUntil(leader.isDone, { stepMs: 5_000, maxMs: 20 * MIN });
+  assert.equal((await leader.p).exitCode, EXIT.OK);
+});

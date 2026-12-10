@@ -95,6 +95,16 @@ export const WaitStateSchema = z.object({
   gateSettledSince: z.number().nullable().optional(),
   machine: MachineStateSchema,
   approvals: ApprovalCache.optional(),
+  /** Current observation for followers that stop on approval. Valid only under the observing lease. */
+  liveApproval: z
+    .object({
+      lease: z.string(),
+      headRef: z.string().nullable(),
+      check: z.array(z.string()),
+      includeRequired: z.boolean(),
+      summary: TargetSummary,
+    })
+    .optional(),
   poller: z.object({
     etags: z.record(z.string(), z.object({ etag: z.string(), body: z.unknown() })),
     suites: z.record(z.string(), WorkflowRunNode.nullable()),
@@ -179,12 +189,14 @@ export interface WaitStore {
 }
 
 export interface LeaseHolder {
+  nonce: string;
   pid: number;
   at: number;
   until: number;
 }
 
 export interface Lease {
+  readonly nonce: string;
   /** Promise the next refresh by `until`; false when the lease was lost (broken as stale by another wait). */
   refresh(until: number): boolean;
   /** Give it up (only while it is still this one). Idempotent. */
@@ -343,7 +355,7 @@ export async function createWaitStore(o: {
       const h = leaseHolder(path);
       if (h === undefined) continue;
       const reason = h === null ? 'unreadable' : !alive(h.pid) ? 'gone' : o.clock.now() > h.until ? 'old' : null;
-      if (reason === null && h !== null) return { holder: { pid: h.pid, at: h.at, until: h.until } };
+      if (reason === null && h !== null) return { holder: h };
       o.onStale?.({ pid: h?.pid ?? null, reason: reason ?? 'unreadable', lease: true });
       // Remove it only while it is still the stale one (another wait may have broken and retaken it).
       const again = leaseHolder(path);
@@ -355,6 +367,7 @@ export async function createWaitStore(o: {
     let held = true;
     const mine = () => held && leaseHolder(path)?.nonce === nonce;
     return {
+      nonce,
       refresh(until) {
         if (!mine()) {
           held = false;

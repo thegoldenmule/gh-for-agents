@@ -17,6 +17,7 @@ import {
   endpoint,
   GitHubSim,
   type ProcResultLike,
+  reviewerDeployment,
   type SimJob,
   sha,
   startWait,
@@ -308,4 +309,28 @@ test('#12: a land outside a checkout of the repo (no default to look for) adopts
     'adopted: it never polled the checks itself',
   );
   assert.equal(puts(sim), 1);
+});
+
+test('a land follower reports a live deployment gate for its pushed head', async () => {
+  const w = world({ flipAt: 0 });
+  w.sim.at(0, (s) => ({
+    ...s,
+    checks: { [PUSHED]: [{ id: 22, runId: 601, name: 'deploy', status: 'waiting' }] },
+    deployments: { 601: [reviewerDeployment] },
+  }));
+  const leader = startWait(w.sim, ['o/r#7', '--through-approval']);
+  await w.clock.advance(5_000);
+  const follower = startLand(w, ['7', '-R', 'o/r', '--dry-run'], {
+    artifacts: leader.artifacts,
+    git: pushedCheckout(),
+  });
+  await drive(w.sim, follower.isDone, { stepMs: 5_000, maxMs: 5 * MIN });
+  const r = await follower.p;
+  assert.equal(r.exitCode, EXIT.CI_AWAITING_APPROVAL, r.stdout);
+  assert.equal(r.json.wait.approvals[0].environment, 'production');
+  assert.deepEqual(r.json.next, ['ghx pr land 7 --through-approval -R o/r --dry-run']);
+  assert.equal(leader.isDone(), false);
+  await drive(w.sim, leader.isDone, { stepMs: 5_000, maxMs: 5 * MIN });
+  assert.equal((await leader.p).exitCode, EXIT.OK);
+  assert.equal(puts(w.sim), 0);
 });

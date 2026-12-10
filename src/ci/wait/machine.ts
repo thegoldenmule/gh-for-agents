@@ -15,7 +15,7 @@ import type {
   PendingApproval,
   StalledCheck,
 } from '../../schemas/ci.ts';
-import { isBlocking } from '../approvals.ts';
+import { blockingReason, isBlocking } from '../approvals.ts';
 import { isInvalidRunCheck, WORKFLOW_INVALID_REASON } from '../invalid-runs.ts';
 import { countChecks, isRed } from '../summary.ts';
 import type { Eta } from './eta.ts';
@@ -319,7 +319,7 @@ export function decide(
   if (blocking && !o.cfg.throughApproval) {
     return {
       outcome: 'awaiting-approval',
-      reason: blocking.gate === 'reviewers' ? 'deployment-approval' : 'deployment-protection',
+      reason: blockingReason(blocking),
       settled: false,
       ...none,
       failing: red,

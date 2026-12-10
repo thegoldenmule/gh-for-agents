@@ -92,6 +92,9 @@ function gate(row: Row | null): PendingApproval['gate'] {
 
 export const isBlocking = (a: PendingApproval): boolean => a.gate !== 'wait-timer';
 
+export const blockingReason = (a: PendingApproval) =>
+  a.gate === 'reviewers' ? 'deployment-approval' : 'deployment-protection';
+
 interface Observation {
   repo: RepoRef;
   groups: ReadonlyMap<number, Check[]>;
