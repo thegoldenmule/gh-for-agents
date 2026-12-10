@@ -203,7 +203,7 @@ export async function readSummaryApprovals(
 const APPROVAL_REFRESH_MS = 5 * 60_000;
 const TRANSIENT_RETRY_MS = 60_000;
 
-export async function resolveApprovals(o: Observation & { gh: Gh; cache: ApprovalCache }) {
+export async function resolveApprovals(o: Observation & { gh: Gh; cache: ApprovalCache; refresh?: boolean }) {
   const cache: ApprovalCache = {};
   const changed = new Set<number>();
   const stale = new Set<number>();
@@ -226,7 +226,7 @@ export async function resolveApprovals(o: Observation & { gh: Gh; cache: Approva
       cache[runId] = old;
       continue;
     }
-    if (same && old.emptyReads !== 1 && !refresh && (!old.transient || old.emptyReads >= 2)) {
+    if (same && old.emptyReads !== 1 && !refresh && !o.refresh && (!old.transient || old.emptyReads >= 2)) {
       cache[runId] = old;
       continue;
     }

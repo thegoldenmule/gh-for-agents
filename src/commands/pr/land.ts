@@ -11,7 +11,7 @@ import { z } from 'zod';
 import { runWait, type SettleHook, selfReturnAt } from '../../ci/wait/driver.ts';
 import type { ExpectedDef } from '../../ci/wait/expected.ts';
 import { createMergeGate } from '../../ci/wait/mergeable.ts';
-import { compactTarget, fitDocument, shellArg } from '../../ci/wait/summary.ts';
+import { compactApprovals, compactTarget, fitDocument, shellArg } from '../../ci/wait/summary.ts';
 import { parseWaitTarget } from '../../ci/wait/targets.ts';
 import { MergeMethod } from '../../config/sections/_shared.ts';
 import { defineStreamCommand, type StreamContext } from '../../core/command.ts';
@@ -23,7 +23,7 @@ import { MergePlan } from '../../policy/schemas.ts';
 import { planMerge } from '../../pr/merge/plan.ts';
 import { waitForQueue } from '../../pr/merge/queue.ts';
 import { PrMergeOutput } from '../../pr/merge/schema.ts';
-import { TargetSummary, ThroughApproval, WaitEvent } from '../../schemas/ci.ts';
+import { type PendingApproval, TargetSummary, ThroughApproval, WaitEvent } from '../../schemas/ci.ts';
 import { Sha, ShaInput } from '../../schemas/common.ts';
 import { mergePr } from './merge.ts';
 
@@ -47,7 +47,9 @@ const Input = z.strictObject({
       'Delete the same-repo head branch after merging (default: merge.deleteBranch); remote ref only. ' +
         'Not needed when the repo deletes head branches on merge: headBranch reports the state either way',
     ),
-  throughApproval: ThroughApproval,
+  throughApproval: ThroughApproval.describe(
+    'Keep waiting through deployment approvals on both the PR head and the merge queue (exit 16 by default). Each environment lists the considered waiting jobs for its run.',
+  ),
   foreground: z
     .boolean()
     .default(false)
@@ -81,7 +83,7 @@ export const LandSummary = z.object({
       'merged (directly, or by the merge queue: merge.queue is set); already-merged (at the evaluated head); ' +
         'would-merge (--dry-run); would-queue (--dry-run: it would be added to the merge queue); not-merged ' +
         '(see reason, wait, error); queue-dropped (the merge queue removed it without merging: see error); ' +
-        'awaiting-approval (exit 16: a PR-head deployment is gated, see wait.approvals); ' +
+        'awaiting-approval (exit 16: see wait.approvals for a PR-head deployment or approvals for a merge-group deployment); ' +
         'pending (exit 15: re-run the identical command; reason in-merge-queue once it is queued); interrupted',
     ),
   exitCode: z.number().int(),
@@ -89,10 +91,11 @@ export const LandSummary = z.object({
     .string()
     .nullable()
     .describe(
-      "Why it did not merge: the wait's reason (red-while-gated, settled, merge-blocked, …), in-merge-queue, or the merge error code",
+      "Why it did not merge: the wait's reason (red-while-gated, settled, merge-blocked, …), in-merge-queue, merge-queue-approval, or the merge error code",
     ),
   headSha: Sha.nullable().describe('The head the wait judged and the merge was pinned to'),
   wait: TargetSummary.nullable().describe('The ci wait --until mergeable result: CI, diagnosis, merge gate'),
+  approvals: TargetSummary.shape.approvals.describe('Deployment approvals observed while waiting for the merge queue'),
   merge: PrMergeOutput.nullable().describe(
     'The pr merge result, once merged; while pending in the merge queue, queued: true with the queue entry',
   ),
@@ -143,7 +146,14 @@ function waitNext(t: TargetSummary, again: string): string[] {
   return [...new Set(out)];
 }
 
-async function merge(i: Flags, t: TargetSummary, ctx: StreamContext, expected: Judged | null, returnAt: number) {
+async function merge(
+  i: Flags,
+  t: TargetSummary,
+  ctx: StreamContext,
+  expected: Judged | null,
+  returnAt: number,
+  onFound: (approvals: PendingApproval[]) => void,
+) {
   const flags = {
     pr: t.target,
     expectHead: t.headSha ?? undefined,
@@ -163,7 +173,7 @@ async function merge(i: Flags, t: TargetSummary, ctx: StreamContext, expected: J
       ...flags,
       deleteBranch: i.deleteBranch,
       // Queued is not landed: wait for the merge queue too, until this call's self-return.
-      awaitQueue: (q) => waitForQueue({ ...q, returnAt }),
+      awaitQueue: (q) => waitForQueue({ ...q, returnAt, approvals: { stop: !i.throughApproval, onFound } }),
     },
     ctx,
   );
@@ -184,7 +194,8 @@ export default defineStreamCommand({
     '(error: MERGE_BLOCKED exit 9 or 6, HEAD_MOVED 9). Where the base branch has a merge queue, the PR is ' +
     'added to the queue pinned to that head, and land waits until the queue has merged it (outcome merged, ' +
     'merge.queue set) or removed it (outcome queue-dropped, error MERGE_QUEUE_DROPPED, exit 9); --method ' +
-    "must name the queue's method. Run it like ci wait: in the background on the main thread; in a " +
+    "must name the queue's method. A deployment approval on the merge group returns exit 16 with merge.queued " +
+    'and top-level approvals. Use --through-approval to keep waiting. Run it like ci wait: in the background on the main thread; in a ' +
     'subagent in the foreground with --foreground (the ghx hook arranges both), re-running the identical ' +
     'command on exit 15 (it resumes the queue wait too). --dry-run waits, then plans the merge (or the ' +
     'enqueue: outcome would-queue) without sending it.',
@@ -208,6 +219,10 @@ export default defineStreamCommand({
     'wait.approvals.url',
     'wait.approvals.currentUserCanApprove',
     'wait.approvals.waitingSec',
+    'approvals.environment',
+    'approvals.url',
+    'approvals.currentUserCanApprove',
+    'approvals.waitingSec',
     'wait.diagnosis.jobs.job',
     'wait.diagnosis.jobs.firstError',
     'wait.merge.blockers',
@@ -275,6 +290,7 @@ export default defineStreamCommand({
       error: null,
     };
     let doc: Omit<LandSummary, 'wait'>;
+    let approvals: PendingApproval[] | undefined;
     if (t.outcome === 'pending' || t.outcome === 'interrupted') {
       doc = { ...base, outcome: t.outcome, exitCode: waited.exitCode, reason: t.reason, next: [again] };
     } else if (t.outcome === 'awaiting-approval') {
@@ -297,7 +313,9 @@ export default defineStreamCommand({
       doc = { ...base, outcome: 'not-merged', exitCode: waited.exitCode, reason: t.reason, next };
     } else {
       try {
-        const m = await merge(input, t, ctx, judged, returnAt);
+        const m = await merge(input, t, ctx, judged, returnAt, (seen) => {
+          approvals = seen;
+        });
         if (m.kind === 'dry') {
           const already = m.decision === 'already-merged';
           const queue = m.decision === 'enqueue' || m.decision === 'queued';
@@ -308,6 +326,15 @@ export default defineStreamCommand({
             reason: m.decision === 'queued' ? 'already-queued' : null,
             plan: m.plan,
             next: already ? [] : [landCommand(input, { repo })],
+          };
+        } else if (m.out.queued && approvals && !input.throughApproval) {
+          doc = {
+            ...base,
+            outcome: 'awaiting-approval',
+            exitCode: Exit.CI_AWAITING_APPROVAL,
+            reason: 'merge-queue-approval',
+            merge: m.out,
+            next: [landCommand({ ...input, throughApproval: true }, globals)],
           };
         } else if (m.out.queued) {
           // The self-return came while the PR is in the merge queue: the identical command resumes the wait.
@@ -358,6 +385,14 @@ export default defineStreamCommand({
       }
     }
     // One document within 16 KB: the wait's detail is cut first (its full form is in diagnosisPath).
-    return fitDocument((lvl) => ({ ...doc, wait: compactTarget(t, lvl) }), DEFAULT_MAX_BYTES - 3_072, ctx.project).doc;
+    return fitDocument(
+      (lvl) => ({
+        ...doc,
+        ...(approvals ? { approvals: compactApprovals(approvals, lvl) } : {}),
+        wait: compactTarget(t, lvl),
+      }),
+      DEFAULT_MAX_BYTES - 3_072,
+      ctx.project,
+    ).doc;
   },
 });

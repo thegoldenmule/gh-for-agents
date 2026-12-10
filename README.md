@@ -192,11 +192,14 @@ GitHub refuses a direct merge, so `ghx pr merge` adds the PR to the queue
 instead, pinned to the evaluated head, and reports `queued: true`. `ghx pr land`
 then keeps waiting until the queue has merged the PR (`outcome: merged`) or
 removed it (`outcome: queue-dropped`, exit 9), with the same `--foreground` and
-exit 15 behavior. The queue decides how it merges, so `--method` must name the
-queue's method; `ghx pr status` shows it in `merge.queue`, with the PR's state
-and position in the queue. When `merge.queue.required` and
-`merge.allowedMethods` has `merge.queue.method`, `merge.ready` previews landing
-with it.
+exit 15 behavior. A deployment approval on the merge group returns exit 16 with
+the PR still queued and the run URL in top-level `approvals[].url`. Use
+`--through-approval` to keep waiting through gates on both the PR head and the
+merge group. The final land document keeps the observed merge-group approvals.
+The queue decides how it merges, so `--method` must name the queue's method.
+`ghx pr status` shows it in `merge.queue`, with the PR's state and position.
+When `merge.queue.required` and `merge.allowedMethods` has `merge.queue.method`,
+`merge.ready` previews landing with it.
 
 Before turning a queue on, run `ghx doctor --merge-queue`. This read-only
 preflight of the default branch fails `QUEUE_NO_REQUIRED_CHECKS` when the

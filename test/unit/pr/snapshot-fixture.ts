@@ -160,6 +160,7 @@ export interface QueueEntryFixture {
   state: string;
   position: number;
   enqueuedAt?: string | null;
+  headCommit?: { oid: string } | null;
 }
 
 const entryJson = (e: QueueEntryFixture | null | undefined) => (e ? { enqueuedAt: ENQUEUED_AT, ...e } : null);
