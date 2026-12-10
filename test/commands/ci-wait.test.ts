@@ -511,10 +511,14 @@ test('settled returns red while a deployment is gated', async () => {
   assert.equal(r.json.results[0].ci.failing[0].name, 'test');
 });
 
-for (const ignore of [['advisory'], [{ workflow: 'Advis*', name: 'deploy', reason: 'advisory' }]]) {
+for (const ignore of [
+  ['advisory'],
+  [{ workflow: 'Advis*', name: 'deploy', reason: 'advisory' }],
+  [{ workflow: 'Advisory [CI]', name: 'deploy', reason: 'advisory' }],
+]) {
   test(`a run-only gate respects ci.ignore ${JSON.stringify(ignore)}`, async () => {
     const { sim } = world(
-      [done(running(1, 'build', { runId: 601 }), 0), done(running(2, 'advisory', { workflow: 'Advisory' }), 0)],
+      [done(running(1, 'build', { runId: 601 }), 0), done(running(2, 'advisory', { workflow: 'Advisory [CI]' }), 0)],
       { config: { version: 1, components: { app: {} }, ci: { ignore } } },
       { runs: { 600: { status: 'waiting' } }, deployments: { 600: [reviewerDeployment] } },
     );

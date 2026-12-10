@@ -194,7 +194,7 @@ export function collapseLatest(ranked: readonly RankedCheck[]): Check[] {
   return ranked.filter((r) => keep.has(r)).map((r) => r.check);
 }
 
-function globOrEqual(value: string, pattern: string): boolean {
+export function globOrEqual(value: string, pattern: string): boolean {
   return value === pattern || matchesGlob(value, pattern);
 }
 

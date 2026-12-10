@@ -16,8 +16,7 @@ import type { ApiRequest } from '../../gh/api.ts';
 import { type Gh, GhFailure } from '../../gh/index.ts';
 import type { RateBudget } from '../../gh/ratelimit.ts';
 import type { RepoRef } from '../../gh/types.ts';
-import { matchesGlob } from '../../util/glob.ts';
-import { type IgnoreRule, ignoreRuleFor, type RollupContext } from '../checks.ts';
+import { globOrEqual, type IgnoreRule, ignoreRuleFor, type RollupContext } from '../checks.ts';
 import { invalidFromRun, invalidRunNode, isInvalidRun } from '../invalid-runs.ts';
 import { CI_COMMIT_FIELDS, CI_SNAPSHOT_QUERY, CiCommit, completeRollup } from '../snapshot.ts';
 import { branchPath } from './fetch.ts';
@@ -623,7 +622,7 @@ export function createPoller(o: PollerOptions): Poller {
           if (
             workflow &&
             ignore.some(
-              (rule) => typeof rule !== 'string' && rule.workflow !== undefined && matchesGlob(workflow, rule.workflow),
+              (rule) => typeof rule !== 'string' && rule.workflow !== undefined && globOrEqual(workflow, rule.workflow),
             )
           )
             return false;
