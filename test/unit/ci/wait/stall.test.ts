@@ -317,3 +317,9 @@ test('a queued check with no startedAt is measured from when the wait first saw 
     [['build', 'queued', 30 * 60]],
   );
 });
+
+test('a waiting job never stalls, even when the jobs endpoint lists a runner', async () => {
+  const checks = [check('deploy', { status: 'waiting', jobId: 1 })];
+  const jobs = [job(1, 'deploy', { status: 'waiting', runner_id: 42 })];
+  assert.deepEqual(detectStalls(await input(24 * 60 * MIN, { checks, jobs })), []);
+});

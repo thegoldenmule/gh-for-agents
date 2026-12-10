@@ -42,6 +42,7 @@ import {
   GitHubSim,
   type ProcResultLike,
   query,
+  reviewerDeployment,
   type SimJob,
   sha,
 } from './ci-wait-world.ts';
@@ -817,4 +818,79 @@ test("a merge queue with another method than the one asked for: MERGE_BLOCKED (e
   assert.match(s.error?.hint ?? '', /--method rebase/);
   assert.equal(q.enqueues, 0);
   assert.equal(puts(sim), 0);
+});
+
+test('pr land returns the required PR-head deployment before attempting a merge', async () => {
+  const { sim, t } = world();
+  sim.o.required = [t.name];
+  sim.at(0, (s) => ({
+    ...s,
+    checks: { [H]: [{ ...t, status: 'waiting' }] },
+    deployments: { 600: [reviewerDeployment] },
+  }));
+  const r = await land(sim, ['o/r#7', '--expect-head', H, '--foreground']);
+  assert.equal(r.exitCode, EXIT.CI_AWAITING_APPROVAL, r.stdout);
+  const s = LandSummary.parse(r.json);
+  assert.equal(s.outcome, 'awaiting-approval');
+  assert.equal(s.reason, 'deployment-approval');
+  assert.equal(s.wait?.approvals?.[0]?.environment, 'production');
+  assert.equal(r.json.wait.approvals[0].required, true);
+  assert.deepEqual(s.next, [`ghx pr land o/r#7 --expect-head ${H} --through-approval --foreground`]);
+  assert.deepEqual(sim.mutations(), []);
+  const preview = await land(sim, ['7', '-R', 'o/r', '--dry-run']);
+  assert.equal(preview.exitCode, EXIT.CI_AWAITING_APPROVAL, preview.stdout);
+  assert.deepEqual(preview.json.next, ['ghx pr land 7 --through-approval -R o/r --dry-run']);
+  assert.deepEqual(preview.json.wait.next, preview.json.next);
+  green(sim, t, 3 * MIN);
+  const through = await land(sim, ['o/r#7', '--through-approval']);
+  assert.equal(through.exitCode, EXIT.OK, through.stdout);
+  assert.equal(puts(sim), 1);
+});
+
+test('red CI takes precedence over a deployment approval when landing', async () => {
+  const { sim, t } = world();
+  sim.at(0, (s) => ({
+    ...s,
+    checks: {
+      [H]: [
+        { ...t, status: 'completed', conclusion: 'failure', completedAt: 0 },
+        { ...t, id: 27, name: 'deploy', status: 'waiting' },
+      ],
+    },
+    deployments: { 600: [reviewerDeployment] },
+  }));
+  const r = await land(sim, ['7', '-R', 'o/r']);
+  assert.equal(r.exitCode, EXIT.CI_RED, r.stdout);
+  const s = LandSummary.parse(r.json);
+  assert.equal(s.outcome, 'not-merged');
+  assert.equal(s.reason, 'red-while-gated');
+  assert.deepEqual(s.next, ['ghx ci why o/r#7']);
+  assert.equal(puts(sim), 0);
+});
+
+test('land waits for approval before waiving a failure shared with main', async () => {
+  const { sim, t } = world({ merge: ['MERGEABLE', 'UNSTABLE'] });
+  const failed = {
+    ...t,
+    status: 'completed' as const,
+    conclusion: 'failure',
+    completedAt: 0,
+    tests: ['src/a.test.ts > flaky'],
+  };
+  const deploy = { ...t, id: 27, runId: 601, name: 'deploy', status: 'waiting' as const };
+  sim.o.mainRuns = [
+    { id: 950, jobs: [{ ...failed, id: 9501, runId: 950, startedAt: -60 * MIN, completedAt: -50 * MIN }] },
+  ];
+  sim.at(0, (s) => ({ ...s, checks: { [H]: [failed, deploy] }, deployments: { 601: [reviewerDeployment] } }));
+  sim.at(3 * MIN, (s) => ({
+    ...s,
+    checks: { [H]: [failed, { ...deploy, status: 'completed', conclusion: 'success', completedAt: 3 * MIN }] },
+  }));
+  const gated = await land(sim, ['o/r#7']);
+  assert.equal(gated.exitCode, EXIT.CI_AWAITING_APPROVAL, gated.stdout);
+  assert.equal(puts(sim), 0);
+  const through = await land(sim, ['o/r#7', '--through-approval']);
+  assert.deepEqual(through.json.wait.merge.waivers, ['CI_RED']);
+  assert.equal(through.exitCode, EXIT.OK, through.stdout);
+  assert.equal(puts(sim), 1);
 });

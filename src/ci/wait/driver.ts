@@ -26,11 +26,14 @@ import type {
   ExpectedCheck,
   FailingJob,
   Outcome,
+  PendingApproval,
   StalledCheck,
   TargetSummary,
+  WaitEvent,
   WaitSummary,
 } from '../../schemas/ci.ts';
 import { matchesGlob } from '../../util/glob.ts';
+import { blockingReason, isBlocking, resolveApprovals, waitingGroups } from '../approvals.ts';
 import { type JsonCache, repoCache } from '../cache.ts';
 import { type IgnoreRule, ignoreRuleFor, normaliseRollup, type WorkflowRunInfo } from '../checks.ts';
 import {
@@ -64,14 +67,17 @@ import {
 } from './fetch.ts';
 import { pollInterval } from './interval.ts';
 import {
+  checkKey,
   type Decision,
   decide,
+  failureKey,
   initialState,
   type MachineConfig,
   type MachineEvent,
   markReported,
   observe,
   openPhase,
+  redOutcome,
   type UntilMode,
   WAIT_DEFAULTS,
 } from './machine.ts';
@@ -136,6 +142,7 @@ export interface WaitOptions {
   diagnose: boolean;
   compareMain: boolean;
   stream: boolean;
+  throughApproval?: boolean | undefined;
   /** Self-return `pending` after FOREGROUND_RETURN_MS (a foreground call under the Bash tool's cap). */
   foreground?: boolean | undefined;
   /**
@@ -194,6 +201,7 @@ type WaitStartEvent = {
   config?: ConfigSourceInfo;
 };
 type OtherEvent =
+  | Extract<WaitEvent, { type: 'approval' }>
   | { type: 'diagnosis'; target: string; headSha: string; job: ReturnType<typeof eventDiagnosis> }
   | { type: 'head-changed'; target: string; from: string; to: string; action: 'restart' | 'stop' }
   | { type: 'branch-advanced'; target: string; boundSha: string; branchHead: string }
@@ -202,6 +210,7 @@ type OtherEvent =
 type CiConfig = z.output<typeof CiSection>;
 
 interface Observed {
+  approvals?: PendingApproval[];
   checks: Check[];
   ignored: string[];
   expected: ExpectedCheck[];
@@ -258,7 +267,7 @@ interface Run {
   /** The target's lease while this process polls it (one wait per target; state.ts). */
   lease: Lease | null;
   /** Another wait holds the lease: this one follows it (no polls) from `since` (epoch ms). */
-  following: { since: number; pid: number } | null;
+  following: { since: number; pid: number; nonce: string } | null;
   /**
    * --expect-head (or its local default) until the PR's head reaches or passes it (under exactHead:
    * reaches it); null once it has (a
@@ -297,19 +306,28 @@ export async function* runWait(
   /** A foreground call's diagnosis never runs far past the return (the Bash tool kills it at its cap). */
   const diagnoseBy = foreground ? returnAt + FOREGROUND_TICK_MARGIN_MS : Number.POSITIVE_INFINITY;
 
-  const globs = o.check ?? [];
+  const globs = [...(o.check ?? [])].sort();
+  const sameSelection = (check: readonly string[] = []) =>
+    check.length === globs.length && check.every((g, i) => g === globs[i]);
+  const includeRequired = globs.length > 0 && o.until === 'mergeable';
   const matchesCheck = (name: string, glob: string) => name === glob || matchesGlob(name, glob);
   // --until mergeable evaluates the full required set (04, final review): a required check outside the
   // --check filter still gates, else the wait settles without it and the gate spins at CI_PENDING.
   const consider = (c: { name: string; required?: boolean; source?: string }) =>
     globs.length === 0 ||
     globs.some((g) => matchesCheck(c.name, g)) ||
-    (o.until === 'mergeable' && (c.required === true || c.source === 'required'));
-  const cfg: MachineConfig = { until: o.until, ...WAIT_DEFAULTS, ...(globs.length > 0 ? { consider } : {}) };
+    (includeRequired && (c.required === true || c.source === 'required'));
+  const cfg: MachineConfig = {
+    until: o.until,
+    throughApproval: o.throughApproval,
+    ...WAIT_DEFAULTS,
+    ...(globs.length > 0 ? { consider } : {}),
+  };
 
   // Warnings: every one goes to diagnosisPath; the summary gets the first of each code, capped.
   const allWarnings: { code: string; message: string }[] = [];
   const shownCodes = new Set<string>();
+  const warnedDeploymentRuns = new Set<string>();
   const warn = (w: { code: string; message: string }): void => {
     allWarnings.push(w);
     if (shownCodes.has(w.code) || shownCodes.size >= MAX_SUMMARY_WARNINGS) return;
@@ -413,6 +431,7 @@ export async function* runWait(
       poller: createPoller({
         gh: ctx.gh,
         repo,
+        ignore,
         target:
           target.kind === 'pr'
             ? { kind: 'pr', number: target.number }
@@ -485,6 +504,15 @@ export async function* runWait(
 
   const notObserved = () => ({ state: 'pending' as const, phase: 'registering' as const, observed: false });
 
+  const nextContext = (r: Run, headSha: string, reason: string | null) => ({
+    prRef: prRef(r),
+    rerunRef: rerunRef(r),
+    conflictBase: conflicted(r)?.baseRef ?? null,
+    headSha,
+    identical: identical(),
+    gatedRedRef: reason === 'red-while-gated' ? targetArg(r.target, r.repo, headSha) : undefined,
+  });
+
   /** The result for one target in this process (terminal, or pending/interrupted for an unfinished one). */
   const summarise = (r: Run, outcome: Outcome, reason: string | null, d: Decision | null): TargetSummary => {
     const st = r.st as WaitState;
@@ -513,6 +541,7 @@ export async function* runWait(
         expectedMissing: s.expectedMissing.map((e) => e.name),
         observed: r.last !== null,
       },
+      ...(obs.approvals?.length ? { approvals: obs.approvals.slice(0, 5) } : {}),
       ...(r.ignoredByConfig ? { ignoredByConfig: true as const } : {}),
       diagnosis:
         diags.length > 0
@@ -523,13 +552,9 @@ export async function* runWait(
       merge: null,
       next: nextFor({
         outcome,
-        prRef: prRef(r),
-        rerunRef: rerunRef(r),
-        conflictBase: conflicted(r)?.baseRef ?? null,
-        headSha: st.boundSha,
+        ...nextContext(r, st.boundSha, reason),
         settled: d?.settled ?? false,
         flaky: flaky.length > 0,
-        identical: identical(),
         workflowInvalid: invalidRunNext(rejected),
       }),
     };
@@ -575,7 +600,7 @@ export async function* runWait(
       settled: d?.settled ?? false,
       summary: r.summary,
       until: o.until,
-      check: [...globs].sort(),
+      check: globs,
       compareMain: o.compareMain,
     };
     save(r);
@@ -814,6 +839,48 @@ export async function* runWait(
     return detectStalls({ ...input, jobs });
   }
 
+  function* approvalEvents(
+    r: Run,
+    st: WaitState,
+    { approvals, confirmed, changed }: Awaited<ReturnType<typeof resolveApprovals>>,
+    previousApprovals: PendingApproval[],
+  ): Generator<Extract<WaitEvent, { type: 'approval' }>> {
+    const current = Map.groupBy(approvals, (a) => a.runId);
+    const previous = Map.groupBy(previousApprovals, (a) => a.runId);
+    for (const [runId, entries] of new Map([...previous, ...current])) {
+      const waiting = current.has(runId);
+      if (waiting && !changed.has(runId) && previous.has(runId)) continue;
+      const first = entries[0] as PendingApproval; // Map.groupBy only creates non-empty groups.
+      yield {
+        type: 'approval',
+        target: r.label,
+        headSha: st.boundSha,
+        state: waiting ? 'waiting' : 'cleared',
+        runId,
+        environments: entries.flatMap((a) => (a.environment === null ? [] : [a.environment])),
+        jobs: first.jobs,
+        url: first.url,
+        gate: first.gate,
+        waitingSince: first.waitingSince,
+        action: !o.throughApproval && confirmed.some((a) => a.runId === runId && isBlocking(a)) ? 'return' : 'through',
+      };
+    }
+  }
+
+  const diagnoserFor = (r: Run, st: WaitState) =>
+    createDiagnoser({
+      gh: ctx.gh,
+      artifacts: ctx.artifacts,
+      clock,
+      repo: r.repo,
+      headSha: st.boundSha,
+      defaultBranch: st.defaultBranch,
+      runs: r.runs,
+      config: r.ci,
+      compareMain: o.compareMain,
+      warn,
+    });
+
   async function* diagnoseNew(r: Run, st: WaitState, failures: readonly Check[]): AsyncGenerator<WaitEventOut> {
     if (!o.diagnose) return;
     for (const c of failures) {
@@ -827,18 +894,7 @@ export async function* runWait(
       // Out of foreground time: leave it undiagnosed (not partial), so the re-run diagnoses it in full.
       const left = Math.min(budget, diagnoseBy - clock.monotonic());
       if (left <= 0) return;
-      r.diagnoser ??= createDiagnoser({
-        gh: ctx.gh,
-        artifacts: ctx.artifacts,
-        clock,
-        repo: r.repo,
-        headSha: st.boundSha,
-        defaultBranch: st.defaultBranch,
-        runs: r.runs,
-        config: r.ci,
-        compareMain: o.compareMain,
-        warn,
-      });
+      r.diagnoser ??= diagnoserFor(r, st);
       const t0 = clock.monotonic();
       const job: FailingJob = await r.diagnoser.job(c, { budgetMs: left, signal: ctx.signal });
       const spent = clock.monotonic() - t0;
@@ -858,12 +914,12 @@ export async function* runWait(
    * The local-HEAD default for --expect-head: HEAD, when the cwd is a checkout of the target repo, on the
    * PR's head branch, and HEAD is its upstream (pushed). Anything unknown: no default.
    */
-  async function localHeadDefault(r: Run, pull: PullInfo): Promise<string | null> {
+  async function localHeadDefault(r: Run, headRef: PullInfo['headRef']): Promise<string | null> {
     try {
       const cwdRepo = r.resolved.cwdRepo;
-      if (!cwdRepo || repoSlug(cwdRepo).toLowerCase() !== repoSlug(r.repo).toLowerCase() || !pull.headRef) return null;
+      if (!cwdRepo || repoSlug(cwdRepo).toLowerCase() !== repoSlug(r.repo).toLowerCase() || !headRef) return null;
       const branch = await ctx.git.currentBranch();
-      if (branch !== pull.headRef) return null;
+      if (branch !== headRef) return null;
       const local = await ctx.git.revParse('HEAD');
       const upstream = (await ctx.git.revParse('@{u}')) ?? (await ctx.git.revParse(`refs/remotes/origin/${branch}`));
       return local !== undefined && local === upstream ? local.toLowerCase() : null;
@@ -884,7 +940,7 @@ export async function* runWait(
     if (pull?.state !== 'OPEN') return true;
     if (!r.defaultLooked) {
       r.defaultLooked = true;
-      const sha = await localHeadDefault(r, pull);
+      const sha = await localHeadDefault(r, pull.headRef);
       if (sha !== null) r.expect = { sha, explicit: false, since: clock.monotonic(), checked: new Set() };
     }
     const x = r.expect;
@@ -950,16 +1006,12 @@ export async function* runWait(
 
   /** One tick for one target. */
   async function* tick(r: Run): AsyncGenerator<WaitEventOut> {
-    const pinned = r.target.kind === 'branch' ? r.target.sha : null;
-    let res: TickResult;
     try {
-      res = await r.poller.tick({ sha: r.st?.boundSha ?? pinned, required: requiredSet(r) });
-      r.failures = 0;
+      yield* pollTarget(r);
     } catch (e) {
-      rethrowControlFlow(e);
       if (e instanceof GhFailure && e.failure.code === 'GH_RATE_LIMITED') {
-        const b = ctx.gh.rateBudget(r.poller.mode === 'rest' ? 'core' : 'graphql');
-        const until = Math.max(clock.now() + 60_000, b?.resetAt ?? 0);
+        const b = ctx.gh.rateBudget(e.failure.resource);
+        const until = Math.max(clock.now() + Math.max(60_000, e.failure.retryAfterMs ?? 0), b?.resetAt ?? 0);
         r.nextAt = clock.monotonic() + (until - clock.now());
         yield {
           type: 'rate-limit',
@@ -970,6 +1022,19 @@ export async function* runWait(
         };
         return;
       }
+      throw e;
+    }
+  }
+
+  async function* pollTarget(r: Run): AsyncGenerator<WaitEventOut> {
+    const pinned = r.target.kind === 'branch' ? r.target.sha : null;
+    let res: TickResult;
+    try {
+      res = await r.poller.tick({ sha: r.st?.boundSha ?? pinned, required: requiredSet(r) });
+      r.failures = 0;
+    } catch (e) {
+      rethrowControlFlow(e);
+      if (e instanceof GhFailure && e.failure.code === 'GH_RATE_LIMITED') throw e;
       const transient =
         e instanceof TickFailed || (e instanceof GhFailure && r.st !== null && !isGhxError(e, 'PR_NOT_FOUND'));
       if (!transient || ++r.failures >= MAX_TICK_FAILURES) {
@@ -981,9 +1046,11 @@ export async function* runWait(
 
     const head = res.headSha;
     if (res.pull) r.pull = res.pull;
+    if (r.st) delete r.st.liveApproval;
     if (r.st === null && r.target.kind === 'pr' && !(await expectedHeadReached(r, res))) return;
     if (r.st === null) {
       r.st = await bind(r, res.sha, res);
+      delete r.st.liveApproval;
       res = { ...res, nodes: markRequired(res.nodes, requiredSet(r)) };
       if (r.resumed && res.notModified && r.st.terminal && honoured(r.st.terminal)) {
         // Nothing changed since the stored answer (every read a 304): return it as it was.
@@ -1009,9 +1076,8 @@ export async function* runWait(
       }
     }
     const st = r.st;
-    // Something changed since the stored answer (a `ci rerun`, a new attempt): it no longer stands, even if
-    // this run saves and ends before deciding again; else a later all-304 run would replay it (04, final review).
-    if (!res.notModified) st.terminal = null;
+    // Only a replay above retains the saved answer. Followers need this leader's current observation.
+    st.terminal = null;
     if (head !== null && head !== st.boundSha && !r.advanced.has(head) && r.policy === 'stay') {
       r.advanced.add(head);
       yield { type: 'branch-advanced', target: r.label, boundSha: st.boundSha, branchHead: head };
@@ -1023,20 +1089,41 @@ export async function* runWait(
     const checks = norm.checks.filter((c) => consider(c) || isInvalidRunCheck(c));
     // The latest jobs listing can lag a rerun. Each selector must match a job from this attempt.
     const run = res.run;
-    const open =
-      run != null &&
-      run.status !== 'completed' &&
-      (globs.length === 0 ||
-        globs.some((g) => !checks.some((c) => c.attempt === run.attempt && matchesCheck(c.name, g))));
+    const groups = waitingGroups(
+      checks.filter((c) => !run || c.attempt === null || c.attempt === run.attempt),
+      globs.length ? {} : { waitingRuns: res.waitingRuns, runStatus: run },
+    );
     if (r.target.kind === 'run') r.ignoredByConfig = checks.some((c) => ignoreRuleFor(c, r.ci.ignore) !== undefined);
     const ignored = norm.ignored;
-    const now = clock.now();
-
     if (res.pull && res.pull.state !== 'OPEN') {
-      r.last = { checks, ignored, expected: r.last?.expected ?? [], open };
+      r.last = { checks, ignored, expected: r.last?.expected ?? [], open: false };
       finish(r, 'closed', res.pull.state === 'MERGED' ? 'merged' : 'closed', null);
       return;
     }
+
+    const now = clock.now();
+    const previousApprovals = r.last?.approvals ?? [];
+    const deployments = await resolveApprovals({
+      gh: ctx.gh,
+      repo: r.repo,
+      groups,
+      cache: st.approvals ?? {},
+      now,
+      firstSeen: (c) => st.machine.firstSeen?.[checkKey(c)],
+    });
+    st.approvals = deployments.cache;
+    for (const [runId, reason] of deployments.errors) {
+      const key = `${r.repo.host}/${repoSlug(r.repo)}/${runId}`;
+      if (warnedDeploymentRuns.has(key)) continue;
+      warnedDeploymentRuns.add(key);
+      warn({ code: 'APPROVAL_DETAILS_UNAVAILABLE', message: `Run ${runId}: ${reason}` });
+    }
+    const open =
+      deployments.open ||
+      (run != null &&
+        run.status !== 'completed' &&
+        (globs.length === 0 ||
+          globs.some((g) => !checks.some((c) => c.attempt === run.attempt && matchesCheck(c.name, g)))));
 
     await ensureEta(r, st, checks);
     const estimate = computeEta(
@@ -1046,8 +1133,8 @@ export async function* runWait(
     );
     const ob = observe(st.machine, { checks, ignored, eta: estimate.eta, now, open }, cfg);
     st.machine = ob.state;
-    st.settledAt = settledAt(checks);
-    r.last = { checks, ignored, expected: ob.expected, open };
+    st.settledAt = deployments.open ? null : settledAt(checks);
+    r.last = { checks, ignored, expected: ob.expected, open, approvals: deployments.approvals };
     if (!r.started) {
       r.started = true;
       yield {
@@ -1070,8 +1157,40 @@ export async function* runWait(
     await ensureTimeouts(r, st, checks);
     const stalled = await stalls(r, st, checks, ob.expected);
     const diagnosis = (c: Check) => (c.jobId === null ? undefined : st.diagnoses[String(c.jobId)]);
-    const d = decide(st.machine, { checks, ignored, now: clock.now(), open }, { cfg, diagnosis, stalled });
+    yield* approvalEvents(r, st, deployments, previousApprovals);
+    const d = decide(
+      st.machine,
+      { checks, ignored, now: clock.now(), open },
+      { cfg, diagnosis, stalled, approvals: deployments.confirmed },
+    );
     r.lastDecision = d;
+    const blocking = deployments.confirmed.find(isBlocking);
+    if (
+      o.throughApproval &&
+      blocking &&
+      r.lease &&
+      (!d || d.outcome === 'stalled' || d.reason === 'first-failure') &&
+      (!res.pull || res.pull.headSha === st.boundSha)
+    ) {
+      // Followers can stop on this observation even when this poll also ends the leader's wait.
+      const failing = checks.filter(isRed);
+      const uncompared = failing.filter((c) => {
+        if (!isDiagnosable(c)) return false;
+        const job = diagnosis(c);
+        return !job || job.sameOnMain.verdict === 'not-compared';
+      });
+      st.liveApproval = {
+        lease: r.lease.nonce,
+        headRef: res.pull?.headRef ?? null,
+        check: globs,
+        includeRequired,
+        ...(failing.length
+          ? { red: { outcome: redOutcome(failing, diagnosis), failureKeys: failing.map(failureKey), uncompared } }
+          : {}),
+        summary: summarise(r, 'pending', blockingReason(blocking), null),
+      };
+    }
+
     // The gate's settled clock counts only while CI stays settled: a tick that does not reach the gate (a
     // ci rerun in progress, new checks registering) restarts it, here and on disk.
     if (!d?.gate) st.gateSettledSince = null;
@@ -1141,7 +1260,7 @@ export async function* runWait(
    * red can clear without a new commit (an approval), so it is re-gated.
    */
   function honoured(t: NonNullable<WaitState['terminal']>): boolean {
-    if (!t.settled || (t.check ?? []).join('\n') !== [...globs].sort().join('\n')) return false;
+    if (!t.settled || !sameSelection(t.check)) return false;
     // red vs red-shared depends on the comparison with main: an answer stored without it (or by a run
     // that did not record it) does not stand for a comparing run. A compared answer stands for either.
     if (o.compareMain && t.compareMain !== true) return false;
@@ -1192,7 +1311,7 @@ export async function* runWait(
       r.lease = got;
       return;
     }
-    r.following = { since: clock.now(), pid: got.holder.pid };
+    r.following = { since: clock.now(), pid: got.holder.pid, nonce: got.holder.nonce };
     r.nextAt = clock.monotonic() + FOLLOW_POLL_MS;
     warn({
       code: 'WAIT_ATTACHED',
@@ -1208,9 +1327,15 @@ export async function* runWait(
    * superseded stop this wait would have restarted.
    */
   const answers = (r: Run, t: NonNullable<WaitState['terminal']>): boolean => {
-    if ((t.check ?? []).join('\n') !== [...globs].sort().join('\n')) return false;
+    if (o.throughApproval && (t.outcome === 'awaiting-approval' || t.summary.reason === 'red-while-gated'))
+      return false;
+    if (!sameSelection(t.check)) return false;
     if (o.compareMain && t.compareMain !== true) return false;
-    if (t.until !== o.until && !(o.until === 'first-failure' && t.until === 'settled')) return false;
+    if (
+      t.until !== o.until &&
+      !(o.until === 'first-failure' && t.until === 'settled' && t.summary.reason !== 'red-while-gated')
+    )
+      return false;
     if (o.expectHead !== undefined && !t.summary.headSha?.toLowerCase().startsWith(o.expectHead.toLowerCase()))
       return false;
     // exactHead without --expect-head, in a checkout of the target repo: a follower has not read the PR, so
@@ -1221,39 +1346,113 @@ export async function* runWait(
     return t.outcome !== 'superseded' || r.policy === 'stop';
   };
 
+  /** A live approval is saved after diagnosis. A leader that skipped comparison or ran out of
+   * budget cannot finish it on the next poll. Give the missing jobs the follower’s own budget. */
+  async function liveRedVerdict(
+    r: Run,
+    st: WaitState,
+    { red, summary }: NonNullable<WaitState['liveApproval']>,
+  ): Promise<'red' | 'red-shared' | undefined> {
+    if (!red || !o.diagnose || !o.compareMain) return red?.outcome;
+    if (!red.uncompared) {
+      // Older observations have no checks to retry. Follow until a judged observation or takeover.
+      const unknown = summary.ci.failing.some((c) => {
+        const job = st.diagnoses[String(c.jobId)];
+        return c.jobId !== null && c.runId !== null && (!job || job.sameOnMain.verdict === 'not-compared');
+      });
+      return unknown ? undefined : red.outcome;
+    }
+    if (!red.uncompared.length) return red.outcome;
+    const { jobs, partial } = await diagnoserFor(r, st).diagnose(red.uncompared, {
+      budgetMs: Math.min(DIAGNOSIS_BUDGET_MS, Math.max(0, diagnoseBy - clock.monotonic())),
+      signal: ctx.signal,
+    });
+    for (const job of jobs) st.diagnoses[String(job.jobId)] = job;
+    const failing = summary.ci.failing;
+    const diagnoses = failing.flatMap((c) => st.diagnoses[String(c.jobId)] ?? []);
+    summary.diagnosis = { jobs: diagnoses.slice(0, DIAGNOSIS_MAX_JOBS).map(compactDiagnosis), partial };
+    summary.rerunCandidates = diagnoses.filter((job) => job.flake.candidate).map((job) => job.jobId);
+    return redOutcome(failing, (c) => st.diagnoses[String(c.jobId)]);
+  }
+
   /** Adopt the answer the leader saved since this wait began following, if it answers this question. */
-  const adopt = (r: Run, since: number): boolean => {
+  const adopt = async (r: Run, follower: NonNullable<Run['following']>): Promise<boolean> => {
     const key = targetKey(r.target);
     const sha = r.store.latest(key);
     if (sha === undefined) return false;
     const loaded = r.store.load(boundKey(r.target, sha), sha);
     if (loaded.kind !== 'hit') return false;
-    const t = loaded.state.terminal;
-    if (t === null || loaded.state.savedAt < since || !answers(r, t)) return false;
-    // A leader that judged another ci.expected/ci.ignore (another checkout) did not answer this wait's
-    // question: keep following, then take over and re-derive (bind) once it is gone.
-    const fp = loaded.state.configFingerprint;
-    if (fp !== r.configFingerprint) {
-      configChanged(r, 'the wait it follows judged');
-      return false;
+    const { terminal, liveApproval, configFingerprint, boundSha, savedAt } = loaded.state;
+    if (
+      !o.throughApproval &&
+      liveApproval?.lease === follower.nonce &&
+      configFingerprint === r.configFingerprint &&
+      sameSelection(liveApproval.check) &&
+      liveApproval.includeRequired === includeRequired
+    ) {
+      const expected = o.expectHead ?? (r.defaultLooked ? null : await localHeadDefault(r, liveApproval.headRef));
+      if (!expected || boundSha.startsWith(expected.toLowerCase())) {
+        const { red, summary } = liveApproval;
+        let outcome: Outcome = 'awaiting-approval';
+        let reason = summary.reason;
+        if (red?.outcome === 'red') {
+          const firstFailure = o.until === 'first-failure';
+          // finish() already marked a simultaneous first-failure terminal as reported for its leader.
+          const reportedByLeader = terminal?.summary.reason === 'first-failure' && savedAt >= follower.since;
+          if (
+            !firstFailure ||
+            reportedByLeader ||
+            red.failureKeys.some((key) => !loaded.state.machine.reported.includes(key))
+          ) {
+            const verdict = await liveRedVerdict(r, loaded.state, liveApproval);
+            if (verdict === undefined) return false;
+            if (verdict === 'red') {
+              outcome = 'red';
+              reason = firstFailure ? 'first-failure' : 'red-while-gated';
+              r.store.reportFailures(boundKey(r.target, sha), sha, red.failureKeys);
+            }
+          }
+        }
+        r.st = loaded.state;
+        r.summary = {
+          ...summary,
+          outcome,
+          reason,
+          next: nextFor({
+            ...nextContext(r, boundSha, reason),
+            outcome,
+            settled: false,
+            flaky: summary.rerunCandidates.length > 0,
+          }),
+        };
+      }
     }
-    r.st = loaded.state;
-    r.summary = t.summary;
+    if (r.summary === null) {
+      if (!terminal || savedAt < follower.since || !answers(r, terminal)) return false;
+      if (configFingerprint !== r.configFingerprint) {
+        configChanged(r, 'the wait it follows judged');
+        return false;
+      }
+      r.st = loaded.state;
+      r.summary = terminal.summary;
+    }
     r.following = null;
     return true;
   };
 
   /** One look for a follower: the leader's answer, else the lease once the leader is gone. */
-  const follow = (r: Run): void => {
-    const since = (r.following as NonNullable<Run['following']>).since;
-    if (adopt(r, since)) return;
+  const follow = async (r: Run): Promise<void> => {
+    const follower = r.following as NonNullable<Run['following']>;
+    if (await adopt(r, follower)) return;
     const got = r.store.lease(targetKey(r.target), clock.now() + LEASE_GRACE_MS);
     if ('holder' in got) {
+      follower.pid = got.holder.pid;
+      follower.nonce = got.holder.nonce;
       r.nextAt = clock.monotonic() + FOLLOW_POLL_MS;
       return;
     }
     // The leader saved an answer and exited between the two looks.
-    if (adopt(r, since)) {
+    if (await adopt(r, follower)) {
       got.release();
       return;
     }
@@ -1321,7 +1520,7 @@ export async function* runWait(
       for (const r of active()) {
         if (r.nextAt > clock.monotonic()) continue;
         if (r.following) {
-          follow(r);
+          await follow(r);
           if (r.following || r.summary !== null) continue;
         }
         yield* tick(r);

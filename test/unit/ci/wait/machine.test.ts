@@ -271,3 +271,30 @@ test('a rejected workflow run (an Actions check with a run and no job) is red at
     assert.equal(again?.reason, 'workflow-invalid');
   }
 });
+
+test('deployment gates follow first-failure and settled, and precede stalls and no-checks', () => {
+  const obs = { now: T0 + 3600 * SEC, ignored: [], checks: [check('deploy', { status: 'waiting' })] };
+  const gate = {
+    environment: 'prod',
+    runId: 1,
+    workflow: 'CI',
+    jobs: ['deploy'],
+    required: false,
+    gate: 'reviewers' as const,
+    url: 'https://github.com/o/r/actions/runs/1',
+    environmentUrl: null,
+    reviewers: [],
+    currentUserCanApprove: false,
+    waitTimerMinutes: null,
+    waitingSince: null,
+    waitingSec: null,
+  };
+  const options = { cfg: cfg(), diagnosis: noDiag, stalled: [], approvals: [gate] };
+  const stalled = [{ name: 'build', state: 'running' as const, forSec: 100, thresholdSec: 60, basis: 'baseline' }];
+  assert.equal(decide(fresh(), obs, { ...options, stalled })?.outcome, 'awaiting-approval');
+  assert.equal(decide(fresh(), { ...obs, checks: [] }, options)?.outcome, 'awaiting-approval');
+  assert.equal(decide(fresh(), { ...obs, checks: [passed('selected')] }, options)?.outcome, 'green');
+  assert.equal(decide(fresh(), { ...obs, checks: [...obs.checks, failed('build', 2)] }, options)?.outcome, 'red');
+  assert.equal(decide(fresh(), obs, { ...options, cfg: { ...cfg(), throughApproval: true } }), null);
+  assert.equal(decide(fresh(), obs, { ...options, approvals: [{ ...gate, gate: 'wait-timer' }] }), null);
+});

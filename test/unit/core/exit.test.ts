@@ -27,9 +27,10 @@ test('signal exits: SIGINT 130, everything else 143', () => {
   assert.equal(exitForSignal('EPIPE'), EXIT.SIGTERM);
 });
 
-test('ci wait aggregate precedence is 10 > 14 > 13 > 12 > 15 > 11 > 0', () => {
+test('ci wait aggregate precedence is 10 > 16 > 14 > 13 > 12 > 15 > 11 > 0', () => {
   assert.deepEqual(CI_WAIT_EXIT_PRECEDENCE, [
     EXIT.CI_RED,
+    EXIT.CI_AWAITING_APPROVAL,
     EXIT.CI_STALLED,
     EXIT.NO_CHECKS,
     EXIT.SUPERSEDED,

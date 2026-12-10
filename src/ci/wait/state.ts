@@ -16,8 +16,9 @@ import type { ArtifactStore } from '../../core/artifacts.ts';
 import type { Clock } from '../../core/clock.ts';
 import { secureHex } from '../../core/random.ts';
 import type { RepoRef } from '../../gh/types.ts';
-import { Bucket, CiPhase, FailingJob, Outcome, TargetSummary } from '../../schemas/ci.ts';
+import { Bucket, Check, CiPhase, FailingJob, Outcome, TargetSummary } from '../../schemas/ci.ts';
 import { Sha } from '../../schemas/common.ts';
+import { ApprovalCache } from '../approvals.ts';
 import type { BaselineStats } from './eta.ts';
 import type { WorkflowTimeouts } from './job-timeouts.ts';
 import type { MachineState } from './machine.ts';
@@ -93,6 +94,27 @@ export const WaitStateSchema = z.object({
    */
   gateSettledSince: z.number().nullable().optional(),
   machine: MachineStateSchema,
+  approvals: ApprovalCache.optional(),
+  /** Current observation for followers that stop on approval. Valid only under the observing lease. */
+  liveApproval: z
+    .object({
+      lease: z.string(),
+      headRef: z.string().nullable(),
+      check: z.array(z.string()),
+      includeRequired: z.boolean(),
+      // Older observations were only published when there were no failures.
+      red: z
+        .object({
+          outcome: z.enum(['red', 'red-shared']),
+          failureKeys: z.array(z.string()),
+          // A through leader can exhaust its diagnosis budget or skip comparison. Keep the checks
+          // needed to finish that comparison without polling the target again.
+          uncompared: z.array(Check).optional(),
+        })
+        .optional(),
+      summary: TargetSummary,
+    })
+    .optional(),
   poller: z.object({
     etags: z.record(z.string(), z.object({ etag: z.string(), body: z.unknown() })),
     suites: z.record(z.string(), WorkflowRunNode.nullable()),
@@ -167,6 +189,8 @@ export interface WaitStore {
    * at this binding (an unpinned branch target, whose state lives under its pinned key).
    */
   save(key: string, state: WaitState, alsoIndex?: string): void;
+  /** Record failures returned by a follower without overwriting the leader's latest observation. */
+  reportFailures(key: string, boundSha: string, failureKeys: string[]): void;
   /** Run `fn` holding the target's lock (load and save take it themselves). */
   withLock<T>(key: string, fn: () => T): T;
   /**
@@ -177,12 +201,14 @@ export interface WaitStore {
 }
 
 export interface LeaseHolder {
+  nonce: string;
   pid: number;
   at: number;
   until: number;
 }
 
 export interface Lease {
+  readonly nonce: string;
   /** Promise the next refresh by `until`; false when the lease was lost (broken as stale by another wait). */
   refresh(until: number): boolean;
   /** Give it up (only while it is still this one). Idempotent. */
@@ -341,7 +367,7 @@ export async function createWaitStore(o: {
       const h = leaseHolder(path);
       if (h === undefined) continue;
       const reason = h === null ? 'unreadable' : !alive(h.pid) ? 'gone' : o.clock.now() > h.until ? 'old' : null;
-      if (reason === null && h !== null) return { holder: { pid: h.pid, at: h.at, until: h.until } };
+      if (reason === null && h !== null) return { holder: h };
       o.onStale?.({ pid: h?.pid ?? null, reason: reason ?? 'unreadable', lease: true });
       // Remove it only while it is still the stale one (another wait may have broken and retaken it).
       const again = leaseHolder(path);
@@ -353,6 +379,7 @@ export async function createWaitStore(o: {
     let held = true;
     const mine = () => held && leaseHolder(path)?.nonce === nonce;
     return {
+      nonce,
       refresh(until) {
         if (!mine()) {
           held = false;
@@ -379,6 +406,17 @@ export async function createWaitStore(o: {
     withLock,
     load(key, boundSha) {
       return withLock(key, () => loadUnlocked(key, boundSha));
+    },
+    reportFailures(key, boundSha, failureKeys) {
+      withLock(key, () => {
+        const loaded = loadUnlocked(key, boundSha);
+        if (loaded.kind !== 'hit') return;
+        const state = loaded.state;
+        const reported = new Set([...state.machine.reported, ...failureKeys]);
+        if (reported.size === state.machine.reported.length) return;
+        state.machine.reported = [...reported];
+        writeAtomic(statePath(key, boundSha), state);
+      });
     },
     save(key, state, alsoIndex) {
       const index = { v: 1, boundSha: state.boundSha, savedAt: state.savedAt };

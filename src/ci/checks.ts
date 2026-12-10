@@ -106,7 +106,7 @@ export function statusContextBucket(state: string): Bucket {
   }
 }
 
-function webBase(repo: RepoRef): string {
+export function webBase(repo: RepoRef): string {
   return `https://${repo.host || DEFAULT_HOST}/${repo.owner}/${repo.name}`;
 }
 
@@ -194,7 +194,7 @@ export function collapseLatest(ranked: readonly RankedCheck[]): Check[] {
   return ranked.filter((r) => keep.has(r)).map((r) => r.check);
 }
 
-function globOrEqual(value: string, pattern: string): boolean {
+export function globOrEqual(value: string, pattern: string): boolean {
   return value === pattern || matchesGlob(value, pattern);
 }
 

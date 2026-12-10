@@ -8,7 +8,7 @@ import { runWait } from '../../ci/wait/driver.ts';
 import { createMergeGate } from '../../ci/wait/mergeable.ts';
 import { defineStreamCommand } from '../../core/command.ts';
 import type { ExitCode } from '../../core/exit.ts';
-import { WaitEvent, WaitSummary } from '../../schemas/ci.ts';
+import { ThroughApproval, WaitEvent, WaitSummary } from '../../schemas/ci.ts';
 import { ShaInput } from '../../schemas/common.ts';
 
 /** 02 §11.0, verbatim but for the internal §6.1 citation (M12 asserts the same string in the agent docs). */
@@ -52,6 +52,7 @@ const Input = z.strictObject({
   expectHead: ShaInput.optional().describe(
     'One PR: judge CI only once its head is this SHA or has moved past it (default: the local HEAD when the cwd is on the PR branch and pushed)',
   ),
+  throughApproval: ThroughApproval,
   foreground: z
     .boolean()
     .default(false)
@@ -70,7 +71,8 @@ export default defineStreamCommand({
     'spilled: it is compacted to 16 KB, and --max-bytes and GHX_MAX_BYTES are ignored. ci.ignore does not ' +
     'apply to run:<id>, which names the run: its ignored jobs are waited on and counted (the result notes ' +
     'ignoredByConfig: true), so a failing advisory run gives red (exit 10). PR and branch targets, and ' +
-    'the merge gate, keep ci.ignore.',
+    'the merge gate, keep ci.ignore. A deployment approval returns exit 16 with results[].approvals. In settled and mergeable modes, ' +
+    'an unshared failure alongside the approval returns exit 10 with reason red-while-gated. Use --through-approval to keep waiting.',
   kind: 'read',
   input: Input,
   positionals: ['targets'],
@@ -91,6 +93,10 @@ export default defineStreamCommand({
     'ci.failing.name',
     'ci.expectedMissing',
     'ignoredByConfig',
+    'approvals.environment',
+    'approvals.url',
+    'approvals.currentUserCanApprove',
+    'approvals.waitingSec',
     'diagnosis.jobs.job',
     'diagnosis.jobs.step',
     'diagnosis.jobs.firstError',
@@ -121,6 +127,10 @@ export default defineStreamCommand({
     {
       argv: 'ghx ci wait --foreground owner/repo#12 --until mergeable',
       note: 'In a subagent: foreground, returns within 9 min; re-run on exit 15',
+    },
+    {
+      argv: 'ghx ci wait run:123 -R owner/repo --through-approval',
+      note: 'Continue waiting while a deployment needs review',
     },
   ],
   exitCode: (s) => s.exitCode as ExitCode,

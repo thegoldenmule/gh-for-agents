@@ -36,6 +36,11 @@ export const EXIT_TABLE = [
       'ci wait: a check is running far past its baseline or stuck in the queue, an expected check never came, or the merge gate stayed stuck (expected-missing, mergeable-unknown, gate-stalled)',
   },
   { exit: 15, class: 'CI_PENDING_RESUME', meaning: 'ci wait: self-returned in an unattended session' },
+  {
+    exit: 16,
+    class: 'CI_AWAITING_APPROVAL',
+    meaning: 'ci wait / pr land: a considered job is waiting for deployment approval',
+  },
   { exit: 130, class: 'INTERRUPTED', meaning: 'SIGINT' },
   { exit: 143, class: 'INTERRUPTED', meaning: 'SIGTERM' },
 ] as const satisfies readonly ExitRow[];
@@ -58,6 +63,7 @@ export const EXIT = {
   NO_CHECKS: 13,
   CI_STALLED: 14,
   CI_PENDING_RESUME: 15,
+  CI_AWAITING_APPROVAL: 16,
   SIGINT: 130,
   SIGTERM: 143,
 } as const;

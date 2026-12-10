@@ -7,7 +7,16 @@ import { SUITES_QUERY } from '../../src/ci/wait/poller.ts';
 import { WaitEvent, WaitSummary } from '../../src/schemas/ci.ts';
 import { EXIT } from '../contract/exit-table.ts';
 import { FakeClock } from '../helpers/fake-clock.ts';
-import { GitHubSim, type ProcResultLike, type SimJob, type SimState, sha, wait } from './ci-wait-world.ts';
+import {
+  forbidden,
+  GitHubSim,
+  type ProcResultLike,
+  reviewerDeployment,
+  type SimJob,
+  type SimState,
+  sha,
+  wait,
+} from './ci-wait-world.ts';
 
 const H = sha('a');
 const MIN = 60_000;
@@ -411,4 +420,344 @@ test('--max-bytes and GHX_MAX_BYTES cannot make ci wait spill: the summary is al
   assert.equal(r.json.spilled, undefined, r.stdout.slice(0, 200));
   WaitSummary.parse(r.json);
   assert.ok(r.json.results[0].diagnosis.jobs.length > 0, 'not compacted to the flag either');
+});
+
+test('PR-head approval is reported alongside a new red, and returns 16 when the other job passes', async () => {
+  for (const red of [true, false]) {
+    const { sim } = world(
+      [running(1, 'deploy', { status: 'waiting' }), done(running(2, 'test'), 0, red ? 'failure' : 'success')],
+      { required: ['deploy'] },
+      { deployments: { 600: [reviewerDeployment] } },
+    );
+    const r = await wait(sim, ['o/r#7', '--no-diagnose']);
+    assert.equal(r.exitCode, red ? EXIT.CI_RED : EXIT.CI_AWAITING_APPROVAL, r.stdout);
+    assert.equal(r.json.results[0].approvals[0].required, true);
+    assert.equal(sim.callsTo(/pending_deployments$/).length, 1);
+  }
+});
+
+test('a PR ignores a gated job without reading its deployment details', async () => {
+  const { sim } = world(
+    [running(1, 'deploy', { status: 'waiting' }), done(running(2, 'build'), 0)],
+    {
+      config: { version: 1, components: { app: {} }, ci: { ignore: ['deploy'] } },
+    },
+    { deployments: { 600: [reviewerDeployment] } },
+  );
+  const r = await wait(sim, ['o/r#7']);
+  assert.equal(r.exitCode, EXIT.OK, r.stdout);
+  assert.equal(r.json.results[0].approvals, undefined);
+  assert.equal(sim.callsTo(/pending_deployments$/).length, 0);
+});
+
+test('a waiting run on the PR head counts before its gated check appears', async () => {
+  const { sim } = world(
+    [done(running(1, 'build'), 0)],
+    {},
+    {
+      runs: { 600: { status: 'waiting' } },
+      deployments: { 600: [reviewerDeployment] },
+    },
+  );
+  const r = await wait(sim, ['o/r#7']);
+  assert.equal(r.exitCode, EXIT.CI_AWAITING_APPROVAL, r.stdout);
+  assert.equal(r.json.results[0].ci.phase, 'running');
+  assert.deepEqual(r.json.results[0].approvals[0].jobs, []);
+});
+
+test('a closed PR returns without reading deployment details', async () => {
+  const { sim } = world(
+    [running(1, 'deploy', { status: 'waiting' })],
+    {},
+    {
+      pr: { state: 'closed', head: H },
+      deployments: { 600: [reviewerDeployment] },
+    },
+  );
+  const r = await wait(sim, ['o/r#7']);
+  assert.equal(r.exitCode, EXIT.SUPERSEDED, r.stdout);
+  assert.equal(sim.callsTo(/pending_deployments$/).length, 0);
+  assert.equal(r.json.results[0].approvals, undefined);
+});
+
+test('changing the waiting job IDs refetches once and emits the new set', async () => {
+  const first = running(1, 'deploy', { status: 'waiting' });
+  const second = running(2, 'publish', { status: 'waiting' });
+  const { sim } = world([first], {}, { deployments: { 600: [reviewerDeployment] } });
+  sim.at(2 * MIN, (s) => ({ ...s, checks: { [H]: [first, second] } }));
+  sim.at(6 * MIN, (s) => ({ ...s, checks: { [H]: [done(first, 6 * MIN), done(second, 6 * MIN)] } }));
+  const r = await wait(sim, ['o/r#7', '--through-approval']);
+  assert.equal(r.exitCode, EXIT.OK, r.stdout);
+  assert.deepEqual(
+    events(r)
+      .filter((e) => e.type === 'approval')
+      .map((e) => [e.state, e.jobs]),
+    [
+      ['waiting', ['deploy']],
+      ['waiting', ['deploy', 'publish']],
+      ['cleared', ['deploy', 'publish']],
+    ],
+  );
+  assert.equal(sim.callsTo(/pending_deployments$/).length, 2);
+});
+
+test('a reported first failure continues to the gate, then through approval to settlement', async () => {
+  const deploy = running(1, 'deploy', { status: 'waiting' });
+  const { sim } = world(
+    [deploy, done(running(2, 'test'), 0, 'failure')],
+    {},
+    {
+      deployments: { 600: [reviewerDeployment] },
+    },
+  );
+  change(sim, 3 * MIN, done(deploy, 3 * MIN));
+  const args = ['o/r#7', '--no-diagnose'];
+  const first = await wait(sim, args);
+  assert.equal(first.exitCode, EXIT.CI_RED, first.stdout);
+  assert.deepEqual(first.json.results[0].next, ['ghx ci wait o/r#7 --no-diagnose']);
+  const resume = { artifacts: first.artifacts };
+  const gated = await wait(sim, args, resume);
+  assert.equal(gated.exitCode, EXIT.CI_AWAITING_APPROVAL, gated.stdout);
+  const through = await wait(sim, [...args, '--through-approval'], resume);
+  assert.equal(through.exitCode, EXIT.CI_RED, through.stdout);
+  assert.equal(through.json.results[0].reason, 'settled');
+});
+
+test('settled diagnoses a red while gated and waits for settlement with --through-approval', async () => {
+  const deploy = running(1, 'deploy', { status: 'waiting' });
+  const { sim } = world(
+    [deploy, done(running(2, 'test'), 0, 'failure')],
+    {},
+    {
+      deployments: { 600: [reviewerDeployment] },
+    },
+  );
+  change(sim, 3 * MIN, done(deploy, 3 * MIN));
+  const args = ['o/r#7', '--until', 'settled', '--no-diagnose'];
+  const r = await wait(sim, args);
+  assert.equal(r.exitCode, EXIT.CI_RED, r.stdout);
+  assert.equal(r.json.results[0].reason, 'red-while-gated');
+  assert.deepEqual(r.json.results[0].next, ['ghx ci why o/r#7']);
+  assert.equal(r.json.results[0].ci.failing[0].name, 'test');
+  const through = await wait(sim, [...args, '--through-approval'], { artifacts: r.artifacts });
+  assert.equal(through.exitCode, EXIT.CI_RED, through.stdout);
+  assert.equal(through.json.results[0].reason, 'settled');
+});
+
+for (const mode of ['first-failure', 'settled', 'mergeable']) {
+  test(`approval takes precedence over a shared red in ${mode}`, async () => {
+    const tests = ['src/a.test.ts > flaky on main'];
+    const failed = done(running(41, 'unit'), 0, 'failure', { tests });
+    const { sim } = world(
+      [failed, running(1, 'deploy', { status: 'waiting', runId: 601 })],
+      {
+        mainRuns: [
+          { id: 950, jobs: [{ ...failed, id: 9501, runId: 950, startedAt: -60 * MIN, completedAt: -50 * MIN }] },
+        ],
+      },
+      { deployments: { 601: [reviewerDeployment] } },
+    );
+    const r = await wait(sim, ['o/r#7', '--until', mode]);
+    assert.equal(r.exitCode, EXIT.CI_AWAITING_APPROVAL, r.stdout);
+    assert.equal(r.json.results[0].diagnosis.jobs[0].sameOnMain, 'same-tests');
+  });
+}
+
+test('first-failure reports a shared red before settlement with --through-approval', async () => {
+  const failed = done(running(41, 'unit'), 0, 'failure', { tests: ['src/a.test.ts > flaky on main'] });
+  const deploy = running(1, 'deploy', { status: 'waiting', runId: 601 });
+  const { sim } = world(
+    [failed, deploy],
+    {
+      mainRuns: [
+        { id: 950, jobs: [{ ...failed, id: 9501, runId: 950, startedAt: -60 * MIN, completedAt: -50 * MIN }] },
+      ],
+    },
+    { deployments: { 601: [reviewerDeployment] } },
+  );
+  change(sim, 30 * MIN, done(deploy, 30 * MIN));
+  const r = await wait(sim, ['o/r#7', '--through-approval']);
+  assert.equal(r.exitCode, EXIT.CI_RED_SHARED, r.stdout);
+  assert.equal(r.json.results[0].reason, 'first-failure');
+  assert.equal(r.json.results[0].approvals[0].gate, 'reviewers');
+});
+
+for (const ignore of [
+  ['advisory'],
+  [{ workflow: 'Advis*', name: '*', reason: 'advisory' }],
+  [{ workflow: 'Advisory [CI]', name: '**', reason: 'advisory' }],
+]) {
+  test(`a run-only gate respects ci.ignore ${JSON.stringify(ignore)}`, async () => {
+    const { sim } = world(
+      [done(running(1, 'build', { runId: 601 }), 0), done(running(2, 'advisory', { workflow: 'Advisory [CI]' }), 0)],
+      { config: { version: 1, components: { app: {} }, ci: { ignore } } },
+      { runs: { 600: { status: 'waiting' } }, deployments: { 600: [reviewerDeployment] } },
+    );
+    const r = await wait(sim, ['o/r#7']);
+    assert.equal(r.exitCode, EXIT.OK, r.stdout);
+    assert.equal(sim.callsTo(/pending_deployments$/).length, 0);
+  });
+}
+
+test('ignoring one job in Deploy preserves its run-only gate when another visible job is considered', async () => {
+  const { sim } = world(
+    [done(running(1, 'build', { runId: 601 }), 0), done(running(2, 'smoke', { workflow: 'Deploy' }), 0)],
+    {
+      config: {
+        version: 1,
+        components: { app: {} },
+        ci: { ignore: [{ workflow: 'Deploy', name: 'lint', reason: 'noise' }] },
+      },
+    },
+    { runs: { 600: { status: 'waiting' } }, deployments: { 600: [reviewerDeployment] } },
+  );
+  const r = await wait(sim, ['o/r#7']);
+  assert.equal(r.exitCode, EXIT.CI_AWAITING_APPROVAL, r.stdout);
+  assert.equal(sim.callsTo(/pending_deployments$/).length, 1);
+});
+
+test('a workflow wildcard preserves a run-only gate for a visible job with a slash', async () => {
+  const { sim } = world(
+    [
+      done(running(1, 'lint', { workflow: 'Deploy' }), 0),
+      done(running(2, 'smoke / production', { workflow: 'Deploy' }), 0),
+    ],
+    {
+      config: {
+        version: 1,
+        components: { app: {} },
+        ci: { ignore: [{ workflow: 'Deploy', name: '*', reason: 'noise' }] },
+      },
+    },
+    { runs: { 600: { status: 'waiting' } }, deployments: { 600: [reviewerDeployment] } },
+  );
+  const r = await wait(sim, ['o/r#7']);
+  assert.equal(r.exitCode, EXIT.CI_AWAITING_APPROVAL, r.stdout);
+  assert.equal(r.json.results[0].ci.counts.ignored, 1);
+});
+
+test('a transient read after the reviewer job changes does not block a timer job', async () => {
+  const deploy = running(1, 'deploy', { status: 'waiting' });
+  const timer = running(2, 'publish', { status: 'waiting' });
+  const { clock, sim } = world([deploy], {}, { deployments: { 600: [reviewerDeployment] } });
+  const first = await wait(sim, ['o/r#7']);
+  assert.equal(first.exitCode, EXIT.CI_AWAITING_APPROVAL, first.stdout);
+  const now = clock.monotonic();
+  sim.at(now, (s) => ({
+    ...s,
+    checks: { [H]: [done(deploy, now), timer] },
+    deployments: { 600: [{ environment: { name: 'publish' }, wait_timer: 1 }] },
+  }));
+  let reads = 0;
+  sim.override(
+    (a) => a.some((arg) => arg.endsWith('/pending_deployments')) && ++reads === 1,
+    () => ({ status: 502, exitCode: 1, stdout: '', stderr: 'gh: Bad Gateway (HTTP 502)' }),
+  );
+  change(sim, now + 3 * MIN, done(timer, now + 3 * MIN));
+  const resumed = await wait(sim, ['o/r#7'], { artifacts: first.artifacts });
+  assert.equal(resumed.exitCode, EXIT.OK, resumed.stdout);
+  assert.equal(reads, 2);
+});
+
+test('a run-only empty deployment list clears the PR-head gate', async () => {
+  const { sim } = world([done(running(1, 'build'), 0)], {}, { runs: { 600: { status: 'waiting' } } });
+  const r = await wait(sim, ['o/r#7']);
+  assert.equal(r.exitCode, EXIT.OK, r.stdout);
+  assert.equal(r.json.results[0].approvals, undefined);
+});
+
+for (const response of [502, 401, 422, 'unexpected shape'] as const) {
+  test(`persistent ${response} on deployment reads confirms unknown protection`, async () => {
+    const { sim } = world([running(1, 'deploy', { status: 'waiting' })]);
+    sim.override(
+      (argv) => argv.some((arg) => arg.endsWith('/pending_deployments')),
+      () =>
+        typeof response === 'number'
+          ? { status: response, exitCode: 1, stdout: '', stderr: `gh: deployment read failed (HTTP ${response})` }
+          : { status: 200, exitCode: 0, stdout: 'HTTP/2.0 200 OK\r\n\r\n[{"environment":{}}]', stderr: '' },
+    );
+    const r = await wait(sim, ['o/r#7'], { maxMs: 6 * MIN });
+    assert.equal(r.exitCode, EXIT.CI_AWAITING_APPROVAL, r.stdout);
+    const result = r.json.results[0];
+    assert.equal(result.reason, 'deployment-protection');
+    assert.equal(result.approvals[0].reviewers, null);
+    assert.ok(r.json.warnings.some((w: { code: string }) => w.code === 'APPROVAL_DETAILS_UNAVAILABLE'));
+    const calls = sim.callsTo(/pending_deployments$/);
+    assert.equal(calls.length, response === 502 ? 4 : 2);
+    if (response === 502) {
+      for (let i = 1; i < calls.length; i++) assert.ok(calls[i]!.at - calls[i - 1]!.at >= MIN);
+    }
+  });
+}
+
+test('a transient deployment error followed by a successful retry returns the gate without a warning', async () => {
+  const { sim } = world(
+    [running(1, 'deploy', { status: 'waiting' })],
+    {},
+    { deployments: { 600: [reviewerDeployment] } },
+  );
+  let reads = 0;
+  sim.override(
+    (a) => a.some((arg) => arg.endsWith('/pending_deployments')) && ++reads === 1,
+    () => ({ status: 502, exitCode: 1, stdout: '', stderr: 'gh: Bad Gateway (HTTP 502)' }),
+  );
+  const r = await wait(sim, ['o/r#7']);
+  assert.equal(reads, 2);
+  assert.equal(r.exitCode, EXIT.CI_AWAITING_APPROVAL, r.stdout);
+  assert.equal(r.json.results[0].reason, 'deployment-approval');
+  assert.ok(!(r.json.warnings ?? []).some((w: { code: string }) => w.code === 'APPROVAL_DETAILS_UNAVAILABLE'));
+});
+
+test('the full diagnosis records an unavailable deployment warning once per run', async () => {
+  const deploy = running(1, 'deploy', { status: 'waiting' });
+  const { sim } = world([deploy]);
+  sim.override(
+    (argv) => argv.some((arg) => arg.endsWith('/pending_deployments')),
+    () => ({ status: 403, exitCode: 1, stdout: '', stderr: 'gh: Forbidden (HTTP 403)' }),
+  );
+  change(sim, 6 * MIN, done(deploy, 6 * MIN, 'failure'));
+  const r = await wait(sim, ['o/r#7', '--through-approval']);
+  assert.equal(r.exitCode, EXIT.CI_RED, r.stdout);
+  const { warnings } = JSON.parse(readFileSync(r.json.diagnosisPath, 'utf8'));
+  assert.equal(warnings.filter((w: { code: string }) => w.code === 'APPROVAL_DETAILS_UNAVAILABLE').length, 1);
+});
+
+test('a rate-limited REST deployment read uses the core reset while the poller is on GraphQL', async () => {
+  const { sim } = world(
+    [running(1, 'deploy', { status: 'waiting' })],
+    {},
+    { deployments: { 600: [reviewerDeployment] } },
+  );
+  sim.override(
+    (argv) => argv.includes('repos/o/r/pulls/7'),
+    () => forbidden(),
+  );
+  const resetAt = sim.clock.now() + 7 * MIN;
+  let limited = true;
+  sim.override(
+    (argv) => limited && argv.some((arg) => arg.endsWith('/pending_deployments')),
+    () => {
+      limited = false;
+      return {
+        status: 403,
+        exitCode: 1,
+        stdout: [
+          'HTTP/2.0 403 Forbidden',
+          'x-ratelimit-resource: core',
+          'x-ratelimit-remaining: 0',
+          'x-ratelimit-limit: 5000',
+          `x-ratelimit-reset: ${resetAt / 1000}`,
+          '',
+          '{}',
+        ].join('\r\n'),
+        stderr: 'gh: API rate limit exceeded (HTTP 403)',
+      };
+    },
+  );
+  const r = await wait(sim, ['o/r#7']);
+  assert.equal(r.exitCode, EXIT.CI_AWAITING_APPROVAL, r.stdout);
+  const calls = sim.callsTo(/pending_deployments$/);
+  assert.equal(calls.length, 2);
+  assert.ok(calls[1]!.at - calls[0]!.at >= MIN);
+  assert.equal(events(r).find((e) => e.type === 'rate-limit')?.resetAt, new Date(resetAt).toISOString());
 });

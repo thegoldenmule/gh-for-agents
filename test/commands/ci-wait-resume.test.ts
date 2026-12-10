@@ -9,7 +9,7 @@ import { createShutdown } from '../../src/core/signals.ts';
 import { WaitSummary } from '../../src/schemas/ci.ts';
 import { EXIT } from '../contract/exit-table.ts';
 import { FakeClock, flush } from '../helpers/fake-clock.ts';
-import { GitHubSim, type SimCall, type SimJob, sha, startWait, wait } from './ci-wait-world.ts';
+import { GitHubSim, reviewerDeployment, type SimCall, type SimJob, sha, startWait, wait } from './ci-wait-world.ts';
 
 const H = sha('a');
 const H2 = sha('b');
@@ -434,4 +434,41 @@ test('a --check run stores the unfiltered expected set: an unfiltered re-run sti
   const second = await wait(sim, ['o/r#7'], { artifacts: first.artifacts });
   assert.notEqual(second.exitCode, EXIT.OK, second.stdout);
   assert.deepEqual(second.json.results[0].ci.expectedMissing, ['e2e']);
+});
+
+test('resuming a gated head reuses the cached deployment read', async () => {
+  const { sim, a } = world();
+  sim.at(0, (s) => ({
+    ...s,
+    checks: { [H]: [{ ...a, status: 'waiting' }] },
+    deployments: { 600: [reviewerDeployment] },
+  }));
+  const first = await wait(sim, ['o/r#7']);
+  assert.equal(first.exitCode, EXIT.CI_AWAITING_APPROVAL);
+  const again = await wait(sim, ['o/r#7'], { artifacts: first.artifacts });
+  assert.equal(again.exitCode, EXIT.CI_AWAITING_APPROVAL);
+  assert.equal(again.json.resumed, true);
+  assert.equal(again.json.results[0].approvals[0].environment, 'production');
+  assert.equal(sim.callsTo(/pending_deployments$/).length, 1);
+});
+
+test('resume preserves one empty deployment read across a transient failure', async () => {
+  const { clock, sim, a } = world();
+  set(sim, 0, [{ ...a, status: 'waiting' }]);
+  const shutdown = createShutdown();
+  const first = startWait(sim, ['o/r#7'], { shutdown });
+  await clock.advance(1_000);
+  assert.equal(sim.callsTo(/pending_deployments$/).length, 1);
+  shutdown.trigger('SIGTERM');
+  await clock.runUntil(first.isDone, { stepMs: 1_000, maxMs: MIN });
+  assert.equal((await first.p).exitCode, EXIT.SIGTERM);
+  let reads = 0;
+  sim.override(
+    (a) => a.some((arg) => arg.endsWith('/pending_deployments')) && ++reads === 1,
+    () => ({ status: 502, exitCode: 1, stdout: '', stderr: 'gh: Bad Gateway (HTTP 502)' }),
+  );
+  const again = await wait(sim, ['o/r#7'], { artifacts: first.artifacts });
+  assert.equal(again.exitCode, EXIT.CI_AWAITING_APPROVAL, again.stdout);
+  assert.equal(again.json.resumed, true);
+  assert.equal(reads, 2);
 });

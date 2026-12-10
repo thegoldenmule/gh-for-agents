@@ -15,10 +15,11 @@ export const OUTCOME_EXIT: Readonly<Record<Exclude<Outcome, 'interrupted'>, Exit
   'no-checks': ExitCode.NO_CHECKS,
   stalled: ExitCode.CI_STALLED,
   pending: ExitCode.CI_PENDING_RESUME,
+  'awaiting-approval': ExitCode.CI_AWAITING_APPROVAL,
 };
 
 /**
- * The aggregate of several targets: the first exit in 10 > 14 > 13 > 12 > 15 > 11 > 0 that any result
+ * The aggregate of several targets: the first exit in 10 > 16 > 14 > 13 > 12 > 15 > 11 > 0 that any result
  * has, and that result's outcome. `interrupted` is decided by the caller (it wins outright).
  */
 export function aggregate(results: readonly Pick<TargetSummary, 'outcome'>[]): {
@@ -47,6 +48,7 @@ export interface CommandShape {
   diagnose: boolean;
   compareMain: boolean;
   stream: boolean;
+  throughApproval?: boolean | undefined;
   foreground?: boolean | undefined;
   expectHead?: string | undefined;
   /** -R, when the repo came from the flag. */
@@ -64,6 +66,7 @@ export function identicalCommand(c: CommandShape): string {
   if (!c.compareMain) parts.push('--no-compare-main');
   if (c.stream) parts.push('--stream');
   if (c.expectHead) parts.push('--expect-head', c.expectHead);
+  if (c.throughApproval) parts.push('--through-approval');
   if (c.foreground) parts.push('--foreground');
   if (c.repo) parts.push('-R', c.repo);
   return parts.join(' ');
@@ -84,6 +87,8 @@ export interface NextInput {
   identical: string;
   /** Fix-the-file lines for runs GitHub rejected before any job ran (invalidRunNext); they replace a red's `next`. */
   workflowInvalid?: readonly string[];
+  /** Target to diagnose when CI is red while blocked on approval. */
+  gatedRedRef?: string | undefined;
 }
 
 export function nextFor(n: NextInput): string[] {
@@ -98,6 +103,7 @@ export function nextFor(n: NextInput): string[] {
     case 'red':
       // Neither a re-wait nor a rerun changes a rejected workflow file.
       if (n.workflowInvalid && n.workflowInvalid.length > 0) return [...n.workflowInvalid];
+      if (n.gatedRedRef) return [...rerunFlaky, `ghx ci why ${n.gatedRedRef}`];
       // An early red: the identical command continues to the next failure or to settle.
       return [...rerunFlaky, ...(n.settled ? [] : [n.identical])];
     case 'stalled':
@@ -111,6 +117,8 @@ export function nextFor(n: NextInput): string[] {
     case 'closed':
     case 'superseded':
       return n.prRef ? [`ghx pr status ${n.prRef}`] : [];
+    case 'awaiting-approval':
+      return [`${n.identical} --through-approval`];
     case 'pending':
     case 'interrupted':
       return [n.identical];
@@ -129,6 +137,17 @@ export function compactTarget(t: TargetSummary, level: number): TargetSummary {
     firstError: cut(j.firstError, 160),
   }));
   if (level === 1) return { ...t, diagnosis: t.diagnosis ? { ...t.diagnosis, jobs: short } : null };
+  if (t.approvals?.length) {
+    const approvals =
+      level >= 4
+        ? t.approvals.slice(0, 1).map((a) => ({
+            environment: cut(a.environment, 120),
+            url: a.url,
+            currentUserCanApprove: a.currentUserCanApprove,
+          }))
+        : t.approvals.slice(0, 2).map((a) => ('reviewers' in a ? { ...a, reviewers: null } : a));
+    t = { ...t, approvals };
+  }
   if (level === 2) {
     return {
       ...t,

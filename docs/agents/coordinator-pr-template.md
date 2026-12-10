@@ -13,6 +13,7 @@ When a subagent reports a rejection the template doesn't prevent, add one line h
 - A warning (`FIELD_RENAMED`, `COMPONENT_ALIAS`, `REDIRECTED`, …) means ghx fixed it and the call worked. Use the named form next time.
 - **Wait in the foreground.** You can't be woken by a background task, so never use `run_in_background` or Monitor for CI. Run `ghx ci wait <pr> --foreground` with Bash `timeout: 600000`. It returns within 9 minutes. On exit 15, re-run the identical command. Run one wait per PR; never start a second one on the same PR.
 - **To merge:** `ghx pr land <pr> --foreground` waits until the PR is mergeable, then merges. It never merges on red CI. On exit 15, re-run it. <Delete this line if the subagent must not merge.>
+- On exit 16 (`awaiting-approval`), report the deployment run URL to the parent (`results[].approvals[].url` or `wait.approvals[].url`). Leave approval to the reviewers.
 - If CI is red (exit 10), the summary has the diagnosis; `ghx ci why <pr>` gives more. Fix, push, and wait again.
 - **Don't hand back while a wait or land is running.** Hand back when it has returned with an outcome, or when you're blocked.
 - **Report:** the PR ref (`owner/repo#N`), its head SHA, the last wait or land outcome and exit code, and any ghx error code or warning you hit.

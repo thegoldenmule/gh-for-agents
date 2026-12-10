@@ -12,16 +12,18 @@ import { runWait, type SettleHook, selfReturnAt } from '../../ci/wait/driver.ts'
 import type { ExpectedDef } from '../../ci/wait/expected.ts';
 import { createMergeGate } from '../../ci/wait/mergeable.ts';
 import { compactTarget, fitDocument, shellArg } from '../../ci/wait/summary.ts';
+import { parseWaitTarget } from '../../ci/wait/targets.ts';
 import { MergeMethod } from '../../config/sections/_shared.ts';
 import { defineStreamCommand, type StreamContext } from '../../core/command.ts';
 import { GhxError, toErrorObject } from '../../core/errors.ts';
 import { ExitCode as Exit, type ExitCode } from '../../core/exit.ts';
 import { DEFAULT_MAX_BYTES } from '../../core/output.ts';
+import { DEFAULT_HOST, repoArg, repoSlug } from '../../gh/types.ts';
 import { MergePlan } from '../../policy/schemas.ts';
 import { planMerge } from '../../pr/merge/plan.ts';
 import { waitForQueue } from '../../pr/merge/queue.ts';
 import { PrMergeOutput } from '../../pr/merge/schema.ts';
-import { TargetSummary, WaitEvent } from '../../schemas/ci.ts';
+import { TargetSummary, ThroughApproval, WaitEvent } from '../../schemas/ci.ts';
 import { Sha, ShaInput } from '../../schemas/common.ts';
 import { mergePr } from './merge.ts';
 
@@ -45,6 +47,7 @@ const Input = z.strictObject({
       'Delete the same-repo head branch after merging (default: merge.deleteBranch); remote ref only. ' +
         'Not needed when the repo deletes head branches on merge: headBranch reports the state either way',
     ),
+  throughApproval: ThroughApproval,
   foreground: z
     .boolean()
     .default(false)
@@ -69,6 +72,7 @@ export const LandSummary = z.object({
       'would-merge',
       'would-queue',
       'not-merged',
+      'awaiting-approval',
       'queue-dropped',
       'pending',
       'interrupted',
@@ -77,6 +81,7 @@ export const LandSummary = z.object({
       'merged (directly, or by the merge queue: merge.queue is set); already-merged (at the evaluated head); ' +
         'would-merge (--dry-run); would-queue (--dry-run: it would be added to the merge queue); not-merged ' +
         '(see reason, wait, error); queue-dropped (the merge queue removed it without merging: see error); ' +
+        'awaiting-approval (exit 16: a PR-head deployment is gated, see wait.approvals); ' +
         'pending (exit 15: re-run the identical command; reason in-merge-queue once it is queued); interrupted',
     ),
   exitCode: z.number().int(),
@@ -84,7 +89,7 @@ export const LandSummary = z.object({
     .string()
     .nullable()
     .describe(
-      "Why it did not merge: the wait's reason (first-failure, settled, merge-blocked, …), in-merge-queue, or the merge error code",
+      "Why it did not merge: the wait's reason (red-while-gated, settled, merge-blocked, …), in-merge-queue, or the merge error code",
     ),
   headSha: Sha.nullable().describe('The head the wait judged and the merge was pinned to'),
   wait: TargetSummary.nullable().describe('The ci wait --until mergeable result: CI, diagnosis, merge gate'),
@@ -107,14 +112,17 @@ type Flags = z.output<typeof Input>;
 type Judged = { defs: readonly ExpectedDef[]; agedOut: readonly string[] };
 
 /** The identical command, for `pending` and `interrupted`. */
-function landCommand(i: Flags): string {
+function landCommand(i: Flags, globals: { repo?: string | undefined; dryRun?: boolean } = {}): string {
   const parts = ['ghx', 'pr', 'land', shellArg(i.pr)];
   if (i.expectHead) parts.push('--expect-head', i.expectHead);
   if (i.method) parts.push('--method', i.method);
   if (i.override?.length) parts.push('--override', shellArg(i.override.join(',')));
   if (i.reason) parts.push('--reason', shellArg(i.reason));
   if (i.deleteBranch !== undefined) parts.push(i.deleteBranch ? '--delete-branch' : '--no-delete-branch');
+  if (i.throughApproval) parts.push('--through-approval');
   if (i.foreground) parts.push('--foreground');
+  if (globals.repo) parts.push('-R', shellArg(globals.repo));
+  if (globals.dryRun) parts.push('--dry-run');
   return parts.join(' ');
 }
 
@@ -169,6 +177,8 @@ export default defineStreamCommand({
     'ci wait --until mergeable, then pr merge, in one call. The wait binds one head (--expect-head, or the ' +
     'local HEAD when the cwd is on the PR branch and pushed) only once the PR head itself is that SHA (exit ' +
     '12, EXPECT_HEAD_NOT_SEEN, if it never is) and stops with exit 12 if the head moves; the ' +
+    'wait stops at a PR-head deployment gate unless --through-approval is set. An unshared CI failure at the gate ' +
+    'returns red-while-gated (exit 10). Otherwise the gate returns awaiting-approval (exit 16). The ' +
     "merge is pinned to that head and runs pr merge's policy checks. Never merges on red CI (exit 10, with " +
     'the diagnosis), no checks or a conflict (13), a stall (14), a moved head (12) or a merge refusal ' +
     '(error: MERGE_BLOCKED exit 9 or 6, HEAD_MOVED 9). Where the base branch has a merge queue, the PR is ' +
@@ -194,6 +204,10 @@ export default defineStreamCommand({
     'headSha',
     'wait.ci.state',
     'wait.ci.failing.name',
+    'wait.approvals.environment',
+    'wait.approvals.url',
+    'wait.approvals.currentUserCanApprove',
+    'wait.approvals.waitingSec',
     'wait.diagnosis.jobs.job',
     'wait.diagnosis.jobs.firstError',
     'wait.merge.blockers',
@@ -213,7 +227,16 @@ export default defineStreamCommand({
   ],
   exitCode: (s) => s.exitCode as ExitCode,
   async *run(input, ctx) {
-    const again = landCommand(input);
+    const target = parseWaitTarget(input.pr);
+    const resolved = target.kind === 'pr' ? await ctx.repo({ ref: target.repo }) : undefined;
+    const repo =
+      resolved?.source === 'flag'
+        ? resolved.repo.host === DEFAULT_HOST
+          ? repoSlug(resolved.repo)
+          : repoArg(resolved.repo)
+        : undefined;
+    const globals = { repo, dryRun: ctx.dryRun };
+    const again = landCommand(input, globals);
     // One self-return for the whole call: the CI wait and the merge queue wait share the 9 minutes.
     const returnAt = selfReturnAt(ctx, input.foreground, ctx.clock.monotonic());
     const mergeGate = createMergeGate(ctx, { compareMain: true, useAgedOut: true });
@@ -232,6 +255,7 @@ export default defineStreamCommand({
         compareMain: true,
         stream: false,
         foreground: input.foreground,
+        throughApproval: input.throughApproval,
         expectHead: input.expectHead,
         // Land the expected head itself: never one the PR's commits list suggests it moved past (issue #12).
         exactHead: true,
@@ -253,12 +277,22 @@ export default defineStreamCommand({
     let doc: Omit<LandSummary, 'wait'>;
     if (t.outcome === 'pending' || t.outcome === 'interrupted') {
       doc = { ...base, outcome: t.outcome, exitCode: waited.exitCode, reason: t.reason, next: [again] };
+    } else if (t.outcome === 'awaiting-approval') {
+      const next = [landCommand({ ...input, throughApproval: true }, globals)];
+      t.next = next;
+      doc = {
+        ...base,
+        outcome: t.outcome,
+        exitCode: Exit.CI_AWAITING_APPROVAL,
+        reason: t.reason,
+        next,
+      };
     } else if (!mergeable(t)) {
       const next = waitNext(t, again);
       // The pushed local HEAD never became the head (a stale checkout; someone pushed on top): after
       // checking it, landing the head as it is takes an explicit --expect-head.
       if (t.reason === 'expect-head-not-seen' && !input.expectHead && t.headSha) {
-        next.push(landCommand({ ...input, expectHead: t.headSha.slice(0, 7) }));
+        next.push(landCommand({ ...input, expectHead: t.headSha.slice(0, 7) }, globals));
       }
       doc = { ...base, outcome: 'not-merged', exitCode: waited.exitCode, reason: t.reason, next };
     } else {
@@ -273,7 +307,7 @@ export default defineStreamCommand({
             exitCode: Exit.OK,
             reason: m.decision === 'queued' ? 'already-queued' : null,
             plan: m.plan,
-            next: already ? [] : [again],
+            next: already ? [] : [landCommand(input, { repo })],
           };
         } else if (m.out.queued) {
           // The self-return came while the PR is in the merge queue: the identical command resumes the wait.

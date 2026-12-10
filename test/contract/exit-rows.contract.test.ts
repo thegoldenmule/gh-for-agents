@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { createShutdown } from '../../src/core/signals.ts';
 import { type Recorded, recordingRunner, writeScenario } from '../commands/ci-wait-record.ts';
-import { drive, GitHubSim, type SimState, sha, startWait } from '../commands/ci-wait-world.ts';
+import { drive, GitHubSim, reviewerDeployment, type SimState, sha, startWait } from '../commands/ci-wait-world.ts';
 import { FakeClock } from '../helpers/fake-clock.ts';
 import { scratchDir } from '../helpers/harness.ts';
 import { spawnGhx } from '../helpers/spawn.ts';
@@ -163,4 +163,18 @@ test('exit 13 (no-checks): nothing registered within the grace, on a resumed wai
   assert.equal(r.exitCode, EXIT.NO_CHECKS, r.stdout + r.stderr);
   assert.equal(r.json.outcome, 'no-checks');
   assert.equal(r.json.resumed, true);
+});
+
+test('exit 16 (CI_AWAITING_APPROVAL): a considered job needs a deployment review', async () => {
+  const state: SimState = {
+    pr: { state: 'open', head: H },
+    checks: { [H]: [{ id: 1, runId: 10, name: 'deploy', status: 'waiting' }] },
+    deployments: { 10: [reviewerDeployment] },
+  };
+  const scenario = await recordFull(state, ['o/r#7'], EXIT.CI_AWAITING_APPROVAL);
+  const r = await spawnWait(scenario, ['o/r#7']);
+  assert.equal(r.exitCode, EXIT.CI_AWAITING_APPROVAL, r.stdout + r.stderr);
+  assert.equal(r.json.outcome, 'awaiting-approval');
+  assert.equal(r.json.results[0].approvals[0].url, 'https://github.com/o/r/actions/runs/10');
+  assert.deepEqual(r.json.results[0].next, ['ghx ci wait o/r#7 --through-approval']);
 });
