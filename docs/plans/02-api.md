@@ -154,6 +154,7 @@ const CiSummary = z.object({ headSha: Sha, forHeadSha: z.literal(true),
   state: z.enum(["green","red","pending","no-checks"]), phase: z.enum(["registering","partial","running","settled"]),
   counts: z.object({ pass: z.number(), fail: z.number(), pending: z.number(), skipped: z.number(), cancelled: z.number(), neutral: z.number(), ignored: z.number() }),
   failing: z.array(FailingCheck), pending: z.array(Check.pick({ name: true, workflow: true, status: true, required: true })),
+  pendingApprovals: z.array(PendingApproval).min(1).max(5).optional(),  // pr status and ci why (§4.1, §12)
   ignored: z.array(z.string()), expectedMissing: z.array(ExpectedCheck),
   eta: z.object({ seconds: z.number(), p90Seconds: z.number(), basis: z.string() }).nullable(), next: z.array(z.string()) });
 ```
@@ -425,6 +426,7 @@ const PrStatusOutput = z.object({ ref: PrRef, url: z.string(), number: z.number(
 
   Bot inline items keep their path and line (§8c3).
 - **Merge fields.** `merge.*` uses the same policy engine as `pr merge` (§8), so `ready` answers §8a.
+- **Deployment approvals.** When a considered head check is waiting, `pr status` reads pending deployments once per distinct waiting run, up to five runs per PR, within that PR's deadline share: the pass is capped at 10 s or half the time left, whichever is less, and each read is made once (no retry). A failed or skipped read adds an `APPROVAL_DETAILS_UNAVAILABLE` warning to the PR and still reports the run, as an entry with `environment: null`, `gate: "unknown"` and `reviewers: null`, so a waiting run never drops out of `ci.pendingApprovals`. The entries are full `PendingApproval` objects (up to about 1.5 KB each), which can push a many-PR `{results}` document toward the spill threshold sooner. When there are entries, `ci.pendingApprovals` contains up to five `PendingApproval` objects (§11.9). Each includes the environment, run URL, waiting jobs, gate and reviewer details. `waitingSince` approximates the start of the wait from a job timestamp or the time ghx first saw it. `--brief` keeps `environment`, `url`, `currentUserCanApprove`, `waitingSince` and `waitingSec` for each entry.
 - **Truncation.**
   - Per-item caps: description 1,000, comment 500, finding 600, summary 400.
   - If the document is still over 16 KB, ghx drops resolved-finding bodies, then the oldest comment bodies, counts them in `omitted`, and adds a hint pointing to `pr feedback`.
@@ -463,6 +465,7 @@ All calls use the read-mode client, `gh graphql` and `gh api` GET only.
 6. **Expected set and ETA** (§11.3, §11.6), from cache.
 7. **Shared-with-main** for failing Actions checks, unless `--no-compare-main`. At most 5 jobs: `actions/jobs/{id}` and logs **[G-LOGS]**, plus the main run, jobs and logs.
 8. **`release-includes`:** `releases/latest` plus `compare`.
+9. **Deployment approvals**, only when a considered head check is `waiting`: `actions/runs/{id}/pending_deployments` once per distinct waiting run, at most 5 runs (§4.1).
 
 A green PR costs 2 GraphQL calls. A red one costs about 3 REST calls per failing job (versus 5–8 calls in §8b).
 
@@ -1211,6 +1214,8 @@ Run and branch targets carry Actions checks only (commit statuses come with a PR
 
 A run GitHub rejected before any job ran (§1.5) is red in `ci` and listed in `nonActionsFailing`, which holds every red check without a job log to diagnose (commit statuses, other apps' checks, and these runs); `next` leads with fixing its file.
 
+Waiting checks, or a run target whose own status is `waiting`, trigger the same bounded deployment reads as `pr status` (§4.1). When `ci.pendingApprovals` has entries, `next` includes `ghx ci wait <target> --through-approval`. A failed deployment read adds an `APPROVAL_DETAILS_UNAVAILABLE` warning.
+
 Answers "why is CI red?" in one call (§5.1, §9.1).
 
 ```ts
@@ -1230,7 +1235,7 @@ const CiWhyOutput = z.object({ ref: PrRef.nullable(), target: z.string(), headSh
 
 With the defaults, 5 jobs fit under 16 KB; the spill is the safety net.
 
-`--brief` keeps `target`, `headSha`, `ci.state`, `ci.counts`, and per failing job `job`, `step`, `firstError`, `tests`, `sameOnMain.verdict`, `flake.score`, `flake.signals` and `logPath`, plus `next`.
+`--brief` keeps `target`, `headSha`, `ci.state`, `ci.counts`, the approval fields listed in §4.1, and per failing job `job`, `step`, `firstError`, `tests`, `sameOnMain.verdict`, `flake.score`, `flake.signals` and `logPath`, plus `next`.
 
 **Log processing:**
 1. Fetch the raw job log over REST.
