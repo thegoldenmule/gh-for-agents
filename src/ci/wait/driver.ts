@@ -1150,6 +1150,24 @@ export async function* runWait(
       { cfg, diagnosis, stalled, approvals: deployments.confirmed },
     );
     r.lastDecision = d;
+    const blocking = deployments.confirmed.find(isBlocking);
+    if (
+      o.throughApproval &&
+      blocking &&
+      r.lease &&
+      (!d || d.outcome === 'stalled') &&
+      (!res.pull || res.pull.headSha === st.boundSha)
+    ) {
+      // Approval precedes a stall for the follower, even when this poll ends the leader's wait.
+      st.liveApproval = {
+        lease: r.lease.nonce,
+        headRef: res.pull?.headRef ?? null,
+        check: globs,
+        includeRequired,
+        summary: summarise(r, 'pending', blockingReason(blocking), null),
+      };
+    }
+
     // The gate's settled clock counts only while CI stays settled: a tick that does not reach the gate (a
     // ci rerun in progress, new checks registering) restarts it, here and on disk.
     if (!d?.gate) st.gateSettledSince = null;
@@ -1190,17 +1208,6 @@ export async function* runWait(
         finish(r, d.outcome, conflict ? 'merge-conflict' : d.reason, d);
         return;
       }
-    }
-    const blocking = deployments.confirmed.find(isBlocking);
-    if (o.throughApproval && blocking && r.lease && (!res.pull || res.pull.headSha === st.boundSha)) {
-      // decide() already returned on red. Share this observation without ending the leader's wait.
-      st.liveApproval = {
-        lease: r.lease.nonce,
-        headRef: res.pull?.headRef ?? null,
-        check: globs,
-        includeRequired,
-        summary: summarise(r, 'pending', blockingReason(blocking), null),
-      };
     }
     save(r);
     const iv = pollInterval({
@@ -1319,23 +1326,13 @@ export async function* runWait(
     const loaded = r.store.load(boundKey(r.target, sha), sha);
     if (loaded.kind !== 'hit') return false;
     const { terminal, liveApproval, configFingerprint, boundSha, savedAt } = loaded.state;
-    if (terminal && savedAt >= follower.since && answers(r, terminal)) {
-      if (configFingerprint !== r.configFingerprint) {
-        configChanged(r, 'the wait it follows judged');
-        return false;
-      }
-      r.st = loaded.state;
-      r.summary = terminal.summary;
-    } else {
-      if (
-        o.throughApproval ||
-        !liveApproval ||
-        liveApproval.lease !== follower.nonce ||
-        configFingerprint !== r.configFingerprint ||
-        !sameSelection(liveApproval.check) ||
-        liveApproval.includeRequired !== includeRequired
-      )
-        return false;
+    if (
+      !o.throughApproval &&
+      liveApproval?.lease === follower.nonce &&
+      configFingerprint === r.configFingerprint &&
+      sameSelection(liveApproval.check) &&
+      liveApproval.includeRequired === includeRequired
+    ) {
       const expected = o.expectHead ?? (r.defaultLooked ? null : await localHeadDefault(r, liveApproval.headRef));
       if (expected && !boundSha.startsWith(expected.toLowerCase())) return false;
       r.st = loaded.state;
@@ -1344,6 +1341,14 @@ export async function* runWait(
         outcome: 'awaiting-approval',
         next: [`${identical()} --through-approval`],
       };
+    } else {
+      if (!terminal || savedAt < follower.since || !answers(r, terminal)) return false;
+      if (configFingerprint !== r.configFingerprint) {
+        configChanged(r, 'the wait it follows judged');
+        return false;
+      }
+      r.st = loaded.state;
+      r.summary = terminal.summary;
     }
     r.following = null;
     return true;

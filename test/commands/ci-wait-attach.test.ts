@@ -221,3 +221,25 @@ test('a follower returns a confirmed approval while its through-approval leader 
   await clock.runUntil(leader.isDone, { stepMs: 5_000, maxMs: 20 * MIN });
   assert.equal((await leader.p).exitCode, EXIT.OK);
 });
+
+test('a follower can stop on a gate discovered on the through leader’s final poll', async () => {
+  const { clock, sim, a, b } = world();
+  sim.at(2 * MIN, (s) => ({
+    ...s,
+    checks: {
+      [H]: [
+        { ...a, status: 'waiting' },
+        { ...b, startedAt: -360 * MIN },
+      ],
+    },
+    deployments: { 600: [reviewerDeployment] },
+  }));
+  const leader = startWait(sim, ['o/r#7', '--through-approval']);
+  await clock.advance(10_000);
+  const follower = startWait(sim, ['o/r#7'], { artifacts: leader.artifacts });
+  await clock.runUntil(() => leader.isDone() && follower.isDone(), { stepMs: 5_000, maxMs: 5 * MIN });
+  assert.equal((await leader.p).exitCode, EXIT.CI_STALLED);
+  const r = await follower.p;
+  assert.equal(r.exitCode, EXIT.CI_AWAITING_APPROVAL, r.stdout);
+  assert.deepEqual(r.json.results[0].approvals[0].jobs, ['unit']);
+});
