@@ -981,7 +981,7 @@ Why not Monitor:
 
 Aggregate precedence is 10 > 16 > 14 > 13 > 12 > 15 > 11 > 0. On one target with a confirmed blocking deployment, first-failure mode reports a new unshared failure once. The identical command then returns exit 16, or waits for approval with `--through-approval`. In settled and mergeable modes (including `pr land`), an unshared failure returns exit 10 with reason `red-while-gated` and a `ghx ci why` command. With `--through-approval`, these modes wait for settlement. A blocking deployment takes precedence over failures shared with main (16 before 11).
 
-**PR landing.** For a gated PR-head check, `pr land` returns `awaiting-approval` before attempting a merge. Read `wait.approvals` or re-run the land command with `--through-approval`. This applies to non-required checks too, subject to `ci.ignore`.
+**PR landing.** For a gated PR-head check, `pr land` returns `awaiting-approval` before attempting a merge unless an unshared failure takes precedence. Read `wait.approvals` or re-run the land command with `--through-approval`. This applies to non-required checks too, subject to `ci.ignore`.
 
 **Stall rules.** A waiting job is never stalled. Stall detection is an early exit. It is not the safety net. GitHub cancels jobs at `timeout-minutes` (default 360) and queued jobs after 24 h, and `cancelled` counts as red, so ghx never waits forever. A check is stalled when any of these holds (the third rule, for required or config checks that never register, is in §11.3):
 - **Running too long:** it has run longer than `max(3 × p90, p90 + 15 min)` of its baseline. On a first run with no baseline, ghx uses the job's `timeout-minutes` from the workflow file, or 360 min.

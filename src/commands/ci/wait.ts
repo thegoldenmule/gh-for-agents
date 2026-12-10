@@ -71,7 +71,8 @@ export default defineStreamCommand({
     'spilled: it is compacted to 16 KB, and --max-bytes and GHX_MAX_BYTES are ignored. ci.ignore does not ' +
     'apply to run:<id>, which names the run: its ignored jobs are waited on and counted (the result notes ' +
     'ignoredByConfig: true), so a failing advisory run gives red (exit 10). PR and branch targets, and ' +
-    'the merge gate, keep ci.ignore. A deployment approval returns exit 16 with results[].approvals. Use --through-approval to keep waiting.',
+    'the merge gate, keep ci.ignore. A deployment approval returns exit 16 with results[].approvals. In settled and mergeable modes, ' +
+    'an unshared failure alongside the approval returns exit 10 with reason red-while-gated. Use --through-approval to keep waiting.',
   kind: 'read',
   input: Input,
   positionals: ['targets'],

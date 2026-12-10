@@ -89,7 +89,7 @@ export const LandSummary = z.object({
     .string()
     .nullable()
     .describe(
-      "Why it did not merge: the wait's reason (first-failure, settled, merge-blocked, …), in-merge-queue, or the merge error code",
+      "Why it did not merge: the wait's reason (red-while-gated, settled, merge-blocked, …), in-merge-queue, or the merge error code",
     ),
   headSha: Sha.nullable().describe('The head the wait judged and the merge was pinned to'),
   wait: TargetSummary.nullable().describe('The ci wait --until mergeable result: CI, diagnosis, merge gate'),
@@ -177,7 +177,8 @@ export default defineStreamCommand({
     'ci wait --until mergeable, then pr merge, in one call. The wait binds one head (--expect-head, or the ' +
     'local HEAD when the cwd is on the PR branch and pushed) only once the PR head itself is that SHA (exit ' +
     '12, EXPECT_HEAD_NOT_SEEN, if it never is) and stops with exit 12 if the head moves; the ' +
-    'wait returns awaiting-approval (exit 16) for a PR-head deployment gate unless --through-approval is set. The ' +
+    'wait stops at a PR-head deployment gate unless --through-approval is set. An unshared CI failure at the gate ' +
+    'returns red-while-gated (exit 10). Otherwise the gate returns awaiting-approval (exit 16). The ' +
     "merge is pinned to that head and runs pr merge's policy checks. Never merges on red CI (exit 10, with " +
     'the diagnosis), no checks or a conflict (13), a stall (14), a moved head (12) or a merge refusal ' +
     '(error: MERGE_BLOCKED exit 9 or 6, HEAD_MOVED 9). Where the base branch has a merge queue, the PR is ' +
