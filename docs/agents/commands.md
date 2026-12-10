@@ -107,7 +107,7 @@ Flags:
 - `--until <first-failure|settled|mergeable>` (default `"first-failure"`): first-failure: return at the first new failure or settled green; settled: wait for everything; mergeable: settled, then the merge CI gate (PR targets only; a branch or run is a usage error)
 - `--any` (default `false`): Return when the first target reaches a terminal state
 - `--on-head-change <restart|stop|stay>`: On a head change: restart (PR default), stop (exit 12) or stay (branch default)
-- `--check <string>` (repeatable): Only checks whose name matches (repeatable; globs); under --until mergeable, required checks always count
+- `--check <string>` (repeatable): Only checks whose name matches (repeatable). On a run target, a glob that matches some jobs settles once those complete; name a later job exactly to wait for it. Under --until mergeable, required checks always count
 - `--diagnose` (default `true`): Diagnose each failure as it lands; --no-diagnose skips it
 - `--compare-main` (default `true`): Compare failures with the default branch; --no-compare-main skips it
 - `--stream` (default `false`): Print every event as NDJSON (for humans; agents use the default)

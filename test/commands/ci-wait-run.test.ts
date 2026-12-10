@@ -1,6 +1,6 @@
 // ci wait run:<id> (02 §11, §11.5): one workflow run, without a PR. It reads the run and its latest jobs
-// (both conditional), expects nothing beyond them, and never settles while the run itself is going: jobs
-// that `needs` others, or a rerun's new attempt, come later. ci.ignore does not apply to a named run (#16).
+// (both conditional) and waits for run completion unless --check selects specific jobs.
+// Jobs with dependencies can appear later. ci.ignore does not apply to a named run (#16).
 // Also: targets ci wait refuses before any call, and the no-checks of a PR that conflicts with its base.
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
@@ -104,6 +104,42 @@ test('run:<id>: every listed job done while the run is still going is not settle
     `${r.json.results[0].elapsedSec} s: not green before the run ended`,
   );
   assert.equal(r.json.results[0].ci.counts.pass, 2);
+});
+
+test('run:<id> --check classify settles on the first poll while apply is queued', async () => {
+  const sim = new GitHubSim(new FakeClock(), state([job(1, 'classify'), job(2, 'apply', { status: 'queued' })]));
+  const r = await wait(sim, [`run:${RUN}`, '--check', 'classify', '--foreground', '-R', 'o/r']);
+  assert.equal(r.exitCode, EXIT.OK, r.stdout);
+  const { ci } = r.json.results[0];
+  assert.equal(ci.phase, 'settled');
+  assert.equal(ci.state, 'green');
+  assert.equal(ci.counts.pass, 1);
+  assert.equal(ci.counts.pending, 0);
+  assert.equal(sim.callsTo(`repos/o/r/actions/runs/${RUN}/jobs`).length, 1);
+});
+
+test('run:<id> --foreground reports running and pending when all listed jobs have passed on an open run', async () => {
+  const sim = new GitHubSim(new FakeClock(), state([job(1, 'build')], { runs: { [RUN]: { status: 'in_progress' } } }));
+  const r = await wait(sim, [`run:${RUN}`, '--foreground', '-R', 'o/r']);
+  assert.equal(r.exitCode, EXIT.CI_PENDING_RESUME, r.stdout);
+  const { ci } = r.json.results[0];
+  assert.equal(ci.phase, 'running');
+  assert.equal(ci.state, 'pending');
+  assert.equal(ci.counts.pass, 1);
+  assert.equal(ci.counts.pending, 0);
+});
+
+test('run:<id> with a matched glob and a later exact --check waits until the later job completes', async () => {
+  const initial = [job(1, 'classify'), job(2, 'other', { status: 'queued' })];
+  const sim = new GitHubSim(new FakeClock(), state(initial));
+  sim.at(2 * MIN, (s) => ({ ...s, checks: { [H]: [...initial, job(3, 'apply', { status: 'in_progress' })] } }));
+  sim.at(4 * MIN, (s) => ({ ...s, checks: { [H]: [...initial, job(3, 'apply', { completedAt: 4 * MIN })] } }));
+  const r = await wait(sim, [`run:${RUN}`, '--check', 'class*', '--check', 'apply', '--foreground', '-R', 'o/r']);
+  assert.equal(r.exitCode, EXIT.OK, r.stdout);
+  const t = r.json.results[0];
+  assert.ok(t.elapsedSec >= 4 * 60);
+  assert.equal(t.ci.phase, 'settled');
+  assert.equal(t.ci.counts.pass, 2);
 });
 
 test('run:<id>: a queued run with no jobs yet keeps waiting past the grace (not no-checks)', async () => {

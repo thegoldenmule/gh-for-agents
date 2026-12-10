@@ -41,7 +41,7 @@ const Input = z.strictObject({
     .array(z.string().min(1))
     .optional()
     .describe(
-      'Only checks whose name matches (repeatable; globs); under --until mergeable, required checks always count',
+      'Only checks whose name matches (repeatable). On a run target, a glob that matches some jobs settles once those complete; name a later job exactly to wait for it. Under --until mergeable, required checks always count',
     ),
   diagnose: z.boolean().default(true).describe('Diagnose each failure as it lands; --no-diagnose skips it'),
   compareMain: z
