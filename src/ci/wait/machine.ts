@@ -262,9 +262,9 @@ export interface Decision {
 }
 
 /** Every red check diagnosed with a shared-with-main verdict (02 §1.5): red-shared; otherwise red. */
-export function redOutcome(
-  red: readonly Check[],
-  diagnosis: (c: Check) => FailingJob | undefined,
+export function redOutcome<C extends Pick<Check, 'jobId'>>(
+  red: readonly C[],
+  diagnosis: (c: C) => FailingJob | undefined,
 ): 'red' | 'red-shared' {
   const shared = red.every((c) => {
     const d = diagnosis(c);

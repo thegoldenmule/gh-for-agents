@@ -16,7 +16,7 @@ import type { ArtifactStore } from '../../core/artifacts.ts';
 import type { Clock } from '../../core/clock.ts';
 import { secureHex } from '../../core/random.ts';
 import type { RepoRef } from '../../gh/types.ts';
-import { Bucket, CiPhase, FailingJob, Outcome, TargetSummary } from '../../schemas/ci.ts';
+import { Bucket, Check, CiPhase, FailingJob, Outcome, TargetSummary } from '../../schemas/ci.ts';
 import { Sha } from '../../schemas/common.ts';
 import { ApprovalCache } from '../approvals.ts';
 import type { BaselineStats } from './eta.ts';
@@ -103,7 +103,15 @@ export const WaitStateSchema = z.object({
       check: z.array(z.string()),
       includeRequired: z.boolean(),
       // Older observations were only published when there were no failures.
-      red: z.object({ outcome: z.enum(['red', 'red-shared']), failureKeys: z.array(z.string()) }).optional(),
+      red: z
+        .object({
+          outcome: z.enum(['red', 'red-shared']),
+          failureKeys: z.array(z.string()),
+          // A through leader can exhaust its diagnosis budget or skip comparison. Keep the checks
+          // needed to finish that comparison without polling the target again.
+          uncompared: z.array(Check).optional(),
+        })
+        .optional(),
       summary: TargetSummary,
     })
     .optional(),
