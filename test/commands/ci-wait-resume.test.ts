@@ -115,6 +115,43 @@ test('a re-run after `ci rerun` on the same SHA waits for the new attempt instea
   assert.equal(second.json.resumed, true);
 });
 
+test('a resumed wait gives a failed-jobs rerun time to register its new checks', async (t) => {
+  const { clock, sim, a } = world();
+  set(sim, 0, [{ ...a, status: 'completed', conclusion: 'failure', completedAt: 0 }]);
+  const first = startWait(sim, ['o/r#7']);
+  assert.equal((await first.p).exitCode, EXIT.CI_RED);
+  const path = join(first.artifacts, 'github.com', 'o', 'r', 'ci-wait', `pr-7-${H}.json`);
+  const saved = JSON.parse(readFileSync(path, 'utf8'));
+  delete saved.machine.emptySince; // A state file written before the empty-check timer existed.
+  writeFileSync(path, JSON.stringify(saved));
+
+  await clock.advance(15 * MIN);
+  const rerunAt = clock.monotonic();
+  set(sim, rerunAt, []);
+  const second = startWait(sim, ['o/r#7'], { artifacts: first.artifacts });
+  // Hold fake time still until the resumed wait has observed the empty check list.
+  await t.waitFor(() => assert.ok(second.isDone() || clock.pendingTimers() === 1), { timeout: 10_000 });
+  assert.equal(second.isDone(), false);
+  const queued: SimJob = {
+    id: 41,
+    runId: a.runId,
+    name: a.name,
+    attempt: 2,
+    status: 'queued',
+    createdAt: rerunAt + 5_000,
+  };
+  set(sim, rerunAt + 5_000, [queued]);
+  await clock.advance(12_000);
+  await t.waitFor(() => assert.equal(clock.pendingTimers(), 1), { timeout: 10_000 });
+  set(sim, clock.monotonic(), [
+    { ...queued, status: 'completed', conclusion: 'success', completedAt: clock.monotonic() },
+  ]);
+  await clock.advance(MIN);
+  const result = await second.p;
+  assert.equal(result.exitCode, EXIT.OK, result.stdout);
+  assert.equal(result.json.resumed, true);
+});
+
 test('a run interrupted after `ci rerun` drops the stored red: the next all-304 run waits instead of replaying it', async () => {
   const { clock, sim, a, b } = world();
   const passB = { ...b, status: 'completed' as const, conclusion: 'success', completedAt: 0 };

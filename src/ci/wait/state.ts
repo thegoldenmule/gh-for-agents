@@ -38,6 +38,7 @@ const MachineStateSchema = z.object({
   target: z.string(),
   boundSha: Sha,
   boundAt: z.number(),
+  emptySince: z.number().nullable().optional(),
   phase: CiPhase.nullable(),
   buckets: z.record(z.string(), Bucket),
   expected: z.array(

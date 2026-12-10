@@ -1120,6 +1120,7 @@ export async function* runWait(
     }
     const open =
       deployments.open ||
+      (checks.length === 0 && res.runsPending === true) ||
       (run != null &&
         run.status !== 'completed' &&
         (globs.length === 0 ||

@@ -306,6 +306,42 @@ test('no stall: queued in a run whose sibling is running (a matrix at its concur
   assert.equal(r.exitCode, EXIT.OK, r.stdout);
 });
 
+for (const completedAt of [3 * MIN, 23 * MIN]) {
+  test(`failed-jobs rerun queued at minute 20 with a sibling completed at minute ${completedAt / MIN}`, async () => {
+    const queued: SimJob = { id: 41, runId: 600, name: 'macos', attempt: 2, status: 'queued', createdAt: 20 * MIN };
+    const sibling = done(running(42, 'ubuntu', { attempt: 2, createdAt: 20 * MIN }), completedAt);
+    const { sim, clock } = world([queued, sibling]);
+    await clock.advance(51 * MIN);
+    const r = await wait(sim, ['o/r#7', '--foreground']);
+    if (completedAt < 20 * MIN) {
+      assert.equal(r.exitCode, EXIT.CI_STALLED, r.stdout);
+      const stalled = WaitSummary.parse(r.json).results[0]?.stalled ?? [];
+      assert.deepEqual(
+        stalled.map((s) => [s.name, s.state, s.thresholdSec, s.basis]),
+        [['macos', 'queued', 1800, 'ci.stall.queuedMinutes']],
+      );
+    } else {
+      assert.equal(r.exitCode, EXIT.CI_PENDING_RESUME, r.stdout);
+      assert.deepEqual(r.json.results[0].stalled, []);
+    }
+  });
+}
+
+test('a pending head run holds an empty selection past grace until a selected check appears', async () => {
+  const other = running(51, 'other');
+  const { sim, clock } = world([other]);
+  const args = ['o/r#7', '--check', 'unit', '--foreground'];
+  const first = await wait(sim, args);
+  assert.equal(first.exitCode, EXIT.CI_PENDING_RESUME, first.stdout);
+  assert.ok(first.json.results[0].elapsedSec > 120);
+  sim.at(clock.monotonic(), (s) => ({
+    ...s,
+    checks: { [H]: [other, done(running(52, 'unit'), clock.monotonic())] },
+  }));
+  const second = await wait(sim, args, { artifacts: first.artifacts });
+  assert.equal(second.exitCode, EXIT.OK, second.stdout);
+});
+
 test('stall: a required check that never registers ends stalled (missing) 10 min after the rest settled', async () => {
   const t = running(151, 'test');
   const { sim } = world([t], { required: ['e2e'] });

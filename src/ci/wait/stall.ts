@@ -4,7 +4,7 @@
 // - running longer than max(3×p90, p90+15m) of its baseline; with no baseline, longer than the job's
 //   literal `timeout-minutes`, else 360 min;
 // - queued (no runner) longer than `ci.stall.queuedMinutes` (30), measured from created_at, while no
-//   other job in its run has started;
+//   other job in its run has started, ignoring siblings that finished before it was queued;
 // - a required or config check still missing `ci.stall.missingMinutes` (10) after everything else settled.
 // Thresholds are strict: exactly at the threshold is not stalled.
 import type { Check, ExpectedCheck, StalledCheck } from '../../schemas/ci.ts';
@@ -75,6 +75,9 @@ export interface StallInput {
 
 const ms = (iso: string | null | undefined): number => (iso ? Date.parse(iso) : Number.NaN);
 
+/** Only a known earlier completion can rule out a sibling as evidence of runner activity. */
+const completedBefore = (completedAt: string | null | undefined, since: number): boolean => ms(completedAt) < since;
+
 /** A sibling counts as started once it has a runner, is running, or completed without being skipped. */
 const jobStarted = (j: ActionsJob): boolean =>
   (j.runner_id ?? 0) > 0 || j.status === 'in_progress' || (j.status === 'completed' && j.conclusion !== 'skipped');
@@ -91,8 +94,11 @@ function activity(c: Check, i: StallInput): Activity {
   if (c.status === 'waiting' || job?.status === 'waiting') return null;
   if (job) {
     if (job.status === 'queued' && !((job.runner_id ?? 0) > 0)) {
+      const since = ms(job.created_at);
       const siblings = i.jobs.filter((j) => j.run_id === job.run_id && j.id !== job.id);
-      return { kind: 'queued', since: ms(job.created_at), runIdle: !siblings.some(jobStarted) };
+      // A failed-jobs rerun can copy completed jobs with their earlier attempt's timestamps.
+      const runIdle = !siblings.some((j) => !completedBefore(j.completed_at, since) && jobStarted(j));
+      return { kind: 'queued', since, runIdle };
     }
     if (job.status === 'in_progress' || (job.runner_id ?? 0) > 0) {
       return { kind: 'running', since: ms(job.started_at), runIdle: false };
@@ -105,7 +111,8 @@ function activity(c: Check, i: StallInput): Activity {
     const siblings = c.runId === null ? [] : i.checks.filter((s) => s !== c && s.runId === c.runId);
     // The rollup has no created_at; a queued check run's startedAt is its creation time (spike §3.5:
     // started_at == created_at while queued), so this measures from created_at as the jobs rule does.
-    return { kind: 'queued', since, runIdle: !siblings.some(checkStarted) };
+    const runIdle = !siblings.some((s) => !completedBefore(s.completedAt, since) && checkStarted(s));
+    return { kind: 'queued', since, runIdle };
   }
   return null;
 }

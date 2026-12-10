@@ -52,10 +52,21 @@ function tick(
 }
 
 test('registering → no-checks exactly at the default grace (120 s), never green', () => {
-  assert.equal(tick(fresh(), [], 119).decision, null);
-  const d = tick(fresh(), [], 120).decision;
+  const empty = tick(fresh(), [], 0).state;
+  assert.equal(tick(empty, [], 119).decision, null);
+  const d = tick(empty, [], 120).decision;
   assert.equal(d?.outcome, 'no-checks');
   assert.equal(d?.reason, 'grace');
+});
+
+test('a resumed binding gets a full grace period each time its checks disappear', () => {
+  const first = tick(fresh(), [], 0).state;
+  const red = tick(first, [failed('unit', 11)], 60).state;
+  const resumed = tick(red, [], 900);
+  assert.equal(resumed.decision, null);
+  const before = tick(resumed.state, [], 1019);
+  assert.equal(before.decision, null);
+  assert.equal(tick(before.state, [], 1020).decision?.outcome, 'no-checks');
 });
 
 test('checks registering inside the grace never end no-checks', () => {
@@ -229,7 +240,7 @@ test('an open source (a run still going) never settles, waits with no checks, an
   assert.equal(decide(ob.state, { checks: [passed('build')], ignored: [], now, open: true }, opts), null);
   assert.equal(decide(ob.state, { checks: [passed('build')], ignored: [], now }, opts)?.outcome, 'green');
   // No jobs yet, well past the grace: still waiting, not no-checks.
-  const empty = observe(fresh(), { checks: [], ignored: [], eta: null, now, open: true }, cfg());
+  const empty = observe(fresh(), { checks: [], ignored: [], eta: null, now: T0, open: true }, cfg());
   assert.equal(empty.phase, 'registering');
   assert.equal(decide(empty.state, { checks: [], ignored: [], now, open: true }, opts), null);
   assert.equal(decide(empty.state, { checks: [], ignored: [], now }, opts)?.outcome, 'no-checks');
