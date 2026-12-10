@@ -8,7 +8,7 @@ import { resolveComponent, suggestComponent } from '../../../../src/pr/create/co
 import { createExample, createExampleOutput, editExampleOutput } from '../../../../src/pr/create/example.ts';
 import { PR_FIELDS } from '../../../../src/pr/create/plan.ts';
 import { partialRules, splitChain } from '../../../../src/pr/create/rules.ts';
-import { PrCreateInput } from '../../../../src/pr/create/schema.ts';
+import { PrCreateInput, PrEditFields } from '../../../../src/pr/create/schema.ts';
 import { createSchemaView } from '../../../../src/pr/create/schema-view.ts';
 
 const config = ConfigSchema.parse({
@@ -135,6 +135,19 @@ test('structureIssues: each field on its own, "required" with an example, good t
     rules.map((i) => `${i.path} ${i.code}`),
     ['testing[1].steps testing.steps_required'],
   );
+});
+
+test('structureIssues: a partial (pr edit) schema salvages testing items too (#31)', () => {
+  const first = { kind: 'unit', command: 'pnpm test', result: 'pass' };
+  const testing = [first, { kind: 'manual', steps: ['x'.repeat(161)], result: 'pass' }];
+  const s = structureIssues({ testing }, PrEditFields, []);
+  assert.deepEqual(
+    s.issues.map((i) => `${i.path} ${i.code}`),
+    ['testing[1].steps[0] too_big'],
+  );
+  assert.match(s.issues[0]?.message ?? '', /<=160 characters/);
+  assert.deepEqual(s.parsed.testing, [first]);
+  assert.deepEqual(s.testingAt, [0]);
 });
 
 test('suggestComponent: alias, then the component whose paths the name spells, then edit distance', () => {

@@ -98,6 +98,8 @@ export interface EditEnv {
   number: number;
   /** The patch fields that parsed (check.ts); the ones that did not are in `issues`. */
   patch: PrEditInput;
+  /** Original indexes of patch.testing when only some items parsed. */
+  testingAt?: readonly number[];
   /** The patch's own VALIDATION issues (unknown keys, structure), reported with the merged ones. */
   issues?: readonly IssueDetail[];
   discardUiEdits: boolean;
@@ -328,7 +330,8 @@ export async function planEdit(env: EditEnv): Promise<EditPlan> {
       issues.push(...alsoTouchedFloor(input, config, alsoTouched));
     }
   }
-  issues.push(...partialRules(input, { config }, s.testingAt));
+  const testingAt = s.testingAt ?? (env.patch.testing !== undefined ? env.testingAt : undefined);
+  issues.push(...partialRules(input, { config }, testingAt));
   // Sent now, so they survive a VALIDATION failure; the plan carries only the ones added after this.
   for (const w of warnings.splice(0)) ctx.warn(w);
   if (issues.length > 0) throw validationError(issues, blocked, EDIT_EXAMPLE_HINT);
