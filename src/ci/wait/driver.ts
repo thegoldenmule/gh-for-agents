@@ -1340,14 +1340,16 @@ export async function* runWait(
       liveApproval.includeRequired === includeRequired
     ) {
       const expected = o.expectHead ?? (r.defaultLooked ? null : await localHeadDefault(r, liveApproval.headRef));
-      if (expected && !boundSha.startsWith(expected.toLowerCase())) return false;
-      r.st = loaded.state;
-      r.summary = {
-        ...liveApproval.summary,
-        outcome: 'awaiting-approval',
-        next: [`${identical()} --through-approval`],
-      };
-    } else {
+      if (!expected || boundSha.startsWith(expected.toLowerCase())) {
+        r.st = loaded.state;
+        r.summary = {
+          ...liveApproval.summary,
+          outcome: 'awaiting-approval',
+          next: [`${identical()} --through-approval`],
+        };
+      }
+    }
+    if (r.summary === null) {
       if (!terminal || savedAt < follower.since || !answers(r, terminal)) return false;
       if (configFingerprint !== r.configFingerprint) {
         configChanged(r, 'the wait it follows judged');

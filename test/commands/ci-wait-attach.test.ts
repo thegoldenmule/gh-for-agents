@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import { createShutdown } from '../../src/core/signals.ts';
 import { EXIT } from '../contract/exit-table.ts';
 import { FakeClock } from '../helpers/fake-clock.ts';
+import { gitCheckout } from '../helpers/fake-git.ts';
 import { scratchDir } from '../helpers/harness.ts';
 import { GitHubSim, reviewerDeployment, type SimCall, type SimJob, sha, startWait, wait } from './ci-wait-world.ts';
 
@@ -237,9 +238,21 @@ test('a follower can stop on a gate discovered on the through leader’s final p
   const leader = startWait(sim, ['o/r#7', '--through-approval']);
   await clock.advance(10_000);
   const follower = startWait(sim, ['o/r#7'], { artifacts: leader.artifacts });
-  await clock.runUntil(() => leader.isDone() && follower.isDone(), { stepMs: 5_000, maxMs: 5 * MIN });
+  const local = sha('b');
+  const otherHead = startWait(sim, ['7'], {
+    artifacts: leader.artifacts,
+    git: gitCheckout('o/r', { branch: 'feat/x', refs: { HEAD: local, '@{u}': local } }),
+  });
+  await clock.runUntil(() => leader.isDone() && follower.isDone() && otherHead.isDone(), {
+    stepMs: 5_000,
+    maxMs: 5 * MIN,
+  });
   assert.equal((await leader.p).exitCode, EXIT.CI_STALLED);
   const r = await follower.p;
   assert.equal(r.exitCode, EXIT.CI_AWAITING_APPROVAL, r.stdout);
   assert.deepEqual(r.json.results[0].approvals[0].jobs, ['unit']);
+  const other = await otherHead.p;
+  assert.equal(other.exitCode, EXIT.CI_STALLED, other.stdout);
+  assert.equal(other.json.resumed, false);
+  assert.ok(codes(other).includes('WAIT_ATTACHED'));
 });
