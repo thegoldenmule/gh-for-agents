@@ -36,6 +36,7 @@ export const ApprovalCache = z.record(
     firstSeenAt: z.number().optional(),
     rows: Rows.nullable(),
     reason: z.string().optional(),
+    transient: z.object({ since: z.number(), failures: z.number().int().positive() }).optional(),
     emptyReads: z.number().int().nonnegative(),
   }),
 );
@@ -53,15 +54,19 @@ export async function fetchPendingDeployments(o: {
       { retry: 'none' },
     );
     if (!res.notModified) return { ok: true, rows: res.data };
-    return { ok: false, reason: 'No deployment details returned', unavailable: false };
+    return { ok: false, reason: 'No deployment details returned', unavailable: true };
   } catch (e) {
     rethrowControlFlow(e);
     if (e instanceof GhFailure && e.failure.code === 'GH_RATE_LIMITED') throw e;
-    const status = e instanceof GhFailure ? e.failure.status : undefined;
+    const failure = e instanceof GhFailure ? e.failure : undefined;
+    const transient =
+      failure?.status !== undefined
+        ? failure.status >= 500 && failure.status < 600
+        : failure?.code === 'GH_TRANSIENT' || failure?.code === 'GH_TIMEOUT';
     return {
       ok: false,
       reason: e instanceof Error ? e.message : String(e),
-      unavailable: status === 403 || status === 404,
+      unavailable: !transient,
     };
   }
 }
@@ -107,7 +112,8 @@ export function toApprovals(o: Observation & { deployments: ApprovalCache }): Pe
   const approvals: PendingApproval[] = [];
   for (const [runId, checks] of o.groups) {
     const entry = o.deployments[runId];
-    if (!entry || (checks.length === 0 && entry.rows?.length === 0)) continue;
+    if (!entry || (entry.rows === null && entry.emptyReads === 0) || (checks.length === 0 && entry.rows?.length === 0))
+      continue;
     const firstSeen = entry.firstSeenAt ?? entry.fetchedAt;
     const times = checks.map((c) => {
       const start = c.startedAt ? Date.parse(c.startedAt) : Number.NaN;
@@ -146,6 +152,7 @@ export function toApprovals(o: Observation & { deployments: ApprovalCache }): Pe
 
 /** Recheck unknown protection rules even if the waiting job IDs stay the same. */
 const APPROVAL_REFRESH_MS = 5 * 60_000;
+const TRANSIENT_RETRY_MS = 60_000;
 
 export async function resolveApprovals(o: Observation & { gh: Gh; cache: ApprovalCache }) {
   const cache: ApprovalCache = {};
@@ -164,16 +171,30 @@ export async function resolveApprovals(o: Observation & { gh: Gh; cache: Approva
       old &&
       (!old.rows?.length || old.rows.some((row) => gate(row) === 'unknown')) &&
       o.now - old.fetchedAt >= APPROVAL_REFRESH_MS;
-    if (same && old.emptyReads !== 1 && !refresh) {
+    if (old?.transient && o.now - old.fetchedAt < TRANSIENT_RETRY_MS) {
+      cache[runId] = old;
+      continue;
+    }
+    if (same && old.emptyReads !== 1 && !refresh && (!old.transient || old.emptyReads >= 2)) {
       cache[runId] = old;
       continue;
     }
     const result = await fetchPendingDeployments({ gh: o.gh, repo: o.repo, runId });
+    let transient: NonNullable<typeof old>['transient'];
     if (!result.ok) {
       errors.set(runId, result.reason);
       if (!result.unavailable) {
-        if (same) cache[runId] = old;
-        continue;
+        transient = { since: old?.transient?.since ?? o.now, failures: (old?.transient?.failures ?? 0) + 1 };
+        if (transient.failures < 3 && o.now - transient.since < APPROVAL_REFRESH_MS) {
+          // Keep the last observation (including its job IDs) until the retry classifies the new set.
+          cache[runId] = {
+            ...(old ?? { waitingJobs: ids, rows: null, emptyReads: 0 }),
+            firstSeenAt: old?.firstSeenAt ?? old?.fetchedAt ?? o.now,
+            fetchedAt: o.now,
+            transient,
+          };
+          continue;
+        }
       }
     }
     const rows = result.ok ? result.rows : null;
@@ -185,6 +206,7 @@ export async function resolveApprovals(o: Observation & { gh: Gh; cache: Approva
       rows,
       emptyReads: empty ? (same ? old.emptyReads : 0) + 1 : 0,
       ...(result.ok ? {} : { reason: result.reason }),
+      ...(transient ? { transient } : {}),
     };
     changed.add(runId);
   }

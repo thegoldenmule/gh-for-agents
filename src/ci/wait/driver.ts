@@ -325,6 +325,7 @@ export async function* runWait(
   // Warnings: every one goes to diagnosisPath; the summary gets the first of each code, capped.
   const allWarnings: { code: string; message: string }[] = [];
   const shownCodes = new Set<string>();
+  const warnedDeploymentRuns = new Set<string>();
   const warn = (w: { code: string; message: string }): void => {
     allWarnings.push(w);
     if (shownCodes.has(w.code) || shownCodes.size >= MAX_SUMMARY_WARNINGS) return;
@@ -1103,6 +1104,9 @@ export async function* runWait(
     });
     st.approvals = deployments.cache;
     for (const [runId, reason] of deployments.errors) {
+      const key = `${r.repo.host}/${repoSlug(r.repo)}/${runId}`;
+      if (warnedDeploymentRuns.has(key)) continue;
+      warnedDeploymentRuns.add(key);
       warn({ code: 'APPROVAL_DETAILS_UNAVAILABLE', message: `Run ${runId}: ${reason}` });
     }
     const open =

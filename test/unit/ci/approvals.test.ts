@@ -121,8 +121,8 @@ test('transient deployment failures retry without confirming an unknown gate', a
   fake.on(endpoint, [serverError, networkError, ok([]), serverError, notFound()]);
   const groups = waitingGroups([check('deploy', { status: 'waiting' })]);
   let cache: ApprovalCache = {};
-  for (const emptyReads of [0, 0, 1, 1, 2]) {
-    const result = await resolveApprovals({ gh, repo, cache, groups, now: T0 });
+  for (const [minute, emptyReads] of [0, 0, 1, 1, 2].entries()) {
+    const result = await resolveApprovals({ gh, repo, cache, groups, now: T0 + minute * MIN });
     cache = result.cache;
     assert.equal(cache[1]?.emptyReads ?? 0, emptyReads);
     assert.equal(result.confirmed.length, emptyReads === 2 ? 1 : 0);
@@ -142,5 +142,46 @@ test('a confirmed unknown is refreshed after five minutes', async () => {
     const result = await resolveApprovals({ gh, repo, cache, groups, now: T0 + minutes * MIN });
     assert.equal(result.confirmed[0]?.gate, gate);
     cache = result.cache;
+  }
+});
+
+test('a transient error on a changed waiting set retains the previous gate until the retry', async () => {
+  const { fake, gh } = ciEnv();
+  const row = { environment: { name: 'production' }, wait_timer: 1 };
+  fake.on(endpoint, [ok([row]), { exitCode: 1, stdout: '', stderr: 'connection reset by peer' }, ok([row])]);
+  const read = (jobId: number, minutes: number, cache: ApprovalCache) =>
+    resolveApprovals({
+      gh,
+      repo,
+      cache,
+      groups: waitingGroups([check('deploy', { jobId, status: 'waiting' })]),
+      now: T0 + minutes * MIN,
+    });
+  const first = await read(1, 0, {});
+  const failed = await read(2, 1, first.cache);
+  assert.equal(failed.approvals[0]?.environment, 'production');
+  assert.equal(failed.changed.size, 0);
+  const backoff = await read(3, 1.5, failed.cache);
+  assert.equal(backoff.approvals[0]?.gate, 'wait-timer');
+  assert.equal(fake.calls.length, 2);
+  const recovered = await read(3, 2, backoff.cache);
+  assert.deepEqual(recovered.cache[1]?.waitingJobs, [3]);
+  assert.equal(recovered.changed.has(1), true);
+});
+
+test('five minutes of network failures start counting unavailable reads even on a slow poll', async () => {
+  const { fake, gh } = ciEnv();
+  fake.on(endpoint, { exitCode: 1, stdout: '', stderr: 'connection reset by peer' });
+  const groups = waitingGroups([check('deploy', { status: 'waiting' })]);
+  let cache: ApprovalCache = {};
+  for (const [minutes, emptyReads] of [
+    [0, 0],
+    [5, 1],
+    [6, 2],
+  ] as const) {
+    const result = await resolveApprovals({ gh, repo, groups, cache, now: T0 + minutes * MIN });
+    cache = result.cache;
+    assert.equal(cache[1]?.emptyReads, emptyReads);
+    assert.equal(result.confirmed.length, emptyReads === 2 ? 1 : 0);
   }
 });

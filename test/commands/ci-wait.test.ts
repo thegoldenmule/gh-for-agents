@@ -608,6 +608,44 @@ test('a run-only empty deployment list clears the PR-head gate', async () => {
   assert.equal(r.json.results[0].approvals, undefined);
 });
 
+for (const response of [502, 401, 422, 'unexpected shape'] as const) {
+  test(`persistent ${response} on deployment reads confirms unknown protection`, async () => {
+    const { sim } = world([running(1, 'deploy', { status: 'waiting' })]);
+    sim.override(
+      (argv) => argv.some((arg) => arg.endsWith('/pending_deployments')),
+      () =>
+        typeof response === 'number'
+          ? { status: response, exitCode: 1, stdout: '', stderr: `gh: deployment read failed (HTTP ${response})` }
+          : { status: 200, exitCode: 0, stdout: 'HTTP/2.0 200 OK\r\n\r\n[{"environment":{}}]', stderr: '' },
+    );
+    const r = await wait(sim, ['o/r#7'], { maxMs: 6 * MIN });
+    assert.equal(r.exitCode, EXIT.CI_AWAITING_APPROVAL, r.stdout);
+    const result = r.json.results[0];
+    assert.equal(result.reason, 'deployment-protection');
+    assert.equal(result.approvals[0].reviewers, null);
+    assert.ok(r.json.warnings.some((w: { code: string }) => w.code === 'APPROVAL_DETAILS_UNAVAILABLE'));
+    const calls = sim.callsTo(/pending_deployments$/);
+    assert.equal(calls.length, response === 502 ? 4 : 2);
+    if (response === 502) {
+      for (let i = 1; i < calls.length; i++) assert.ok(calls[i]!.at - calls[i - 1]!.at >= MIN);
+    }
+  });
+}
+
+test('the full diagnosis records an unavailable deployment warning once per run', async () => {
+  const deploy = running(1, 'deploy', { status: 'waiting' });
+  const { sim } = world([deploy]);
+  sim.override(
+    (argv) => argv.some((arg) => arg.endsWith('/pending_deployments')),
+    () => ({ status: 403, exitCode: 1, stdout: '', stderr: 'gh: Forbidden (HTTP 403)' }),
+  );
+  change(sim, 6 * MIN, done(deploy, 6 * MIN, 'failure'));
+  const r = await wait(sim, ['o/r#7', '--through-approval']);
+  assert.equal(r.exitCode, EXIT.CI_RED, r.stdout);
+  const { warnings } = JSON.parse(readFileSync(r.json.diagnosisPath, 'utf8'));
+  assert.equal(warnings.filter((w: { code: string }) => w.code === 'APPROVAL_DETAILS_UNAVAILABLE').length, 1);
+});
+
 test('a rate-limited deployment read backs off before retrying', async () => {
   const { sim } = world(
     [running(1, 'deploy', { status: 'waiting' })],
