@@ -66,7 +66,7 @@ export function jobCheck(j: ActionsJob, repo: RepoRef): Check {
     jobId: j.id,
     attempt: j.run_attempt ?? null,
     url: j.html_url ?? `https://${repo.host}/${repo.owner}/${repo.name}/actions/runs/${j.run_id}/job/${j.id}`,
-    startedAt: j.started_at ?? null,
+    startedAt: j.started_at ?? (j.status === 'waiting' ? j.created_at : null) ?? null,
     completedAt: j.completed_at ?? null,
   };
 }

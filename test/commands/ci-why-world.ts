@@ -17,7 +17,7 @@ export interface WJob {
   /** Default 'CI' / 5. */
   workflow?: string;
   workflowId?: number;
-  status?: 'completed' | 'in_progress' | 'queued';
+  status?: 'completed' | 'in_progress' | 'queued' | 'waiting';
   conclusion: string | null;
   required?: boolean;
   attempt?: number;
