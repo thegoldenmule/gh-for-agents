@@ -569,8 +569,8 @@ for (const mode of ['first-failure', 'settled', 'mergeable']) {
 
 for (const ignore of [
   ['advisory'],
-  [{ workflow: 'Advis*', name: 'deploy', reason: 'advisory' }],
-  [{ workflow: 'Advisory [CI]', name: 'deploy', reason: 'advisory' }],
+  [{ workflow: 'Advis*', name: '*', reason: 'advisory' }],
+  [{ workflow: 'Advisory [CI]', name: '**', reason: 'advisory' }],
 ]) {
   test(`a run-only gate respects ci.ignore ${JSON.stringify(ignore)}`, async () => {
     const { sim } = world(
@@ -583,6 +583,23 @@ for (const ignore of [
     assert.equal(sim.callsTo(/pending_deployments$/).length, 0);
   });
 }
+
+test('ignoring one job in Deploy preserves its run-only gate when another visible job is considered', async () => {
+  const { sim } = world(
+    [done(running(1, 'build', { runId: 601 }), 0), done(running(2, 'smoke', { workflow: 'Deploy' }), 0)],
+    {
+      config: {
+        version: 1,
+        components: { app: {} },
+        ci: { ignore: [{ workflow: 'Deploy', name: 'lint', reason: 'noise' }] },
+      },
+    },
+    { runs: { 600: { status: 'waiting' } }, deployments: { 600: [reviewerDeployment] } },
+  );
+  const r = await wait(sim, ['o/r#7']);
+  assert.equal(r.exitCode, EXIT.CI_AWAITING_APPROVAL, r.stdout);
+  assert.equal(sim.callsTo(/pending_deployments$/).length, 1);
+});
 
 test('a run-only empty deployment list clears the PR-head gate', async () => {
   const { sim } = world([done(running(1, 'build'), 0)], {}, { runs: { 600: { status: 'waiting' } } });

@@ -622,7 +622,11 @@ export function createPoller(o: PollerOptions): Poller {
           if (
             workflow &&
             ignore.some(
-              (rule) => typeof rule !== 'string' && rule.workflow !== undefined && globOrEqual(workflow, rule.workflow),
+              (rule) =>
+                typeof rule !== 'string' &&
+                /^\*+$/.test(rule.name) &&
+                rule.workflow !== undefined &&
+                globOrEqual(workflow, rule.workflow),
             )
           )
             return false;
