@@ -533,9 +533,10 @@ This table starts from 01's provisional table and adds 9 STATE plus `ci wait` ou
 | 13 | NO_CHECKS | `ci wait`: nothing registered within the grace period. This is not green (§3.1, 11 cases) | Check triggers, or `ci retrigger` |
 | 14 | CI_STALLED | `ci wait`: a check is running far past its baseline or stuck in the queue, an expected check never registered, or (`--until mergeable`) the merge gate stayed stuck past `ci.stall.missingMinutes`: `reason` `expected-missing`, `mergeable-unknown` or `gate-stalled` (§11.1) | Read `reason` and `stalled[]`: `ci rerun` or re-wait for a running or queued check (including `gate-stalled`); for `missing` / `expected-missing`, check `ci.expected` (pull on `CONFIG_DRIFT`); for `mergeable-unknown` (`stalled: []`), re-read `pr status` and re-wait, since a rerun does not help |
 | 15 | CI_PENDING_RESUME | `ci wait`: self-returned in an unattended session. State is cached | Re-run the identical command |
+| 16 | CI_AWAITING_APPROVAL | `ci wait`, `pr land`: a considered job is waiting for deployment approval | Report the run URL, or re-run with `--through-approval` |
 | 130/143 | INTERRUPTED | SIGINT or SIGTERM. `ci wait` returns `outcome:"interrupted"` when it can | — |
 
-When `ci wait` watches several targets, the aggregate exit code is the first that applies: 10 > 14 > 13 > 12 > 15 > 11 > 0.
+When `ci wait` watches several targets, the aggregate exit code is the first that applies: 10 > 16 > 14 > 13 > 12 > 15 > 11 > 0.
 
 ### 6.2 Error catalogue
 
@@ -926,7 +927,7 @@ Justification:
 ```
 ghx ci wait <target> [<target>…] [--until first-failure|settled|mergeable] [--any]
             [--grace <dur>] [--expect-grace <dur>] [--on-head-change restart|stop|stay]
-            [--check <glob>]… [--no-diagnose] [--no-compare-main] [--stream]
+            [--check <glob>]… [--no-diagnose] [--no-compare-main] [--through-approval] [--stream]
 ```
 
 A target is a PR selector, `branch:<name>`, `branch:<name>@<sha>` or `run:<id>` (one workflow run; a run or job URL is that run). The same grammar, parsed in one place (`src/ci/wait/targets.ts`), is what `ci why` (§12) and `ci rerun` (§13.1) take. A bare word is never guessed to be a branch: `ghx ci wait main` is `USAGE_BAD_SELECTOR` (2) with `branch:main` in the hint, before any gh call.
@@ -975,9 +976,14 @@ Why not Monitor:
 | `no-checks` | 13 | Nothing registered within `--grace` (default 120 s). On a PR GitHub reports as conflicting, `reason` is `merge-conflict`: GitHub runs no `pull_request` workflow on a conflicting PR, so a `MERGE_CONFLICT` warning says to merge or rebase the base and push, and `next` names that merge instead of `ci retrigger` |
 | `stalled` | 14 | See the stall rules below |
 | `pending` | 15 | Self-return in an unattended session (below). Re-run the identical command |
+| `awaiting-approval` | 16 | A considered deployment needs reviewers (`deployment-approval`) or its protection rule is unknown on two consecutive reads (`deployment-protection`). A timer alone keeps waiting |
 | `interrupted` | 130/143 | SIGINT or SIGTERM |
 
-**Stall rules.** Stall detection is an early exit. It is not the safety net. GitHub cancels jobs at `timeout-minutes` (default 360) and queued jobs after 24 h, and `cancelled` counts as red, so ghx never waits forever. A check is stalled when any of these holds (the third rule, for required or config checks that never register, is in §11.3):
+Aggregate precedence is 10 > 16 > 14 > 13 > 12 > 15 > 11 > 0. A new failure in first-failure mode wins over a deployment gate on the same target.
+
+**PR landing.** For a gated PR-head check, `pr land` returns `awaiting-approval` before attempting a merge. Read `wait.approvals` or re-run the land command with `--through-approval`. This applies to non-required checks too, subject to `ci.ignore`.
+
+**Stall rules.** A waiting job is never stalled. Stall detection is an early exit. It is not the safety net. GitHub cancels jobs at `timeout-minutes` (default 360) and queued jobs after 24 h, and `cancelled` counts as red, so ghx never waits forever. A check is stalled when any of these holds (the third rule, for required or config checks that never register, is in §11.3):
 - **Running too long:** it has run longer than `max(3 × p90, p90 + 15 min)` of its baseline. On a first run with no baseline, ghx uses the job's `timeout-minutes` from the workflow file, or 360 min.
 - **Stuck in the queue:** it has been queued longer than `ci.stall.queuedMinutes` (default 30) while no other job in its run has started. This signals a runner shortage or an outage, as when one session polled githubstatus.com during an Actions outage (§5.2).
 
@@ -1050,6 +1056,8 @@ Phases:
 | `branch:<name>@<sha>` | `<sha>` | `stay` |
 | `run:<id>` | The run's `head_sha` | Never changes. A rerun is a new attempt of the same run: its jobs replace the old ones, and the wait follows them |
 
+Deployment details come from `GET repos/{owner}/{repo}/actions/runs/{id}/pending_deployments` only for considered waiting jobs. Without `--check`, a waiting run also counts before its waiting job appears. The wait caches details for the same set of job IDs across ticks and resumes. An empty or unreadable response gets one confirming read on the next tick. A read failure warns `APPROVAL_DETAILS_UNAVAILABLE`.
+
 **Run targets.** `ci wait run:<id>` waits for one workflow run, all its jobs, with the same summary, diagnosis and exit codes; `target` is `run:<id>`. Each tick sends two conditional GETs, `actions/runs/{id}` and `actions/runs/{id}/jobs?filter=latest`; the jobs carry their run, so no suite mapping, and there is no GraphQL fallback (a failed tick is retried). There is no expected set (required and baseline checks belong to other workflows). Without `--check`, a run whose status is not `completed` is never settled, even when every job listed so far is done, because jobs that `needs` others, a dynamic matrix and a rerun's new attempt appear later; and while it has no jobs yet it is waiting, not `no-checks`. With `--check`, only jobs from the run's current attempt count as selector matches, so the wait follows the rerun even while GitHub still lists the previous attempt's jobs. Once every selector has a match, only the matching jobs determine when the wait settles. In particular, a glob that matches some jobs settles once those complete; name a later job exactly to wait for it. `--until first-failure` still returns at the first failure, so after `ci rerun run:<id>` use `--until settled` to wait for the whole run. `next` names `ghx ci rerun run:<id> -R o/r --flaky` for flake candidates. `ci.ignore` does not apply: the caller named the run, so its jobs are waited on and counted even when the rules match them (an advisory workflow's run that fails is red, exit 10, not `no-checks`), and the target summary carries `ignoredByConfig: true` when they do. PR and branch targets, `pr land` and the merge gate keep `ci.ignore`. `ci why` and `ci rerun` treat a named run the same way, so the suggested rerun finds the failed jobs.
 
 - `--on-head-change stop` ends with `superseded` (12).
@@ -1120,6 +1128,9 @@ const WaitEvent = z.discriminatedUnion("type", [
   z.object({ type: z.literal("check"), ...T, headSha: Sha, name: z.string(), workflow: z.string().nullable(),
     from: z.union([Bucket, z.literal("absent")]), to: Bucket, conclusion: z.string().nullable(), required: z.boolean(),
     runId: z.number().nullable(), jobId: z.number().nullable(), url: z.string() }),
+  z.object({ type: z.literal("approval"), ...T, headSha: Sha, state: z.enum(["waiting","cleared"]),
+    runId: z.number(), environments: z.array(z.string()), jobs: z.array(z.string()), url: z.string(),
+    gate: z.enum(["reviewers","wait-timer","unknown"]), waitingSince: Iso.nullable(), action: z.enum(["return","through"]) }),
   z.object({ type: z.literal("expected-absent"), ...T, name: z.string(), source: z.literal("baseline") }),
   z.object({ type: z.literal("diagnosis"), ...T, headSha: Sha, job: FailingJob }),
   z.object({ type: z.literal("progress"), ...T, headSha: Sha, counts: CiSummary.shape.counts, eta: CiSummary.shape.eta }),
@@ -1127,7 +1138,7 @@ const WaitEvent = z.discriminatedUnion("type", [
   z.object({ type: z.literal("branch-advanced"), ...T, boundSha: Sha, branchHead: Sha }),
   z.object({ type: z.literal("rate-limit"), ...T, remaining: z.number(), resetAt: Iso, intervalSec: z.number() }),
 ]);
-const Outcome = z.enum(["green","red","red-shared","superseded","closed","no-checks","stalled","pending","interrupted"]);
+const Outcome = z.enum(["green","red","red-shared","superseded","closed","no-checks","stalled","awaiting-approval","pending","interrupted"]);
 const CompactDiagnosis = z.object({ job: z.string(), workflow: z.string(), jobId: z.number(), step: z.string().nullable(),
   tests: z.array(z.string()).max(5), firstError: z.string().nullable(), logPath: z.string().nullable(),
   sameOnMain: SameOnMain.shape.verdict, flake: Flake.shape.score });
@@ -1136,6 +1147,7 @@ const TargetSummary = z.object({ target: z.string(), outcome: Outcome, reason: z
   ci: z.object({ state: CiSummary.shape.state, phase: CiSummary.shape.phase, counts: CiSummary.shape.counts,
     failing: z.array(z.object({ name: z.string(), workflow: z.string().nullable(), jobId: z.number().nullable(), runId: z.number().nullable() })),
     expectedMissing: z.array(z.string()) }),
+  approvals: z.array(z.union([PendingApproval, CompactApproval])).max(5).optional(),
   diagnosis: z.object({ jobs: z.array(CompactDiagnosis).max(5), partial: z.boolean() }).nullable(),
   stalled: z.array(z.object({ name: z.string(), state: z.enum(["queued","running","missing"]), forSec: z.number(), thresholdSec: z.number(), basis: z.string() })),
   rerunCandidates: z.array(z.number()),
@@ -1145,6 +1157,8 @@ const WaitSummary = z.object({ outcome: Outcome, exitCode: z.number(), results: 
   eventsPath: z.string(), resumed: z.boolean() });   // the only stdout of the default (non --stream) protocol
 ```
 
+- While a gate is present, each target reports up to five `approvals`, including on red or pending outcomes. Each entry names the environment, run ID and URL (the **Review deployments** page), environment URL, workflow, waiting jobs, required-check status, gate, reviewers, current user eligibility and wait timer in minutes. GitHub reports rules per run. The jobs listed are the considered waiting jobs in that run.
+- `waitingSince` and `waitingSec` are approximate, from the job start or creation time when available, otherwise from its first observation. An approval event reports when the waiting set appears, changes or clears. `--through-approval` keeps waiting and reporting these events. At maximum compaction, the summary keeps one environment, run URL and `currentUserCanApprove`.
 - `progress` is emitted at most every 60 s when nothing else happens.
 - A single-target summary fits in 4 KB. A multi-target one may not (§15, ask 2).
 

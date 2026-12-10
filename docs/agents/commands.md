@@ -100,7 +100,7 @@ Wait for CI on a PR, branch or run; one JSON summary, exit code = outcome (run i
 
 read, stream, no deadline.
 
-Run `ghx ci wait <pr>` with the Bash tool and `run_in_background: true`. Then continue other work or end your turn. Do not poll, sleep, or use Monitor for CI. You will be re-invoked when it exits. Its stdout is the full answer and its exit code is the outcome. In a subagent, which cannot end its turn and be woken, run it in the foreground with --foreground (the ghx hook adds it, with the 10-minute Bash timeout): it returns within 9 minutes, and on exit 15 you re-run the identical command, which resumes from the saved state. The summary is never spilled: it is compacted to 16 KB, and --max-bytes and GHX_MAX_BYTES are ignored. ci.ignore does not apply to run:<id>, which names the run: its ignored jobs are waited on and counted (the result notes ignoredByConfig: true), so a failing advisory run gives red (exit 10). PR and branch targets, and the merge gate, keep ci.ignore.
+Run `ghx ci wait <pr>` with the Bash tool and `run_in_background: true`. Then continue other work or end your turn. Do not poll, sleep, or use Monitor for CI. You will be re-invoked when it exits. Its stdout is the full answer and its exit code is the outcome. In a subagent, which cannot end its turn and be woken, run it in the foreground with --foreground (the ghx hook adds it, with the 10-minute Bash timeout): it returns within 9 minutes, and on exit 15 you re-run the identical command, which resumes from the saved state. The summary is never spilled: it is compacted to 16 KB, and --max-bytes and GHX_MAX_BYTES are ignored. ci.ignore does not apply to run:<id>, which names the run: its ignored jobs are waited on and counted (the result notes ignoredByConfig: true), so a failing advisory run gives red (exit 10). PR and branch targets, and the merge gate, keep ci.ignore. A deployment approval returns exit 16 with results[].approvals. Use --through-approval to keep waiting.
 
 Flags:
 
@@ -112,6 +112,7 @@ Flags:
 - `--compare-main` (default `true`): Compare failures with the default branch; --no-compare-main skips it
 - `--stream` (default `false`): Print every event as NDJSON (for humans; agents use the default)
 - `--expect-head <string>`: One PR: judge CI only once its head is this SHA or has moved past it (default: the local HEAD when the cwd is on the PR branch and pushed)
+- `--through-approval` (default `false`): Wait through deployment approvals instead of returning awaiting-approval (exit 16). The wait still reports approvals.
 - `--foreground` (default `false`): Return pending (exit 15) after 9 min, under the Bash tool cap: for a foreground call in a subagent; re-run the identical command
 
 Input: Flags and positionals only; --input file.json is also accepted.
@@ -128,6 +129,7 @@ Examples:
 - `ghx ci wait run:40345582950 --until settled -R owner/repo`: One workflow run until it completes (e.g. after ghx ci rerun run:<id>)
 - `ghx ci wait owner/repo#12 owner/repo#13 --any`: Return at the first target that finishes
 - `ghx ci wait --foreground owner/repo#12 --until mergeable`: In a subagent: foreground, returns within 9 min; re-run on exit 15
+- `ghx ci wait run:123 -R owner/repo --through-approval`: Continue waiting while a deployment needs review
 
 Schema: `ghx ci wait --schema`.
 
@@ -429,7 +431,7 @@ Wait until mergeable, then merge (or queue) pinned to that head; run like ci wai
 
 write, stream, no deadline.
 
-ci wait --until mergeable, then pr merge, in one call. The wait binds one head (--expect-head, or the local HEAD when the cwd is on the PR branch and pushed) only once the PR head itself is that SHA (exit 12, EXPECT_HEAD_NOT_SEEN, if it never is) and stops with exit 12 if the head moves; the merge is pinned to that head and runs pr merge's policy checks. Never merges on red CI (exit 10, with the diagnosis), no checks or a conflict (13), a stall (14), a moved head (12) or a merge refusal (error: MERGE_BLOCKED exit 9 or 6, HEAD_MOVED 9). Where the base branch has a merge queue, the PR is added to the queue pinned to that head, and land waits until the queue has merged it (outcome merged, merge.queue set) or removed it (outcome queue-dropped, error MERGE_QUEUE_DROPPED, exit 9); --method must name the queue's method. Run it like ci wait: in the background on the main thread; in a subagent in the foreground with --foreground (the ghx hook arranges both), re-running the identical command on exit 15 (it resumes the queue wait too). --dry-run waits, then plans the merge (or the enqueue: outcome would-queue) without sending it.
+ci wait --until mergeable, then pr merge, in one call. The wait binds one head (--expect-head, or the local HEAD when the cwd is on the PR branch and pushed) only once the PR head itself is that SHA (exit 12, EXPECT_HEAD_NOT_SEEN, if it never is) and stops with exit 12 if the head moves; the wait returns awaiting-approval (exit 16) for a PR-head deployment gate unless --through-approval is set. The merge is pinned to that head and runs pr merge's policy checks. Never merges on red CI (exit 10, with the diagnosis), no checks or a conflict (13), a stall (14), a moved head (12) or a merge refusal (error: MERGE_BLOCKED exit 9 or 6, HEAD_MOVED 9). Where the base branch has a merge queue, the PR is added to the queue pinned to that head, and land waits until the queue has merged it (outcome merged, merge.queue set) or removed it (outcome queue-dropped, error MERGE_QUEUE_DROPPED, exit 9); --method must name the queue's method. Run it like ci wait: in the background on the main thread; in a subagent in the foreground with --foreground (the ghx hook arranges both), re-running the identical command on exit 15 (it resumes the queue wait too). --dry-run waits, then plans the merge (or the enqueue: outcome would-queue) without sending it.
 
 Flags:
 
@@ -438,6 +440,7 @@ Flags:
 - `--override <string>` (repeatable): Overridable blocker codes the user accepted (CODE or CODE,CODE); needs --reason
 - `--reason <string>`: Why the override is allowed (who asked); one line, ≤200 chars
 - `--delete-branch`: Delete the same-repo head branch after merging (default: merge.deleteBranch); remote ref only. Not needed when the repo deletes head branches on merge: headBranch reports the state either way
+- `--through-approval` (default `false`): Wait through deployment approvals instead of returning awaiting-approval (exit 16). The wait still reports approvals.
 - `--foreground` (default `false`): Return pending (exit 15) after 9 min, under the Bash tool cap (a subagent); re-run the identical command
 
 Input: Flags and positionals only; --input file.json is also accepted.

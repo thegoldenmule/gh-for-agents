@@ -24,6 +24,8 @@ Run `ghx ci wait <pr>` with the Bash tool and `run_in_background: true`. Then co
 - One wait per PR: a second one only follows the first. Don't read a background wait's output file while it runs.
 - A non-zero exit shows as "failed" in the task notification. That label is not the outcome: read the JSON summary (`outcome`, each result's `diagnosis`, `stalled`, `rerunCandidates`) and the exit code below.
 - Targets: `<pr>`, `run:<id>` or `branch:<name>`. By default it returns at the first new failure; run the identical command again to continue past it.
+- On exit 16 (`awaiting-approval`), report the run link in `results[].approvals[].url` (`wait.approvals[].url` for `pr land`). Use `--through-approval` to continue waiting.
+- On a run target, `--check` settles on its matching jobs once every selector has matched. Name a later job exactly to wait for it.
 - After pushing a fix, wait again. `ghx pr land <pr>` waits until mergeable and merges; `ghx ci wait <pr> --until mergeable` only reports.
 
 ### Results and errors
@@ -52,6 +54,7 @@ Run `ghx ci wait <pr>` with the Bash tool and `run_in_background: true`. Then co
 | 13 | `ci wait`: no checks registered | `merge-conflict`: merge the base and push; else `ghx ci retrigger <pr>` |
 | 14 | `ci wait`: a check stalled, an expected one never came, or the merge gate stayed stuck | Read `reason` and `stalled`. A running or queued check (`gate-stalled` too): `ghx ci rerun`, or wait again. `missing` or `expected-missing`: check `ci.expected` (pull on `CONFIG_DRIFT`). `mergeable-unknown` (`stalled` is `[]`): GitHub never resolved mergeability; a rerun won't help, so check `ghx pr status` and wait again |
 | 15 | `ci wait`: returned before CI settled; state is cached | Re-run the identical command (main thread: in the background) |
+| 16 | `ci wait`, `pr land`: a considered job is waiting for deployment approval | Report `approvals[].url` (Review deployments) or re-run with `--through-approval` |
 | 130, 143 | Interrupted | Re-run if still needed |
 
 Spawning a subagent for PR work? Paste the [coordinator PR template](https://github.com/thegoldenmule/gh-for-agents/blob/main/docs/agents/coordinator-pr-template.md) into its prompt.
