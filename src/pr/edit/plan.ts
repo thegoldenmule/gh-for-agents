@@ -252,7 +252,11 @@ export async function planEdit(env: EditEnv): Promise<EditPlan> {
     'base',
     'head',
   ]);
-  issues.push(...s.issues);
+  // The patch's testing failed structurally: its issues are already in env.issues, so the merged parse of the
+  // salvaged items (e.g. still over the max) must not repeat them.
+  const patchTestingAt = env.patch.testing !== undefined ? env.testingAt : undefined;
+  const isTestingPath = (p: string) => p === 'testing' || p.startsWith('testing[') || p.startsWith('testing.');
+  issues.push(...(patchTestingAt === undefined ? s.issues : s.issues.filter((i) => !isTestingPath(i.path))));
   let input: PartialRulesInput = s.parsed;
 
   // The network checks of 02 §2.1 on the merged object, through the create preflight and compare. The
@@ -330,7 +334,9 @@ export async function planEdit(env: EditEnv): Promise<EditPlan> {
       issues.push(...alsoTouchedFloor(input, config, alsoTouched));
     }
   }
-  const testingAt = s.testingAt ?? (env.patch.testing !== undefined ? env.testingAt : undefined);
+  // Indexes back to the patch's own: the merged parse's (into the salvaged items), then the patch's.
+  const testingAt =
+    patchTestingAt === undefined ? s.testingAt : (s.testingAt?.map((j) => patchTestingAt[j] ?? j) ?? patchTestingAt);
   issues.push(...partialRules(input, { config }, testingAt));
   // Sent now, so they survive a VALIDATION failure; the plan carries only the ones added after this.
   for (const w of warnings.splice(0)) ctx.warn(w);

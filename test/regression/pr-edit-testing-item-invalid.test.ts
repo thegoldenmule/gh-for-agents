@@ -37,3 +37,16 @@ test('#31: rules on the good items keep their original index; no spurious min_pa
   );
   s.gh.expectNoMutations();
 });
+
+test('#31: over the item limit, one too_big and rules at the patch index', async () => {
+  const s = editScene();
+  const ok = { kind: 'unit', command: 'pnpm test', result: 'pass' };
+  const testing = [overlongStep, ok, ok, ok, ok, { kind: 'unit', result: 'pass' }, ok, ok, ok, ok, ok, ok];
+  const r = await runInProcess(ARGV, { gh: s.gh, stdin: JSON.stringify({ testing }) });
+  assert.equal(r.exitCode, EXIT.USAGE, r.stdout);
+  assert.deepEqual(
+    r.json.error.details.issues.map((i: { path: string; code: string }) => `${i.path} ${i.code}`),
+    ['testing too_big', 'testing[5].command testing.command_required'],
+  );
+  s.gh.expectNoMutations();
+});
