@@ -52,6 +52,12 @@ const Input = z.strictObject({
   expectHead: ShaInput.optional().describe(
     'One PR: judge CI only once its head is this SHA or has moved past it (default: the local HEAD when the cwd is on the PR branch and pushed)',
   ),
+  throughApproval: z
+    .boolean()
+    .default(false)
+    .describe(
+      'Wait through deployment approvals instead of returning awaiting-approval (exit 16). The wait still reports approvals.',
+    ),
   foreground: z
     .boolean()
     .default(false)
@@ -70,7 +76,7 @@ export default defineStreamCommand({
     'spilled: it is compacted to 16 KB, and --max-bytes and GHX_MAX_BYTES are ignored. ci.ignore does not ' +
     'apply to run:<id>, which names the run: its ignored jobs are waited on and counted (the result notes ' +
     'ignoredByConfig: true), so a failing advisory run gives red (exit 10). PR and branch targets, and ' +
-    'the merge gate, keep ci.ignore.',
+    'the merge gate, keep ci.ignore. A deployment approval returns exit 16 with results[].approvals. Use --through-approval to keep waiting.',
   kind: 'read',
   input: Input,
   positionals: ['targets'],
@@ -91,6 +97,10 @@ export default defineStreamCommand({
     'ci.failing.name',
     'ci.expectedMissing',
     'ignoredByConfig',
+    'approvals.environment',
+    'approvals.url',
+    'approvals.currentUserCanApprove',
+    'approvals.waitingSec',
     'diagnosis.jobs.job',
     'diagnosis.jobs.step',
     'diagnosis.jobs.firstError',
@@ -121,6 +131,10 @@ export default defineStreamCommand({
     {
       argv: 'ghx ci wait --foreground owner/repo#12 --until mergeable',
       note: 'In a subagent: foreground, returns within 9 min; re-run on exit 15',
+    },
+    {
+      argv: 'ghx ci wait run:123 -R owner/repo --through-approval',
+      note: 'Continue waiting while a deployment needs review',
     },
   ],
   exitCode: (s) => s.exitCode as ExitCode,

@@ -106,7 +106,7 @@ export function statusContextBucket(state: string): Bucket {
   }
 }
 
-function webBase(repo: RepoRef): string {
+export function webBase(repo: RepoRef): string {
   return `https://${repo.host || DEFAULT_HOST}/${repo.owner}/${repo.name}`;
 }
 

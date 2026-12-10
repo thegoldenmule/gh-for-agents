@@ -82,6 +82,7 @@ const RunRest = z.object({
 const RunsRest = z.object({ total_count: z.number().int(), workflow_runs: z.array(RunRest) });
 
 const RunJobRest = z.object({
+  created_at: z.string().nullish(),
   id: z.number().int(),
   run_attempt: z.number().int().nullish(),
   name: z.string(),
@@ -267,6 +268,8 @@ export interface TickResult {
   sha: string;
   /** Rollup nodes for `sha`. */
   nodes: RollupContext[];
+  /** Run-level signal when the waiting job has not appeared in check-runs yet. */
+  waitingRuns?: number[];
   source: 'rest' | 'graphql';
   /** Every REST read was a 304. */
   notModified: boolean;
@@ -331,7 +334,7 @@ export function runJobNode(j: z.infer<typeof RunJobRest>, run: z.infer<typeof Ru
     name: j.name,
     status: j.status.toUpperCase(),
     conclusion: j.conclusion === null ? null : j.conclusion.toUpperCase(),
-    startedAt: j.started_at ?? null,
+    startedAt: j.started_at ?? j.created_at ?? null,
     completedAt: j.completed_at ?? null,
     detailsUrl: j.html_url ?? null,
     isRequired: false,
@@ -608,6 +611,21 @@ export function createPoller(o: PollerOptions): Poller {
       pull,
       headSha,
       sha: target,
+      // A listed waiting check goes through the normal rollup, ignore and --check filters.
+      // Only use the run-level fallback when no such job is visible for its suite.
+      waitingRuns: workflowRuns.workflow_runs
+        .filter(
+          (r) =>
+            r.status === 'waiting' &&
+            !runs.some(
+              (j) =>
+                j.status === 'waiting' &&
+                j.check_suite &&
+                (j.check_suite.id === r.check_suite_id || st.suites[j.check_suite.id]?.databaseId === r.id),
+            ) &&
+            !(r.check_suite_id != null && outside(r.check_suite_id)),
+        )
+        .map((r) => r.id),
       nodes,
       source: 'rest',
       notModified: !counter.changed,

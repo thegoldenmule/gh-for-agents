@@ -54,6 +54,30 @@ export const Check = z.object({
   completedAt: Iso.nullable(),
 });
 
+const ApprovalGate = z.enum(['reviewers', 'wait-timer', 'unknown']);
+export const PendingApproval = z.object({
+  environment: z.string().nullable(),
+  runId: DbId,
+  workflow: z.string().nullable(),
+  jobs: z.array(z.string()).max(10),
+  required: z.boolean(),
+  gate: ApprovalGate,
+  url: z.string(),
+  environmentUrl: z.string().nullable(),
+  reviewers: z
+    .array(z.object({ type: z.string(), name: z.string() }))
+    .max(10)
+    .nullable(),
+  currentUserCanApprove: z.boolean().nullable(),
+  waitTimerMinutes: Count.nullable(),
+  waitingSince: Iso.nullable(),
+  waitingSec: z.number().min(0).nullable(),
+});
+export type PendingApproval = z.infer<typeof PendingApproval>;
+
+// The smallest summary retains the run link and the reviewer's eligibility.
+const CompactApproval = PendingApproval.pick({ environment: true, url: true, currentUserCanApprove: true }).strict();
+
 export const PendingCheck = Check.pick({ name: true, workflow: true, status: true, required: true });
 
 export const SameOnMainVerdict = z.enum([
@@ -225,6 +249,19 @@ export const WaitEvent = z.discriminatedUnion('type', [
     url: z.string(),
   }),
   z.object({ type: z.literal('expected-absent'), ...T, name: z.string(), source: z.literal('baseline') }),
+  z.object({
+    type: z.literal('approval'),
+    ...T,
+    headSha: Sha,
+    state: z.enum(['waiting', 'cleared']),
+    runId: DbId,
+    environments: z.array(z.string()),
+    jobs: z.array(z.string()),
+    url: z.string(),
+    gate: ApprovalGate,
+    waitingSince: Iso.nullable(),
+    action: z.enum(['return', 'through']),
+  }),
   z.object({ type: z.literal('diagnosis'), ...T, headSha: Sha, job: DiagnosisJob }),
   z.object({ type: z.literal('progress'), ...T, headSha: Sha, counts: CiCounts, eta: Eta.nullable() }),
   z.object({ type: z.literal('head-changed'), ...T, from: Sha, to: Sha, action: z.enum(['restart', 'stop']) }),
@@ -246,6 +283,7 @@ export const Outcome = z.enum([
   'closed',
   'no-checks',
   'stalled',
+  'awaiting-approval',
   'pending',
   'interrupted',
 ]);
@@ -292,6 +330,10 @@ export const TargetSummary = z.object({
     .describe(
       'run:<id> only: ci.ignore matches checks of this run (as of when the run was observed); they were waited on and counted anyway',
     ),
+  approvals: z
+    .array(z.union([PendingApproval, CompactApproval]))
+    .max(5)
+    .optional(),
   diagnosis: z.object({ jobs: z.array(CompactDiagnosis).max(CI_CAPS.compactJobs), partial: z.boolean() }).nullable(),
   stalled: z.array(StalledCheck),
   /** Job ids. */

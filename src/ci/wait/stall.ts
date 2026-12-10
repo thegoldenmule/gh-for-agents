@@ -88,6 +88,7 @@ type Activity = { kind: 'running' | 'queued'; since: number; runIdle: boolean } 
 /** Whether a pending check is running or queued, since when, and (if queued) whether its run is idle. */
 function activity(c: Check, i: StallInput): Activity {
   const job = c.jobId === null ? undefined : i.jobs.find((j) => j.id === c.jobId);
+  if (c.status === 'waiting' || job?.status === 'waiting') return null;
   if (job) {
     if (job.status === 'queued' && !((job.runner_id ?? 0) > 0)) {
       const siblings = i.jobs.filter((j) => j.run_id === job.run_id && j.id !== job.id);

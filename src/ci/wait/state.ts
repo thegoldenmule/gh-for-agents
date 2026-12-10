@@ -18,6 +18,7 @@ import { secureHex } from '../../core/random.ts';
 import type { RepoRef } from '../../gh/types.ts';
 import { Bucket, CiPhase, FailingJob, Outcome, TargetSummary } from '../../schemas/ci.ts';
 import { Sha } from '../../schemas/common.ts';
+import { ApprovalCache } from '../approvals.ts';
 import type { BaselineStats } from './eta.ts';
 import type { WorkflowTimeouts } from './job-timeouts.ts';
 import type { MachineState } from './machine.ts';
@@ -93,6 +94,7 @@ export const WaitStateSchema = z.object({
    */
   gateSettledSince: z.number().nullable().optional(),
   machine: MachineStateSchema,
+  approvals: ApprovalCache.optional(),
   poller: z.object({
     etags: z.record(z.string(), z.object({ etag: z.string(), body: z.unknown() })),
     suites: z.record(z.string(), WorkflowRunNode.nullable()),

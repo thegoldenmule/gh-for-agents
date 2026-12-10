@@ -9,7 +9,7 @@ import { createShutdown } from '../../src/core/signals.ts';
 import { EXIT } from '../contract/exit-table.ts';
 import { FakeClock } from '../helpers/fake-clock.ts';
 import { scratchDir } from '../helpers/harness.ts';
-import { GitHubSim, type SimCall, type SimJob, sha, startWait, wait } from './ci-wait-world.ts';
+import { GitHubSim, reviewerDeployment, type SimCall, type SimJob, sha, startWait, wait } from './ci-wait-world.ts';
 
 const H = sha('a');
 const MIN = 60_000;
@@ -178,4 +178,23 @@ test('a follower under another ci.expected does not adopt the leader’s answer:
     ['packaging snapshot'],
   );
   assert.ok(codes(r2).includes('WAIT_CONFIG_CHANGED'), r2.stdout);
+});
+
+test('through-approval follower takes over from a leader that returns on approval', async () => {
+  const { clock, sim, a, b } = world();
+  sim.at(2 * MIN, (s) => ({
+    ...s,
+    checks: { [H]: [{ ...a, status: 'waiting' }, b] },
+    deployments: { 600: [reviewerDeployment] },
+  }));
+  greenAt(sim, a, b, 5 * MIN);
+  const leader = startWait(sim, ['o/r#7']);
+  await clock.advance(10_000);
+  const follower = startWait(sim, ['o/r#7', '--through-approval'], { artifacts: leader.artifacts });
+  await clock.runUntil(() => leader.isDone() && follower.isDone(), { stepMs: 5_000, maxMs: 15 * MIN });
+  assert.equal((await leader.p).exitCode, EXIT.CI_AWAITING_APPROVAL);
+  const r = await follower.p;
+  assert.ok(codes(r).includes('WAIT_ATTACHED'));
+  assert.equal(r.exitCode, EXIT.OK, r.stdout);
+  assert.equal(sim.callsTo(/pending_deployments$/).length, 1);
 });

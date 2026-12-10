@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import { PROTOCOL } from '../../src/commands/ci/wait.ts';
 import { Warning } from '../../src/core/command.ts';
 import { WaitSummary } from '../../src/schemas/ci.ts';
-import { type SimJob, type SimState, sha } from '../commands/ci-wait-world.ts';
+import { reviewerDeployment, type SimJob, type SimState, sha } from '../commands/ci-wait-world.ts';
 import { spawnGhx } from '../helpers/spawn.ts';
 import { dirs, recordScenario } from './ci-wait-scenario.ts';
 import { EXIT } from './exit-table.ts';
@@ -52,10 +52,11 @@ test('smoke/ci-wait: stdout is exactly one WaitSummary document; eventsPath is g
 });
 
 // Slow by nature (~7 s): every gh call is a fake-gh process, and 10 targets make ~100 of them.
-test('10 targets, each with 5 failing jobs: one document under 16 384 bytes, never spilled, full detail on disk', {
+test('10 targets, each with 5 failing jobs and gated deployments: one document under 16 384 bytes, never spilled, full detail on disk', {
   timeout: 120_000,
 }, async () => {
   const checks: SimState['checks'] = {};
+  const deployments: NonNullable<SimState['deployments']> = {};
   const prs: NonNullable<SimState['prs']> = {};
   for (let n = 1; n <= 10; n++) {
     const head = sha(n.toString(16));
@@ -71,10 +72,16 @@ test('10 targets, each with 5 failing jobs: one document under 16 384 bytes, nev
         completedAt: 0,
       }),
     );
+    checks[head].push({ id: n * 100 + 5, runId: n * 10, name: 'deploy', status: 'waiting' });
+    deployments[n * 10] = Array.from({ length: 5 }, (_, i) => ({
+      ...reviewerDeployment,
+      environment: { name: `production-${i}` },
+      reviewers: Array(10).fill({ type: 'User', reviewer: { login: 'reviewer-with-long-name' } }),
+    }));
   }
   const targets = Array.from({ length: 10 }, (_, i) => `o/r#${i + 1}`);
   const { scenario } = await recordScenario(
-    { pr: prs[1] as NonNullable<SimState['prs']>[number], prs, checks },
+    { pr: prs[1] as NonNullable<SimState['prs']>[number], prs, checks, deployments },
     [...targets, '--no-diagnose'],
     { number: 1 },
   );
@@ -88,6 +95,7 @@ test('10 targets, each with 5 failing jobs: one document under 16 384 bytes, nev
   assert.ok(Buffer.byteLength(r.stdout) < 16_384, `${Buffer.byteLength(r.stdout)} bytes`);
   const s = Summary.parse(JSON.parse(r.stdout));
   assert.equal(s.results.length, 10);
+  assert.ok(s.results.every((t) => t.approvals?.length && t.approvals[0]?.url.includes('/actions/runs/')));
   assert.ok(s.diagnosisPath && existsSync(s.diagnosisPath));
   const full = JSON.parse(readFileSync(s.diagnosisPath, 'utf8'));
   assert.equal(full.results[0].ci.failing.length, 5, 'the full form keeps every failing job');

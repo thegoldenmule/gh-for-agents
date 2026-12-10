@@ -5,7 +5,17 @@
 // `until: 'mergeable'` (M6.6) is not decided here: on settle, decide() returns `gate: true` and the
 // driver hands the CI outcome to its settle hook.
 import { SHARED_VERDICTS } from '../../policy/shared-red.ts';
-import type { Bucket, Check, CiCounts, ExpectedCheck, FailingJob, Outcome, StalledCheck } from '../../schemas/ci.ts';
+import type {
+  Bucket,
+  Check,
+  CiCounts,
+  ExpectedCheck,
+  FailingJob,
+  Outcome,
+  PendingApproval,
+  StalledCheck,
+} from '../../schemas/ci.ts';
+import { isBlocking } from '../approvals.ts';
 import { isInvalidRunCheck, WORKFLOW_INVALID_REASON } from '../invalid-runs.ts';
 import { countChecks, isRed } from '../summary.ts';
 import type { Eta } from './eta.ts';
@@ -24,6 +34,7 @@ export type UntilMode = 'first-failure' | 'settled' | 'mergeable';
 
 export interface MachineConfig {
   until: UntilMode;
+  throughApproval?: boolean | undefined;
   /** --check: the stored expected set is unfiltered (04); only the entries this predicate keeps count. */
   consider?: (c: { name: string; workflow: string | null }) => boolean;
   graceMs: number;
@@ -268,8 +279,9 @@ export function redOutcome(
  *    re-run, since only a fixed workflow file can change it;
  * 1. first-failure: a red check not yet reported ends the wait early;
  * 2. settled (all complete, expected checks reported or aged out): green, red-shared or red;
- * 3. a stall (from stall.ts): stalled;
- * 4. nothing reported within the grace: no-checks (never green, never stalled).
+ * 3. a blocking deployment approval unless waiting through it;
+ * 4. a stall (from stall.ts): stalled;
+ * 5. nothing reported within the grace: no-checks (never green, never stalled).
  */
 export function decide(
   state: MachineState,
@@ -278,16 +290,11 @@ export function decide(
     cfg: MachineConfig;
     diagnosis: (c: Check) => FailingJob | undefined;
     stalled: readonly StalledCheck[];
+    approvals?: readonly PendingApproval[];
   },
 ): Decision | null {
   const { checks, now } = obs;
   const none = { failing: [] as Check[], stalled: [] as StalledCheck[], gate: false };
-  if (checks.length === 0) {
-    if (obs.open) return null;
-    return now - state.boundAt >= o.cfg.graceMs
-      ? { outcome: 'no-checks', reason: 'grace', settled: false, ...none }
-      : null;
-  }
   const red = checks.filter(isRed);
   if (red.some(isInvalidRunCheck)) {
     return { outcome: 'red', reason: WORKFLOW_INVALID_REASON, settled: true, ...none, failing: red };
@@ -305,8 +312,24 @@ export function decide(
     const outcome = red.length === 0 ? 'green' : redOutcome(red, o.diagnosis);
     return { outcome, reason: 'settled', settled: true, ...none, failing: red, gate: o.cfg.until === 'mergeable' };
   }
+  const blocking = !o.cfg.throughApproval && o.approvals?.find(isBlocking);
+  if (blocking) {
+    return {
+      outcome: 'awaiting-approval',
+      reason: blocking.gate === 'reviewers' ? 'deployment-approval' : 'deployment-protection',
+      settled: false,
+      ...none,
+      failing: red,
+    };
+  }
   if (o.stalled.length > 0) {
     return { outcome: 'stalled', reason: 'stalled', settled: false, ...none, failing: red, stalled: [...o.stalled] };
+  }
+  if (checks.length === 0) {
+    if (obs.open) return null;
+    return now - state.boundAt >= o.cfg.graceMs
+      ? { outcome: 'no-checks', reason: 'grace', settled: false, ...none }
+      : null;
   }
   return null;
 }

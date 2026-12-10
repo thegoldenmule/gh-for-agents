@@ -7,7 +7,15 @@ import { SUITES_QUERY } from '../../src/ci/wait/poller.ts';
 import { WaitEvent, WaitSummary } from '../../src/schemas/ci.ts';
 import { EXIT } from '../contract/exit-table.ts';
 import { FakeClock } from '../helpers/fake-clock.ts';
-import { GitHubSim, type ProcResultLike, type SimJob, type SimState, sha, wait } from './ci-wait-world.ts';
+import {
+  GitHubSim,
+  type ProcResultLike,
+  reviewerDeployment,
+  type SimJob,
+  type SimState,
+  sha,
+  wait,
+} from './ci-wait-world.ts';
 
 const H = sha('a');
 const MIN = 60_000;
@@ -411,4 +419,82 @@ test('--max-bytes and GHX_MAX_BYTES cannot make ci wait spill: the summary is al
   assert.equal(r.json.spilled, undefined, r.stdout.slice(0, 200));
   WaitSummary.parse(r.json);
   assert.ok(r.json.results[0].diagnosis.jobs.length > 0, 'not compacted to the flag either');
+});
+
+test('PR-head approval is reported alongside a new red, and returns 16 when the other job passes', async () => {
+  for (const red of [true, false]) {
+    const { sim } = world(
+      [running(1, 'deploy', { status: 'waiting' }), done(running(2, 'test'), 0, red ? 'failure' : 'success')],
+      { required: ['deploy'] },
+      { deployments: { 600: [reviewerDeployment] } },
+    );
+    const r = await wait(sim, ['o/r#7', '--no-diagnose']);
+    assert.equal(r.exitCode, red ? EXIT.CI_RED : EXIT.CI_AWAITING_APPROVAL, r.stdout);
+    assert.equal(r.json.results[0].approvals[0].required, true);
+    assert.equal(sim.callsTo(/pending_deployments$/).length, 1);
+  }
+});
+
+test('a PR ignores a gated job without reading its deployment details', async () => {
+  const { sim } = world(
+    [running(1, 'deploy', { status: 'waiting' }), done(running(2, 'build'), 0)],
+    {
+      config: { version: 1, components: { app: {} }, ci: { ignore: ['deploy'] } },
+    },
+    { deployments: { 600: [reviewerDeployment] } },
+  );
+  const r = await wait(sim, ['o/r#7']);
+  assert.equal(r.exitCode, EXIT.OK, r.stdout);
+  assert.equal(r.json.results[0].approvals, undefined);
+  assert.equal(sim.callsTo(/pending_deployments$/).length, 0);
+});
+
+test('a waiting run on the PR head counts before its gated check appears', async () => {
+  const { sim } = world(
+    [done(running(1, 'build'), 0)],
+    {},
+    {
+      runs: { 600: { status: 'waiting' } },
+      deployments: { 600: [reviewerDeployment] },
+    },
+  );
+  const r = await wait(sim, ['o/r#7']);
+  assert.equal(r.exitCode, EXIT.CI_AWAITING_APPROVAL, r.stdout);
+  assert.equal(r.json.results[0].ci.phase, 'running');
+  assert.deepEqual(r.json.results[0].approvals[0].jobs, []);
+});
+
+test('a PR that closes while waiting still reports the observed gate', async () => {
+  const { sim } = world(
+    [running(1, 'deploy', { status: 'waiting' })],
+    {},
+    {
+      pr: { state: 'closed', head: H },
+      deployments: { 600: [reviewerDeployment] },
+    },
+  );
+  const r = await wait(sim, ['o/r#7']);
+  assert.equal(r.exitCode, EXIT.SUPERSEDED, r.stdout);
+  assert.equal(r.json.results[0].approvals[0].environment, 'production');
+});
+
+test('changing the waiting job IDs refetches once and emits the new set', async () => {
+  const first = running(1, 'deploy', { status: 'waiting' });
+  const second = running(2, 'publish', { status: 'waiting' });
+  const { sim } = world([first], {}, { deployments: { 600: [reviewerDeployment] } });
+  sim.at(2 * MIN, (s) => ({ ...s, checks: { [H]: [first, second] } }));
+  sim.at(6 * MIN, (s) => ({ ...s, checks: { [H]: [done(first, 6 * MIN), done(second, 6 * MIN)] } }));
+  const r = await wait(sim, ['o/r#7', '--through-approval']);
+  assert.equal(r.exitCode, EXIT.OK, r.stdout);
+  assert.deepEqual(
+    events(r)
+      .filter((e) => e.type === 'approval')
+      .map((e) => [e.state, e.jobs]),
+    [
+      ['waiting', ['deploy']],
+      ['waiting', ['deploy', 'publish']],
+      ['cleared', ['deploy', 'publish']],
+    ],
+  );
+  assert.equal(sim.callsTo(/pending_deployments$/).length, 2);
 });

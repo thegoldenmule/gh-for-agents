@@ -26,11 +26,14 @@ import type {
   ExpectedCheck,
   FailingJob,
   Outcome,
+  PendingApproval,
   StalledCheck,
   TargetSummary,
+  WaitEvent,
   WaitSummary,
 } from '../../schemas/ci.ts';
 import { matchesGlob } from '../../util/glob.ts';
+import { isBlocking, resolveApprovals, waitingGroups } from '../approvals.ts';
 import { type JsonCache, repoCache } from '../cache.ts';
 import { type IgnoreRule, ignoreRuleFor, normaliseRollup, type WorkflowRunInfo } from '../checks.ts';
 import {
@@ -64,6 +67,7 @@ import {
 } from './fetch.ts';
 import { pollInterval } from './interval.ts';
 import {
+  checkKey,
   type Decision,
   decide,
   initialState,
@@ -136,6 +140,7 @@ export interface WaitOptions {
   diagnose: boolean;
   compareMain: boolean;
   stream: boolean;
+  throughApproval?: boolean | undefined;
   /** Self-return `pending` after FOREGROUND_RETURN_MS (a foreground call under the Bash tool's cap). */
   foreground?: boolean | undefined;
   /**
@@ -194,6 +199,7 @@ type WaitStartEvent = {
   config?: ConfigSourceInfo;
 };
 type OtherEvent =
+  | Extract<WaitEvent, { type: 'approval' }>
   | { type: 'diagnosis'; target: string; headSha: string; job: ReturnType<typeof eventDiagnosis> }
   | { type: 'head-changed'; target: string; from: string; to: string; action: 'restart' | 'stop' }
   | { type: 'branch-advanced'; target: string; boundSha: string; branchHead: string }
@@ -202,6 +208,7 @@ type OtherEvent =
 type CiConfig = z.output<typeof CiSection>;
 
 interface Observed {
+  approvals?: PendingApproval[];
   checks: Check[];
   ignored: string[];
   expected: ExpectedCheck[];
@@ -305,7 +312,12 @@ export async function* runWait(
     globs.length === 0 ||
     globs.some((g) => matchesCheck(c.name, g)) ||
     (o.until === 'mergeable' && (c.required === true || c.source === 'required'));
-  const cfg: MachineConfig = { until: o.until, ...WAIT_DEFAULTS, ...(globs.length > 0 ? { consider } : {}) };
+  const cfg: MachineConfig = {
+    until: o.until,
+    throughApproval: o.throughApproval,
+    ...WAIT_DEFAULTS,
+    ...(globs.length > 0 ? { consider } : {}),
+  };
 
   // Warnings: every one goes to diagnosisPath; the summary gets the first of each code, capped.
   const allWarnings: { code: string; message: string }[] = [];
@@ -513,6 +525,7 @@ export async function* runWait(
         expectedMissing: s.expectedMissing.map((e) => e.name),
         observed: r.last !== null,
       },
+      ...(obs.approvals?.length ? { approvals: obs.approvals.slice(0, 5) } : {}),
       ...(r.ignoredByConfig ? { ignoredByConfig: true as const } : {}),
       diagnosis:
         diags.length > 0
@@ -814,6 +827,48 @@ export async function* runWait(
     return detectStalls({ ...input, jobs });
   }
 
+  async function* ensureApprovals(
+    r: Run,
+    st: WaitState,
+    observation: Observed,
+    groups: Map<number, Check[]>,
+    previousApprovals: PendingApproval[],
+  ): AsyncGenerator<Extract<WaitEvent, { type: 'approval' }>, PendingApproval[]> {
+    const { cache, changed, approvals, confirmed } = await resolveApprovals({
+      gh: ctx.gh,
+      repo: r.repo,
+      groups,
+      cache: st.approvals ?? {},
+      now: clock.now(),
+      firstSeen: (c) => st.machine.firstSeen?.[checkKey(c)],
+    });
+    st.approvals = cache;
+    observation.approvals = approvals;
+    const current = Map.groupBy(approvals, (a) => a.runId);
+    const previous = Map.groupBy(previousApprovals, (a) => a.runId);
+    for (const [runId, entries] of new Map([...previous, ...current])) {
+      const waiting = current.has(runId);
+      if (waiting && !changed.has(runId) && previous.has(runId)) continue;
+      const reason = cache[runId]?.reason;
+      if (reason) warn({ code: 'APPROVAL_DETAILS_UNAVAILABLE', message: `Run ${runId}: ${reason}` });
+      const first = entries[0] as PendingApproval; // Map.groupBy only creates non-empty groups.
+      yield {
+        type: 'approval',
+        target: r.label,
+        headSha: st.boundSha,
+        state: waiting ? 'waiting' : 'cleared',
+        runId,
+        environments: entries.flatMap((a) => (a.environment === null ? [] : [a.environment])),
+        jobs: first.jobs,
+        url: first.url,
+        gate: first.gate,
+        waitingSince: first.waitingSince,
+        action: !o.throughApproval && confirmed.some((a) => a.runId === runId && isBlocking(a)) ? 'return' : 'through',
+      };
+    }
+    return confirmed;
+  }
+
   async function* diagnoseNew(r: Run, st: WaitState, failures: readonly Check[]): AsyncGenerator<WaitEventOut> {
     if (!o.diagnose) return;
     for (const c of failures) {
@@ -1023,17 +1078,24 @@ export async function* runWait(
     const checks = norm.checks.filter((c) => consider(c) || isInvalidRunCheck(c));
     // The latest jobs listing can lag a rerun. Each selector must match a job from this attempt.
     const run = res.run;
+    const groups = waitingGroups(
+      checks.filter((c) => !run || c.attempt === null || c.attempt === run.attempt),
+      globs.length ? {} : { waitingRuns: res.waitingRuns, runStatus: run },
+    );
     const open =
-      run != null &&
-      run.status !== 'completed' &&
-      (globs.length === 0 ||
-        globs.some((g) => !checks.some((c) => c.attempt === run.attempt && matchesCheck(c.name, g))));
+      groups.size > 0 ||
+      (run != null &&
+        run.status !== 'completed' &&
+        (globs.length === 0 ||
+          globs.some((g) => !checks.some((c) => c.attempt === run.attempt && matchesCheck(c.name, g)))));
     if (r.target.kind === 'run') r.ignoredByConfig = checks.some((c) => ignoreRuleFor(c, r.ci.ignore) !== undefined);
     const ignored = norm.ignored;
     const now = clock.now();
 
+    const previousApprovals = r.last?.approvals ?? [];
     if (res.pull && res.pull.state !== 'OPEN') {
       r.last = { checks, ignored, expected: r.last?.expected ?? [], open };
+      yield* ensureApprovals(r, st, r.last, groups, previousApprovals);
       finish(r, 'closed', res.pull.state === 'MERGED' ? 'merged' : 'closed', null);
       return;
     }
@@ -1046,7 +1108,7 @@ export async function* runWait(
     );
     const ob = observe(st.machine, { checks, ignored, eta: estimate.eta, now, open }, cfg);
     st.machine = ob.state;
-    st.settledAt = settledAt(checks);
+    st.settledAt = groups.size > 0 ? null : settledAt(checks);
     r.last = { checks, ignored, expected: ob.expected, open };
     if (!r.started) {
       r.started = true;
@@ -1070,7 +1132,12 @@ export async function* runWait(
     await ensureTimeouts(r, st, checks);
     const stalled = await stalls(r, st, checks, ob.expected);
     const diagnosis = (c: Check) => (c.jobId === null ? undefined : st.diagnoses[String(c.jobId)]);
-    const d = decide(st.machine, { checks, ignored, now: clock.now(), open }, { cfg, diagnosis, stalled });
+    const confirmed = yield* ensureApprovals(r, st, r.last, groups, previousApprovals);
+    const d = decide(
+      st.machine,
+      { checks, ignored, now: clock.now(), open },
+      { cfg, diagnosis, stalled, approvals: confirmed },
+    );
     r.lastDecision = d;
     // The gate's settled clock counts only while CI stays settled: a tick that does not reach the gate (a
     // ci rerun in progress, new checks registering) restarts it, here and on disk.
@@ -1208,6 +1275,7 @@ export async function* runWait(
    * superseded stop this wait would have restarted.
    */
   const answers = (r: Run, t: NonNullable<WaitState['terminal']>): boolean => {
+    if (t.outcome === 'awaiting-approval' && o.throughApproval) return false;
     if ((t.check ?? []).join('\n') !== [...globs].sort().join('\n')) return false;
     if (o.compareMain && t.compareMain !== true) return false;
     if (t.until !== o.until && !(o.until === 'first-failure' && t.until === 'settled')) return false;
