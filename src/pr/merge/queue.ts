@@ -280,11 +280,10 @@ export interface QueueWaitOptions extends QueueTarget {
   approvals?: { stop: boolean; onFound: (approvals: PendingApproval[]) => void };
 }
 
-async function waitingChecks(o: QueueWaitOptions, gh: Gh, run: ActionsRun): Promise<Check[]> {
+async function consideredRunChecks(o: QueueWaitOptions, gh: Gh, run: ActionsRun): Promise<Check[]> {
   const jobs = await listRunJobs({ gh, repo: o.repo, runId: run.id, filter: 'latest' }, { retry: 'none' });
   const checks: Check[] = [];
   for (const job of jobs) {
-    if (job.status !== 'waiting') continue;
     const check = jobCheck(job, o.repo);
     check.workflow = run.name ?? check.workflow;
     if (ignoreRuleFor(check, o.ignore ?? [])) continue;
@@ -307,27 +306,47 @@ async function queueApprovals(o: QueueWaitOptions, headSha: string, cache: Appro
       { retry: 'none' },
     );
     const groupRuns = runs.filter((r) => r.head_sha === headSha && r.event === 'merge_group');
-    if (groupRuns.some((r) => r.conclusion && isRed({ bucket: checkRunBucket('completed', r.conclusion) }))) return;
+    const waitingRuns: number[] = [];
+    const previous = { ...cache };
     const checks: Check[] = [];
     for (const run of groupRuns) {
       if (run.status !== 'waiting') continue;
       try {
-        checks.push(...(await waitingChecks(o, gh, run)));
+        checks.push(...(await consideredRunChecks(o, gh, run)));
       } catch (e) {
         deadline.signal.throwIfAborted();
         rethrowControlFlow(e);
         if (e instanceof GhFailure && e.failure.code === 'GH_RATE_LIMITED') throw e;
-        // Other waiting runs can still identify a gate when this job list is unavailable.
+        waitingRuns.push(run.id);
+        // Missing job data is not evidence that the previously waiting jobs moved on.
+        if (previous[run.id]?.waitingJobs.length) delete previous[run.id];
       }
     }
-    return await resolveApprovals({
+    const found = await resolveApprovals({
       gh,
       repo: o.repo,
-      groups: waitingGroups(checks),
+      groups: waitingGroups(checks, { waitingRuns }),
       now,
-      cache,
+      cache: previous,
       refresh: true,
     });
+    // Resolve the gate first so a failed-run job lookup that exhausts the deadline cannot hide it.
+    if (found.confirmed.some(isBlocking) && o.requiredContexts?.length) {
+      for (const run of groupRuns) {
+        if (!run.conclusion || !isRed({ bucket: checkRunBucket('completed', run.conclusion) })) continue;
+        try {
+          const jobs = await consideredRunChecks(o, gh, run);
+          if (jobs.some((c) => c.required && isRed(c))) return { cache: found.cache, confirmed: [] };
+        } catch (e) {
+          signal.throwIfAborted();
+          if (deadline.signal.aborted) break;
+          rethrowControlFlow(e);
+          if (e instanceof GhFailure && e.failure.code === 'GH_RATE_LIMITED') break;
+          // Another failed run may still establish a required failure.
+        }
+      }
+    }
+    return found;
   } catch (e) {
     signal.throwIfAborted();
     if (!deadline.signal.aborted) rethrowControlFlow(e);
@@ -343,6 +362,26 @@ function observedApprovals(current: PendingApproval[], previous: PendingApproval
     (old) => isBlocking(old) && !current.some((a) => a.runId === old.runId && a.environment === old.environment),
   );
   return [...current.filter(isBlocking), ...earlier, ...current.filter((a) => !isBlocking(a))].slice(0, 5);
+}
+
+/** Warn again only when a later observation raises the risk of a queue drop. */
+function approvalWarning(ref: string, gates: PendingApproval[]) {
+  if (gates.some((a) => a.required)) {
+    return {
+      priority: 3,
+      message: `The merge queue will drop ${ref} if nobody approves before its status-check timeout.`,
+    };
+  }
+  if (gates.some((a) => !a.jobs.length)) {
+    return {
+      priority: 2,
+      message: `The merge queue may drop ${ref} if a required job is waiting for this deployment approval.`,
+    };
+  }
+  return {
+    priority: 1,
+    message: `A non-required job in the merge queue for ${ref} is waiting for deployment approval.`,
+  };
 }
 
 /** The timeline's last removal, when it is this entry's: not older than the entry it would have ended. */
@@ -469,7 +508,9 @@ export async function waitForQueue(o: QueueWaitOptions): Promise<QueueWait> {
   const epochOffset = clock.now() - clock.monotonic();
   let nextApprovalCheck = 0;
   let seen: PendingApproval[] = [];
-  let warnedRequired: boolean | undefined;
+  let approvalHead: string | null = null;
+  let blockingGate: PendingApproval | undefined;
+  let warnedPriority = 0;
   let approvalCache: ApprovalCache = {};
   for (;;) {
     let read: QueueRead | null = null;
@@ -506,6 +547,11 @@ export async function waitForQueue(o: QueueWaitOptions): Promise<QueueWait> {
         last = read.entry;
         out = 0;
         o.onEntry?.(read.entry);
+        if (read.headCommit !== approvalHead) {
+          approvalHead = read.headCommit;
+          blockingGate = undefined;
+          approvalCache = {};
+        }
         if (
           read.entry.state === 'AWAITING_CHECKS' &&
           read.headCommit &&
@@ -517,16 +563,12 @@ export async function waitForQueue(o: QueueWaitOptions): Promise<QueueWait> {
           if (found) {
             approvalCache = found.cache;
             const gates = found.confirmed.filter(isBlocking);
+            blockingGate = gates[0];
             if (gates.length) {
-              const required = gates.some((a) => a.required);
-              if (warnedRequired === undefined || (required && !warnedRequired)) {
-                warnedRequired = required;
-                o.ctx.warn({
-                  code: 'MERGE_QUEUE_APPROVAL',
-                  message: required
-                    ? `The merge queue will drop ${o.ref} if nobody approves before its status-check timeout.`
-                    : `A non-required job in the merge queue for ${o.ref} is waiting for deployment approval.`,
-                });
+              const warning = approvalWarning(o.ref, gates);
+              if (warning.priority > warnedPriority) {
+                warnedPriority = warning.priority;
+                o.ctx.warn({ code: 'MERGE_QUEUE_APPROVAL', message: warning.message });
               }
               seen = observedApprovals(found.confirmed, seen);
               o.approvals.onFound(seen);
@@ -537,7 +579,7 @@ export async function waitForQueue(o: QueueWaitOptions): Promise<QueueWait> {
       } else {
         const mergedEvent = removalOf(last, read)?.reason?.toLowerCase() === 'merged';
         if (++out >= (mergedEvent ? MERGED_EVENT_CONFIRM_READS : DROP_CONFIRM_READS))
-          throw await droppedError(o, last, read, seen[0]);
+          throw await droppedError(o, last, read, blockingGate);
       }
     }
     if (clock.monotonic() + QUEUE_POLL_MS > o.returnAt) return { kind: 'pending', entry: last };

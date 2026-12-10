@@ -605,12 +605,19 @@ const runsReply =
 const waitingGroupRun = { ...groupRun(802, null), status: 'waiting' };
 
 function approvalQueue(
-  o: { after?: Parameters<typeof queueWorld>[0]; fresh?: boolean; state?: string; job?: string } = {},
+  o: {
+    after?: Parameters<typeof queueWorld>[0];
+    removed?: NonNullable<Parameters<typeof queueWorld>[1]>['removed'];
+    fresh?: boolean;
+    state?: string;
+    job?: string;
+  } = {},
 ) {
   const entry = { state: o.state ?? 'AWAITING_CHECKS', position: 1, headCommit: { oid: MG } };
   const w = queueWorld(o.after ?? ((ms) => (ms < 5 * MIN ? 'queued' : 'merged')), {
     entry: o.fresh ? null : entry,
     enqueuedEntry: entry,
+    ...(o.removed ? { removed: o.removed } : {}),
   });
   w.sim.at(0, (s) => ({
     ...s,
@@ -756,8 +763,55 @@ test('ci.ignore excludes a non-required waiting queue job by workflow and name',
   assert.ok(!sim.calls.some((c) => endpoint(c.argv)?.endsWith('/802/pending_deployments')));
 });
 
+function failedGroupJob(sim: GitHubSim, name = 'test') {
+  sim.at(0, (s) => ({
+    ...s,
+    checks: {
+      ...s.checks,
+      [MG]: [...(s.checks[MG] ?? []), { id: 83, runId: 803, name, status: 'completed', conclusion: 'failure' }],
+    },
+  }));
+}
+
+for (const failure of ['non-required', 'ignored', 'unreadable', 'stalled']) {
+  test(`the merge group reports its required production gate when the failed job is ${failure}`, async () => {
+    const { sim } = approvalQueue();
+    sim.o.required = ['test'];
+    if (failure === 'ignored')
+      sim.o.config = { ...REBASE, ci: { ignore: [{ workflow: 'Lint', name: 'test', reason: 'optional lint' }] } };
+    failedGroupJob(sim, failure === 'non-required' ? 'lint' : 'test');
+    sim.override(isGroupLookup, runsReply({ ...groupRun(803, 'failure'), name: 'Lint' }, waitingGroupRun));
+    const jobs = (args: readonly string[]) => endpoint(args)?.endsWith('/803/jobs') === true;
+    if (failure === 'unreadable') sim.override(jobs, forbidden);
+    if (failure === 'stalled')
+      sim.override(jobs, () => ({ status: 200, exitCode: 0, stdout: '', stderr: '', hang: true }));
+    const r = await land(sim, ['o/r#7', '--method', 'rebase']);
+    assert.equal(r.exitCode, EXIT.CI_AWAITING_APPROVAL, r.stdout);
+    assert.equal(r.json.approvals[0].environment, 'production');
+    assert.equal(r.json.approvals[0].required, true);
+    assert.deepEqual(
+      sim.calls.filter((c) => jobs(c.argv)).map((c) => query(c.argv).filter),
+      ['latest'],
+    );
+  });
+}
+
+test('a waiting run with unreadable jobs reports its deployment with unknown required status', async () => {
+  const { sim } = approvalQueue();
+  sim.o.required = ['test'];
+  sim.override((args) => endpoint(args)?.endsWith('/802/jobs') === true, forbidden);
+  const r = await land(sim, ['o/r#7', '--method', 'rebase']);
+  assert.equal(r.exitCode, EXIT.CI_AWAITING_APPROVAL, r.stdout);
+  assert.equal(r.json.approvals[0].environment, 'production');
+  assert.deepEqual(r.json.approvals[0].jobs, []);
+  assert.match(JSON.stringify(r.json.warnings), /may drop/i);
+  assert.doesNotMatch(JSON.stringify(r.json.warnings), /non-required|will drop/i);
+});
+
 test('a failed run on the same merge group leaves the drop in charge of reporting', async () => {
   const { sim } = approvalQueue({ after: (ms) => (ms < 3 * MIN ? 'queued' : 'dropped') });
+  sim.o.required = ['test'];
+  failedGroupJob(sim);
   sim.override(isGroupLookup, runsReply(waitingGroupRun, groupRun(803, 'failure')));
   const r = await land(sim, ['o/r#7', '--method', 'rebase']);
   assert.equal(r.exitCode, EXIT.STATE, r.stdout);
@@ -767,6 +821,8 @@ test('a failed run on the same merge group leaves the drop in charge of reportin
 
 test('a failed run on a later page of the same merge group prevents an approval stop', async () => {
   const { sim } = approvalQueue({ after: (ms) => (ms < 3 * MIN ? 'queued' : 'dropped') });
+  sim.o.required = ['test'];
+  failedGroupJob(sim);
   const next = `https://api.github.com/repos/o/r/actions/runs?event=merge_group&head_sha=${MG}&page=2`;
   sim.override(isGroupLookup, () => ({
     status: 200,
@@ -781,7 +837,7 @@ test('a failed run on a later page of the same merge group prevents an approval 
   assert.equal(r.exitCode, EXIT.STATE, r.stdout);
   assert.equal(r.json.error.code, 'MERGE_QUEUE_DROPPED');
   assert.ok(sim.calls.some((c) => c.argv.includes(next)));
-  assert.ok(!sim.calls.some((c) => endpoint(c.argv)?.endsWith('/802/pending_deployments')));
+  assert.equal(r.json.approvals, undefined);
 });
 
 test('an incomplete merge-group run list leaves land waiting for the queue result', async () => {
@@ -807,6 +863,44 @@ test('--through-approval retains the observed environment and run on a queue dro
   assert.match(s.error.message, /production/);
   assert.ok(s.error.message.includes('https://github.com/o/r/actions/runs/802'));
   assert.match(s.error.hint ?? '', /status-check timeout likely dropped.*waiting for approval/i);
+});
+
+test('--through-approval keeps an approved gate in history when a later required failure drops the PR', async () => {
+  const { sim } = approvalQueue({
+    after: (ms) => (ms < 3 * MIN ? 'queued' : 'dropped'),
+    removed: { reason: 'FAILED_CHECKS', actor: null, beforeCommit: MG },
+  });
+  sim.o.required = ['test'];
+  failedGroupJob(sim);
+  sim.override(isGroupLookup, () => {
+    const ms = sim.clock.monotonic();
+    if (ms < MIN) return runsReply(waitingGroupRun)();
+    return runsReply(groupRun(802, 'success'), groupRun(803, ms < 2 * MIN ? null : 'failure'))();
+  });
+  const r = await land(sim, ['o/r#7', '--method', 'rebase', '--through-approval']);
+  assert.equal(r.exitCode, EXIT.STATE, r.stdout);
+  assert.equal(r.json.approvals[0].environment, 'production');
+  assert.equal(r.json.error.code, 'MERGE_QUEUE_DROPPED');
+  assert.match(r.json.error.hint, /ci why run:803/);
+  assert.doesNotMatch(r.json.error.message + r.json.error.hint, /approval|production/i);
+});
+
+test('a rebuilt merge group drops before the next lookup without blaming the previous group’s gate', async () => {
+  const { sim, q } = approvalQueue({ after: (ms) => (ms < 30_000 ? 'queued' : 'dropped') });
+  const r = await land(
+    sim,
+    ['o/r#7', '--method', 'rebase', '--through-approval'],
+    {},
+    {
+      onCall: (req) => {
+        if (isQueueRead([...req.args]) && sim.clock.monotonic() >= 10_000 && q.entry) q.entry.headCommit = { oid: NEW };
+      },
+    },
+  );
+  assert.equal(r.exitCode, EXIT.STATE, r.stdout);
+  assert.equal(r.json.approvals[0].environment, 'production');
+  assert.equal(r.json.error.code, 'MERGE_QUEUE_DROPPED');
+  assert.doesNotMatch(r.json.error.message + r.json.error.hint, /approval|production/i);
 });
 
 test('--through-approval retains the queue gate on foreground self-return', async () => {
