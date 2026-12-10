@@ -65,14 +65,14 @@ export interface Observation {
   now: number;
   /**
    * The source says more CI is coming although every listed check may be done: a run target whose run
-   * is not completed (jobs that `needs` others, a dynamic matrix, a rerun's new attempt). Never settled
+   * is not completed and may still register jobs needed by this wait. Never settled
    * while open, and an open source with no checks yet is waiting, not no-checks.
    */
   open?: boolean;
 }
 
 /** An open source caps the phase: listed checks all done is not settled while the run goes on. */
-function openPhase(phase: CiPhase, open: boolean | undefined, checks: readonly Check[]): CiPhase {
+export function openPhase(phase: CiPhase, open: boolean | undefined, checks: readonly Check[]): CiPhase {
   if (!open || phase !== 'settled') return phase;
   return checks.length === 0 ? 'registering' : 'running';
 }

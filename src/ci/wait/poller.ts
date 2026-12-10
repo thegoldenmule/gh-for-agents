@@ -83,6 +83,7 @@ const RunsRest = z.object({ total_count: z.number().int(), workflow_runs: z.arra
 
 const RunJobRest = z.object({
   id: z.number().int(),
+  run_attempt: z.number().int().nullish(),
   name: z.string(),
   status: z.string(),
   conclusion: z.string().nullable(),
@@ -326,6 +327,7 @@ export function runJobNode(j: z.infer<typeof RunJobRest>, run: z.infer<typeof Ru
   return {
     __typename: 'CheckRun',
     databaseId: j.id,
+    attempt: j.run_attempt,
     name: j.name,
     status: j.status.toUpperCase(),
     conclusion: j.conclusion === null ? null : j.conclusion.toUpperCase(),

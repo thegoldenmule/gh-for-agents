@@ -12,6 +12,8 @@ import { matchesGlob } from '../util/glob.ts';
 export const RollupCheckRun = z.object({
   __typename: z.literal('CheckRun'),
   databaseId: z.number().int().nullable(),
+  /** Supplied by the REST jobs API for run targets. */
+  attempt: z.number().int().nullish(),
   name: z.string(),
   status: z.string(),
   conclusion: z.string().nullable(),
@@ -170,8 +172,7 @@ export function normaliseContext(node: RollupContext, o: { repo: RepoRef; headSh
       runId: run?.databaseId ?? null,
       // Only an Actions check run's id is a job id; an app's check-run id is not.
       jobId: actions ? node.databaseId : null,
-      // GraphQL exposes no run attempt; the jobs API (run_attempt) supplies it where it matters.
-      attempt: null,
+      attempt: node.attempt ?? null,
       url: absoluteUrl(node.detailsUrl, fallback),
       startedAt: node.startedAt,
       completedAt: node.completedAt,

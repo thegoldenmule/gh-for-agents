@@ -71,6 +71,7 @@ import {
   type MachineEvent,
   markReported,
   observe,
+  openPhase,
   type UntilMode,
   WAIT_DEFAULTS,
 } from './machine.ts';
@@ -204,6 +205,7 @@ interface Observed {
   checks: Check[];
   ignored: string[];
   expected: ExpectedCheck[];
+  open: boolean;
 }
 
 interface Run {
@@ -296,11 +298,12 @@ export async function* runWait(
   const diagnoseBy = foreground ? returnAt + FOREGROUND_TICK_MARGIN_MS : Number.POSITIVE_INFINITY;
 
   const globs = o.check ?? [];
+  const matchesCheck = (name: string, glob: string) => name === glob || matchesGlob(name, glob);
   // --until mergeable evaluates the full required set (04, final review): a required check outside the
   // --check filter still gates, else the wait settles without it and the gate spins at CI_PENDING.
   const consider = (c: { name: string; required?: boolean; source?: string }) =>
     globs.length === 0 ||
-    globs.some((g) => c.name === g || matchesGlob(c.name, g)) ||
+    globs.some((g) => matchesCheck(c.name, g)) ||
     (o.until === 'mergeable' && (c.required === true || c.source === 'required'));
   const cfg: MachineConfig = { until: o.until, ...WAIT_DEFAULTS, ...(globs.length > 0 ? { consider } : {}) };
 
@@ -485,10 +488,8 @@ export async function* runWait(
   /** The result for one target in this process (terminal, or pending/interrupted for an unfinished one). */
   const summarise = (r: Run, outcome: Outcome, reason: string | null, d: Decision | null): TargetSummary => {
     const st = r.st as WaitState;
-    const obs = r.last ?? { checks: [], ignored: [], expected: [] };
+    const obs = r.last ?? { checks: [], ignored: [], expected: [], open: false };
     const s = summariseCi({ headSha: st.boundSha, checks: obs.checks, ignored: obs.ignored, expected: obs.expected });
-    // Nothing observed yet (bound, but the first check read has not completed): not "no checks".
-    const ci = r.last === null ? notObserved() : { state: s.state, phase: s.phase, observed: true };
     const red = obs.checks.filter(isRed);
     const rejected = reason === WORKFLOW_INVALID_REASON ? red.filter(isInvalidRunCheck) : [];
     const diags = red.flatMap((c) => {
@@ -504,12 +505,13 @@ export async function* runWait(
       restarts: r.restarts,
       elapsedSec: Math.max(0, Math.round((clock.now() - r.waitStartedAt) / 1000)),
       ci: {
-        state: ci.state,
-        phase: ci.phase,
+        // Before the first observation or while waiting for more jobs, only a known failure is decisive.
+        state: r.last === null || (obs.open && s.state !== 'red') ? 'pending' : s.state,
+        phase: openPhase(s.phase, obs.open, obs.checks),
         counts: s.counts,
         failing: red.map((c) => ({ name: c.name, workflow: c.workflow, jobId: c.jobId, runId: c.runId })),
         expectedMissing: s.expectedMissing.map((e) => e.name),
-        observed: ci.observed,
+        observed: r.last !== null,
       },
       ...(r.ignoredByConfig ? { ignoredByConfig: true as const } : {}),
       diagnosis:
@@ -979,8 +981,6 @@ export async function* runWait(
 
     const head = res.headSha;
     if (res.pull) r.pull = res.pull;
-    // A run target's run still going: more jobs (or a rerun's new attempt) may come.
-    const open = res.run != null && res.run.status !== 'completed';
     if (r.st === null && r.target.kind === 'pr' && !(await expectedHeadReached(r, res))) return;
     if (r.st === null) {
       r.st = await bind(r, res.sha, res);
@@ -1021,12 +1021,19 @@ export async function* runWait(
     Object.assign(r.runs, norm.runs);
     // A rejected workflow run counts whatever --check selects: the checks it would have run never come.
     const checks = norm.checks.filter((c) => consider(c) || isInvalidRunCheck(c));
+    // The latest jobs listing can lag a rerun. Each selector must match a job from this attempt.
+    const run = res.run;
+    const open =
+      run != null &&
+      run.status !== 'completed' &&
+      (globs.length === 0 ||
+        globs.some((g) => !checks.some((c) => c.attempt === run.attempt && matchesCheck(c.name, g))));
     if (r.target.kind === 'run') r.ignoredByConfig = checks.some((c) => ignoreRuleFor(c, r.ci.ignore) !== undefined);
     const ignored = norm.ignored;
     const now = clock.now();
 
     if (res.pull && res.pull.state !== 'OPEN') {
-      r.last = { checks, ignored, expected: r.last?.expected ?? [] };
+      r.last = { checks, ignored, expected: r.last?.expected ?? [], open };
       finish(r, 'closed', res.pull.state === 'MERGED' ? 'merged' : 'closed', null);
       return;
     }
@@ -1040,7 +1047,7 @@ export async function* runWait(
     const ob = observe(st.machine, { checks, ignored, eta: estimate.eta, now, open }, cfg);
     st.machine = ob.state;
     st.settledAt = settledAt(checks);
-    r.last = { checks, ignored, expected: ob.expected };
+    r.last = { checks, ignored, expected: ob.expected, open };
     if (!r.started) {
       r.started = true;
       yield {
