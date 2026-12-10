@@ -256,3 +256,40 @@ test('a follower can stop on a gate discovered on the through leader’s final p
   assert.equal(other.json.resumed, false);
   assert.ok(codes(other).includes('WAIT_ATTACHED'));
 });
+
+for (const leaderThrough of [true, false]) {
+  test(`followers respect red and approval together when leader through-approval is ${leaderThrough}`, async () => {
+    const { clock, sim, a, b } = world();
+    sim.at(2 * MIN, (s) => ({
+      ...s,
+      checks: {
+        [H]: [
+          { ...a, status: 'waiting' },
+          { ...b, status: 'completed', conclusion: 'failure', completedAt: 2 * MIN },
+        ],
+      },
+      deployments: { 600: [reviewerDeployment] },
+    }));
+    sim.at(5 * MIN, (s) => ({
+      ...s,
+      checks: {
+        [H]: [
+          { ...a, status: 'completed', conclusion: 'success', completedAt: 5 * MIN },
+          { ...b, status: 'completed', conclusion: 'failure', completedAt: 2 * MIN },
+        ],
+      },
+    }));
+    const args = ['o/r#7', '--until', 'settled', '--no-diagnose'];
+    const through = [...args, '--through-approval'];
+    const leader = startWait(sim, leaderThrough ? through : args);
+    await clock.advance(10_000);
+    const follower = startWait(sim, leaderThrough ? args : through, { artifacts: leader.artifacts });
+    await clock.runUntil(() => leader.isDone() && follower.isDone(), { stepMs: 5_000, maxMs: 7 * MIN });
+    const first = await leader.p;
+    assert.equal(first.exitCode, EXIT.CI_RED);
+    assert.equal(first.json.results[0].reason, leaderThrough ? 'settled' : 'red-while-gated');
+    const r = await follower.p;
+    assert.equal(r.exitCode, EXIT.CI_RED, r.stdout);
+    assert.equal(r.json.results[0].reason, 'settled');
+  });
+}

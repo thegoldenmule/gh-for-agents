@@ -1159,6 +1159,7 @@ export async function* runWait(
     if (
       o.throughApproval &&
       blocking &&
+      !checks.some(isRed) &&
       r.lease &&
       (!d || d.outcome === 'stalled') &&
       (!res.pull || res.pull.headSha === st.boundSha)
@@ -1313,7 +1314,11 @@ export async function* runWait(
       return false;
     if (!sameSelection(t.check)) return false;
     if (o.compareMain && t.compareMain !== true) return false;
-    if (t.until !== o.until && !(o.until === 'first-failure' && t.until === 'settled' && t.settled)) return false;
+    if (
+      t.until !== o.until &&
+      !(o.until === 'first-failure' && t.until === 'settled' && t.summary.reason !== 'red-while-gated')
+    )
+      return false;
     if (o.expectHead !== undefined && !t.summary.headSha?.toLowerCase().startsWith(o.expectHead.toLowerCase()))
       return false;
     // exactHead without --expect-head, in a checkout of the target repo: a follower has not read the PR, so
