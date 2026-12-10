@@ -31,7 +31,7 @@ Run `ghx ci wait <pr>` with the Bash tool and `run_in_background: true`. Then co
 - One wait per PR: a second one only follows the first. Don't read a background wait's output file while it runs.
 - A non-zero exit shows as "failed" in the task notification. That label is not the outcome: read the JSON summary (`outcome`, each result's `diagnosis`, `stalled`, `rerunCandidates`) and the exit code below.
 - Targets: `<pr>`, `run:<id>` or `branch:<name>`. By default it returns at the first new failure; run the identical command again to continue past it.
-- On exit 16 (`awaiting-approval`), report the run link in `results[].approvals[].url` (`wait.approvals[].url` for `pr land`). Use `--through-approval` to continue waiting.
+- On exit 16 (`awaiting-approval`), report the run link in `results[].approvals[].url` for `ci wait`. For `pr land`, read `wait.approvals[].url` for PR-head checks or top-level `approvals[].url` for merge-group checks. Use `--through-approval` to continue waiting.
 - On a run target, `--check` settles on its matching jobs once every selector has matched. Name a later job exactly to wait for it.
 - After pushing a fix, wait again. `ghx pr land <pr>` waits until mergeable and merges; `ghx ci wait <pr> --until mergeable` only reports.
 

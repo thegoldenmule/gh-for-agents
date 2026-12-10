@@ -113,6 +113,7 @@ export const RawQueueEntry = z.object({
   state: z.string(),
   position: z.number().int(),
   enqueuedAt: z.string().nullable().optional(),
+  headCommit: z.object({ oid: z.string() }).nullish(),
 });
 export type RawQueueEntry = z.infer<typeof RawQueueEntry>;
 

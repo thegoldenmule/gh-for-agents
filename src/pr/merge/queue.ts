@@ -18,21 +18,25 @@
 //   leaves runIds out, and the error is MERGE_QUEUE_DROPPED (exit 9) all the same.
 // Field, enum and mutation names were read from the live schema (GraphQL introspection), not from memory.
 import { z } from 'zod';
+import { type ApprovalCache, isBlocking, resolveApprovals, waitingGroups } from '../../ci/approvals.ts';
 import { listRunsForSha } from '../../ci/github.ts';
 import type { Context } from '../../core/command.ts';
 import { rethrowControlFlow } from '../../core/control-flow.ts';
 import { GhxError } from '../../core/errors.ts';
-import { isAbort } from '../../core/signals.ts';
+import { createDeadline, isAbort } from '../../core/signals.ts';
 import { GhFailure } from '../../gh/index.ts';
 import { type RepoRef, repoSlug } from '../../gh/types.ts';
 import { ENQUEUE_MUTATION } from '../../policy/merge.ts';
 import type { MergePlan } from '../../policy/schemas.ts';
+import type { PendingApproval } from '../../schemas/ci.ts';
 import { RawQueueEntry } from '../snapshot/query.ts';
 import { headMovedError } from './plan.ts';
 import { blockedAtPut } from './put.ts';
 
 /** How often the queue is read while the PR is in it. */
 export const QUEUE_POLL_MS = 10_000;
+/** Minimum interval between approval lookups on the merge group. */
+export const QUEUE_APPROVAL_CHECK_MS = 60_000;
 /** Reads in a row that must show an open PR out of the queue before it counts as dropped. */
 export const DROP_CONFIRM_READS = 2;
 /**
@@ -55,7 +59,7 @@ export const DROP_RUNS_LOOKUP_MS = 15_000;
 export const QUEUE_QUERY =
   'query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){' +
   'pullRequest(number:$number){state headRefOid mergedAt mergeCommit{oid} isInMergeQueue ' +
-  'mergeQueueEntry{state position enqueuedAt} ' +
+  'mergeQueueEntry{state position enqueuedAt headCommit{oid}} ' +
   'timelineItems(last:1,itemTypes:[REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename ' +
   '... on RemovedFromMergeQueueEvent{createdAt reason actor{login}}}}}}}';
 
@@ -135,6 +139,8 @@ export interface QueueRead {
   mergedAt: string | null;
   mergeCommit: string | null;
   entry: QueueEntry | null;
+  /** The merge group commit currently being tested. */
+  headCommit: string | null;
   /** The last time the PR was removed from a queue (GitHub's timeline); null when it never was. */
   removed: { at: string; reason: string | null; by: string | null } | null;
 }
@@ -167,6 +173,7 @@ export async function readQueue(o: QueueTarget): Promise<QueueRead> {
     headSha: pr.headRefOid,
     mergedAt: pr.mergedAt,
     mergeCommit: pr.mergeCommit?.oid ?? null,
+    headCommit: pr.mergeQueueEntry?.headCommit?.oid ?? null,
     // isInMergeQueue and the entry are read together; either one says the PR is in the queue.
     entry:
       entryOf(pr.mergeQueueEntry) ?? (pr.isInMergeQueue ? { state: 'QUEUED', position: 0, enqueuedAt: null } : null),
@@ -252,8 +259,8 @@ export async function enqueue(o: QueueTarget & { plan: MergePlan }): Promise<Enq
 
 export type QueueWait =
   | { kind: 'merged'; mergeCommit: string | null; mergedAt: string | null }
-  /** `returnAt` came first: the PR is still in the queue. */
-  | { kind: 'pending'; entry: QueueEntry | null };
+  /** The PR is still queued. Approvals are set when a deployment gate ended the wait. */
+  | { kind: 'pending'; entry: QueueEntry | null; approvals?: PendingApproval[] };
 
 export interface QueueWaitOptions extends QueueTarget {
   /** clock.monotonic() at which to stop waiting and return `pending`; Infinity waits to the end. */
@@ -262,6 +269,36 @@ export interface QueueWaitOptions extends QueueTarget {
   entry: QueueEntry | null;
   /** Called with each read that shows the PR in the queue. */
   onEntry?: (entry: QueueEntry) => void;
+  approvals?: { stop: boolean; onFound: (approvals: PendingApproval[]) => void };
+}
+
+async function queueApprovals(o: QueueWaitOptions, headSha: string, cache: ApprovalCache) {
+  const { clock, signal } = o.ctx;
+  const ms = Math.min(QUEUE_APPROVAL_CHECK_MS, o.returnAt - clock.monotonic());
+  if (ms <= 0) return;
+  const deadline = createDeadline(clock, ms, signal, 'Merge queue approval lookup');
+  const gh = o.ctx.gh.withSignal?.(deadline.signal) ?? o.ctx.gh;
+  try {
+    const runs = await listRunsForSha({ gh, repo: o.repo, headSha, event: 'merge_group' }, { retry: 'none' });
+    const waitingRuns = runs
+      .filter((r) => r.head_sha === headSha && r.event === 'merge_group' && r.status === 'waiting')
+      .map((r) => r.id);
+    // The queue sees only run status. A later job can wait on another environment in the same run.
+    return await resolveApprovals({
+      gh,
+      repo: o.repo,
+      groups: waitingGroups([], { waitingRuns }),
+      now: clock.now(),
+      cache,
+      refresh: true,
+    });
+  } catch (e) {
+    signal.throwIfAborted();
+    if (!deadline.signal.aborted) rethrowControlFlow(e);
+    // A failed lookup leaves the ordinary queue wait in charge.
+  } finally {
+    deadline.cancel();
+  }
 }
 
 /** The timeline's last removal, when it is this entry's: not older than the entry it would have ended. */
@@ -371,6 +408,8 @@ export async function waitForQueue(o: QueueWaitOptions): Promise<QueueWait> {
   let last = o.entry;
   let out = 0;
   let failures = 0;
+  let nextApprovalCheck = 0;
+  let approvalCache: ApprovalCache = {};
   for (;;) {
     let read: QueueRead | null = null;
     try {
@@ -406,6 +445,23 @@ export async function waitForQueue(o: QueueWaitOptions): Promise<QueueWait> {
         last = read.entry;
         out = 0;
         o.onEntry?.(read.entry);
+        if (
+          read.entry.state === 'AWAITING_CHECKS' &&
+          read.headCommit &&
+          o.approvals &&
+          clock.monotonic() >= nextApprovalCheck
+        ) {
+          nextApprovalCheck = clock.monotonic() + QUEUE_APPROVAL_CHECK_MS;
+          const found = await queueApprovals(o, read.headCommit, approvalCache);
+          if (found) {
+            approvalCache = found.cache;
+            if (found.confirmed.some(isBlocking)) {
+              const approvals = found.confirmed.slice(0, 5);
+              o.approvals.onFound(approvals);
+              if (o.approvals.stop) return { kind: 'pending', entry: read.entry, approvals };
+            }
+          }
+        }
       } else {
         const mergedEvent = removalOf(last, read)?.reason?.toLowerCase() === 'merged';
         if (++out >= (mergedEvent ? MERGED_EVENT_CONFIRM_READS : DROP_CONFIRM_READS))

@@ -983,6 +983,8 @@ Aggregate precedence is 10 > 16 > 14 > 13 > 12 > 15 > 11 > 0. On one target with
 
 **PR landing.** For a gated PR-head check, `pr land` returns `awaiting-approval` before attempting a merge unless an unshared failure takes precedence. Read `wait.approvals` or re-run the land command with `--through-approval`. This applies to non-required checks too, subject to `ci.ignore`.
 
+Once the PR is queued, `pr land` checks the merge-group commit for waiting `merge_group` workflow runs while the entry is `AWAITING_CHECKS`, at most once per minute. A blocking deployment returns `awaiting-approval` (exit 16) with `reason: "merge-queue-approval"`, `merge.queued: true`, and the environments and run URLs in top-level `approvals`. The command in `next` resumes the queue wait with `--through-approval`. The queue will drop the PR if nobody approves before its status-check timeout.
+
 **Stall rules.** A waiting job is never stalled. Stall detection is an early exit. It is not the safety net. GitHub cancels jobs at `timeout-minutes` (default 360) and queued jobs after 24 h, and `cancelled` counts as red, so ghx never waits forever. A check is stalled when any of these holds (the third rule, for required or config checks that never register, is in §11.3):
 - **Running too long:** it has run longer than `max(3 × p90, p90 + 15 min)` of its baseline. On a first run with no baseline, ghx uses the job's `timeout-minutes` from the workflow file, or 360 min.
 - **Stuck in the queue:** it has been queued longer than `ci.stall.queuedMinutes` (default 30) while no other job in its run has started. This signals a runner shortage or an outage, as when one session polled githubstatus.com during an Actions outage (§5.2).

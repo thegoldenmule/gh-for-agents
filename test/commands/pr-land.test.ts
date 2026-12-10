@@ -467,7 +467,7 @@ function queueWorld(
   };
   sim.override(isEnqueue, () => {
     q.enqueues++;
-    q.entry = { state: 'QUEUED', position: 1 };
+    q.entry = { state: 'AWAITING_CHECKS', position: 1 };
     q.at = clock.monotonic();
     return reply(enqueueReply(q.entry));
   });
@@ -483,7 +483,7 @@ function queueWorld(
       queueReadReply({
         state: st.pr.merged ? 'MERGED' : 'OPEN',
         head: st.pr.head,
-        entry: q.entry === null || limbo ? null : { ...q.entry, state: 'AWAITING_CHECKS' },
+        entry: limbo ? null : q.entry,
         mergeCommit: st.pr.merged ? MC : null,
         mergedAt: st.pr.merged ? removedAt : null,
         removed:
@@ -600,6 +600,97 @@ const groupRun = (id: number, conclusion: string | null, o: { sha?: string; even
 const runsReply =
   (...runs: ReturnType<typeof groupRun>[]) =>
   (): ProcResultLike => ({ status: 200, ...okJson({ total_count: runs.length, workflow_runs: runs }) });
+
+const waitingGroupRun = { ...groupRun(802, null), status: 'waiting' };
+
+function approvalQueue(state = 'AWAITING_CHECKS') {
+  const w = queueWorld((ms) => (ms < 5 * MIN ? 'queued' : 'merged'), {
+    entry: { state, position: 1, headCommit: { oid: MG } },
+  });
+  w.sim.at(0, (s) => ({ ...s, deployments: { 802: [reviewerDeployment] } }));
+  green(w.sim, w.t, 0);
+  w.sim.override(isGroupLookup, runsReply(waitingGroupRun));
+  return w;
+}
+
+test('a merge group waiting for a deployment approval returns exit 16 with the PR still queued', async () => {
+  const { sim } = approvalQueue();
+  sim.override(
+    isGroupLookup,
+    runsReply(
+      groupRun(803, null),
+      { ...waitingGroupRun, id: 804, head_sha: H },
+      { ...waitingGroupRun, id: 805, event: 'pull_request' },
+      waitingGroupRun,
+    ),
+  );
+  const r = await land(sim, ['7', '-R', 'o/r', '--method', 'rebase', '--foreground']);
+  assert.equal(r.exitCode, EXIT.CI_AWAITING_APPROVAL, r.stdout);
+  const s = LandSummary.parse(r.json);
+  assert.equal(s.outcome, 'awaiting-approval');
+  assert.equal(s.reason, 'merge-queue-approval');
+  assert.equal(s.merge?.queued, true);
+  assert.equal(s.merge?.merged, false);
+  assert.equal(s.wait?.approvals, undefined);
+  assert.equal(s.approvals?.[0]?.environment, 'production');
+  assert.equal(s.approvals?.[0]?.url, 'https://github.com/o/r/actions/runs/802');
+  assert.deepEqual(s.next, ['ghx pr land 7 --method rebase --through-approval --foreground -R o/r']);
+  assert.match(JSON.stringify(r.json.warnings), /drop.*if nobody approves.*status-check timeout/);
+  assert.deepEqual(
+    mergeGroupLookups(sim).map((c) => query(c.argv).head_sha),
+    [MG],
+  );
+  assert.deepEqual(
+    sim.calls.map((c) => endpoint(c.argv)).filter((p) => p?.endsWith('/pending_deployments')),
+    ['repos/o/r/actions/runs/802/pending_deployments'],
+  );
+  assert.ok(sim.calls.some((c) => isQueueRead(c.argv) && c.argv.some((a) => a.includes('headCommit{oid}'))));
+});
+
+test('--through-approval waits for the queue to merge and checks merge-group runs at most once per minute', async () => {
+  const { sim } = approvalQueue();
+  sim.at(2 * MIN, (s) => ({ ...s, deployments: {} }));
+  sim.override(isGroupLookup, () =>
+    runsReply(sim.clock.monotonic() < 2 * MIN ? waitingGroupRun : groupRun(802, 'success'))(),
+  );
+  const r = await land(sim, ['o/r#7', '--method', 'rebase', '--through-approval']);
+  assert.equal(r.exitCode, EXIT.OK, r.stdout);
+  const s = LandSummary.parse(r.json);
+  assert.equal(s.outcome, 'merged');
+  assert.equal(s.merge?.mergeCommit, MC);
+  assert.equal(s.approvals, undefined);
+  assert.match(JSON.stringify(r.json.warnings), /MERGE_QUEUE_APPROVAL/);
+  const lookups = mergeGroupLookups(sim);
+  assert.ok(lookups.length >= 2);
+  for (const [i, call] of lookups.slice(1).entries()) assert.ok(call.at - lookups[i]!.at >= MIN);
+});
+
+test('a queued entry with a head commit skips approval lookups until AWAITING_CHECKS', async () => {
+  const { sim } = approvalQueue('QUEUED');
+  const r = await land(sim, ['o/r#7', '--method', 'rebase']);
+  assert.equal(r.exitCode, EXIT.OK, r.stdout);
+  assert.equal(mergeGroupLookups(sim).length, 0);
+});
+
+test('a merge group wait timer keeps waiting and detects a later reviewer gate on the same run', async () => {
+  const { sim } = approvalQueue();
+  sim.at(0, (s) => ({ ...s, deployments: { 802: [{ ...reviewerDeployment, reviewers: [], wait_timer: 1 }] } }));
+  sim.at(2 * MIN, (s) => ({ ...s, deployments: { 802: [reviewerDeployment] } }));
+  const r = await land(sim, ['o/r#7', '--method', 'rebase']);
+  assert.equal(r.exitCode, EXIT.CI_AWAITING_APPROVAL, r.stdout);
+  assert.equal(r.json.approvals[0].gate, 'reviewers');
+  assert.ok(mergeGroupLookups(sim).length >= 2);
+});
+
+test('a failed merge-group run lookup leaves the queue wait running', async () => {
+  const { sim } = approvalQueue();
+  sim.override(isGroupLookup, forbidden);
+  const r = await land(sim, ['o/r#7', '--method', 'rebase']);
+  assert.equal(r.exitCode, EXIT.OK, r.stdout);
+  assert.equal(r.json.outcome, 'merged');
+  assert.equal(r.json.approvals, undefined);
+  assert.ok(mergeGroupLookups(sim).length >= 2);
+});
 
 /**
  * A queue that drops the PR for failed checks, whose removal event names the merge group commit MG

@@ -127,6 +127,18 @@ export function nextFor(n: NextInput): string[] {
 
 const cut = (s: string | null, n: number): string | null => (s === null || s.length <= n ? s : `${s.slice(0, n - 1)}…`);
 
+export function compactApprovals(approvals: NonNullable<TargetSummary['approvals']>, level: number) {
+  if (level < 2) return approvals;
+  if (level >= 4) {
+    return approvals.slice(0, 1).map((a) => ({
+      environment: cut(a.environment, 120),
+      url: a.url,
+      currentUserCanApprove: a.currentUserCanApprove,
+    }));
+  }
+  return approvals.slice(0, 2).map((a) => ('reviewers' in a ? { ...a, reviewers: null } : a));
+}
+
 /** Successively smaller forms of one target summary; level 0 is the full form. */
 export function compactTarget(t: TargetSummary, level: number): TargetSummary {
   if (level <= 0) return t;
@@ -138,15 +150,7 @@ export function compactTarget(t: TargetSummary, level: number): TargetSummary {
   }));
   if (level === 1) return { ...t, diagnosis: t.diagnosis ? { ...t.diagnosis, jobs: short } : null };
   if (t.approvals?.length) {
-    const approvals =
-      level >= 4
-        ? t.approvals.slice(0, 1).map((a) => ({
-            environment: cut(a.environment, 120),
-            url: a.url,
-            currentUserCanApprove: a.currentUserCanApprove,
-          }))
-        : t.approvals.slice(0, 2).map((a) => ('reviewers' in a ? { ...a, reviewers: null } : a));
-    t = { ...t, approvals };
+    t = { ...t, approvals: compactApprovals(t.approvals, level) };
   }
   if (level === 2) {
     return {
