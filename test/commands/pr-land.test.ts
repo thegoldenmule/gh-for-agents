@@ -846,3 +846,23 @@ test('pr land returns the required PR-head deployment before attempting a merge'
   assert.equal(through.exitCode, EXIT.OK, through.stdout);
   assert.equal(puts(sim), 1);
 });
+
+test('red CI takes precedence over a deployment approval when landing', async () => {
+  const { sim, t } = world();
+  sim.at(0, (s) => ({
+    ...s,
+    checks: {
+      [H]: [
+        { ...t, status: 'completed', conclusion: 'failure', completedAt: 0 },
+        { ...t, id: 27, name: 'deploy', status: 'waiting' },
+      ],
+    },
+    deployments: { 600: [reviewerDeployment] },
+  }));
+  const r = await land(sim, ['7', '-R', 'o/r']);
+  assert.equal(r.exitCode, EXIT.CI_RED, r.stdout);
+  const s = LandSummary.parse(r.json);
+  assert.equal(s.outcome, 'not-merged');
+  assert.equal(s.next[0], 'ghx ci why o/r#7');
+  assert.equal(puts(sim), 0);
+});

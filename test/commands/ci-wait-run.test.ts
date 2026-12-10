@@ -468,3 +468,26 @@ for (const through of [true, false]) {
     },
   );
 }
+
+test('a job leaving its timer clears the gate while the run still says waiting', async () => {
+  const apply = job(2, 'apply', { status: 'waiting' });
+  const sim = new GitHubSim(
+    new FakeClock(),
+    state([apply], {
+      deployments: { [RUN]: [{ ...reviewerDeployment, reviewers: [], wait_timer: 1 }] },
+    }),
+  );
+  sim.at(
+    MIN,
+    state([{ ...apply, status: 'in_progress' }], {
+      runs: { [RUN]: { status: 'waiting' } },
+      deployments: { [RUN]: [] },
+    }),
+  );
+  sim.at(3 * MIN, state([job(2, 'apply', { completedAt: 3 * MIN })]));
+  const r = await wait(sim, [`run:${RUN}`, '-R', 'o/r']);
+  assert.equal(r.exitCode, EXIT.OK, r.stdout);
+  assert.equal(r.json.results[0].approvals, undefined);
+  assert.ok(sim.clock.monotonic() >= 3 * MIN);
+  assert.equal(sim.callsTo(/pending_deployments$/).length, 1);
+});

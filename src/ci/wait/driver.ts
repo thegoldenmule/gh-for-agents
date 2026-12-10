@@ -425,6 +425,7 @@ export async function* runWait(
       poller: createPoller({
         gh: ctx.gh,
         repo,
+        ignore,
         target:
           target.kind === 'pr'
             ? { kind: 'pr', number: target.number }
@@ -827,30 +828,17 @@ export async function* runWait(
     return detectStalls({ ...input, jobs });
   }
 
-  async function* ensureApprovals(
+  function* approvalEvents(
     r: Run,
     st: WaitState,
-    observation: Observed,
-    groups: Map<number, Check[]>,
+    { approvals, confirmed, changed }: Awaited<ReturnType<typeof resolveApprovals>>,
     previousApprovals: PendingApproval[],
-  ): AsyncGenerator<Extract<WaitEvent, { type: 'approval' }>, PendingApproval[]> {
-    const { cache, changed, approvals, confirmed } = await resolveApprovals({
-      gh: ctx.gh,
-      repo: r.repo,
-      groups,
-      cache: st.approvals ?? {},
-      now: clock.now(),
-      firstSeen: (c) => st.machine.firstSeen?.[checkKey(c)],
-    });
-    st.approvals = cache;
-    observation.approvals = approvals;
+  ): Generator<Extract<WaitEvent, { type: 'approval' }>> {
     const current = Map.groupBy(approvals, (a) => a.runId);
     const previous = Map.groupBy(previousApprovals, (a) => a.runId);
     for (const [runId, entries] of new Map([...previous, ...current])) {
       const waiting = current.has(runId);
       if (waiting && !changed.has(runId) && previous.has(runId)) continue;
-      const reason = cache[runId]?.reason;
-      if (reason) warn({ code: 'APPROVAL_DETAILS_UNAVAILABLE', message: `Run ${runId}: ${reason}` });
       const first = entries[0] as PendingApproval; // Map.groupBy only creates non-empty groups.
       yield {
         type: 'approval',
@@ -866,7 +854,6 @@ export async function* runWait(
         action: !o.throughApproval && confirmed.some((a) => a.runId === runId && isBlocking(a)) ? 'return' : 'through',
       };
     }
-    return confirmed;
   }
 
   async function* diagnoseNew(r: Run, st: WaitState, failures: readonly Check[]): AsyncGenerator<WaitEventOut> {
@@ -1005,13 +992,9 @@ export async function* runWait(
 
   /** One tick for one target. */
   async function* tick(r: Run): AsyncGenerator<WaitEventOut> {
-    const pinned = r.target.kind === 'branch' ? r.target.sha : null;
-    let res: TickResult;
     try {
-      res = await r.poller.tick({ sha: r.st?.boundSha ?? pinned, required: requiredSet(r) });
-      r.failures = 0;
+      yield* pollTarget(r);
     } catch (e) {
-      rethrowControlFlow(e);
       if (e instanceof GhFailure && e.failure.code === 'GH_RATE_LIMITED') {
         const b = ctx.gh.rateBudget(r.poller.mode === 'rest' ? 'core' : 'graphql');
         const until = Math.max(clock.now() + 60_000, b?.resetAt ?? 0);
@@ -1025,6 +1008,19 @@ export async function* runWait(
         };
         return;
       }
+      throw e;
+    }
+  }
+
+  async function* pollTarget(r: Run): AsyncGenerator<WaitEventOut> {
+    const pinned = r.target.kind === 'branch' ? r.target.sha : null;
+    let res: TickResult;
+    try {
+      res = await r.poller.tick({ sha: r.st?.boundSha ?? pinned, required: requiredSet(r) });
+      r.failures = 0;
+    } catch (e) {
+      rethrowControlFlow(e);
+      if (e instanceof GhFailure && e.failure.code === 'GH_RATE_LIMITED') throw e;
       const transient =
         e instanceof TickFailed || (e instanceof GhFailure && r.st !== null && !isGhxError(e, 'PR_NOT_FOUND'));
       if (!transient || ++r.failures >= MAX_TICK_FAILURES) {
@@ -1082,23 +1078,34 @@ export async function* runWait(
       checks.filter((c) => !run || c.attempt === null || c.attempt === run.attempt),
       globs.length ? {} : { waitingRuns: res.waitingRuns, runStatus: run },
     );
+    if (r.target.kind === 'run') r.ignoredByConfig = checks.some((c) => ignoreRuleFor(c, r.ci.ignore) !== undefined);
+    const ignored = norm.ignored;
+    if (res.pull && res.pull.state !== 'OPEN') {
+      r.last = { checks, ignored, expected: r.last?.expected ?? [], open: false };
+      finish(r, 'closed', res.pull.state === 'MERGED' ? 'merged' : 'closed', null);
+      return;
+    }
+
+    const now = clock.now();
+    const previousApprovals = r.last?.approvals ?? [];
+    const deployments = await resolveApprovals({
+      gh: ctx.gh,
+      repo: r.repo,
+      groups,
+      cache: st.approvals ?? {},
+      now,
+      firstSeen: (c) => st.machine.firstSeen?.[checkKey(c)],
+    });
+    st.approvals = deployments.cache;
+    for (const [runId, reason] of deployments.errors) {
+      warn({ code: 'APPROVAL_DETAILS_UNAVAILABLE', message: `Run ${runId}: ${reason}` });
+    }
     const open =
-      groups.size > 0 ||
+      deployments.open ||
       (run != null &&
         run.status !== 'completed' &&
         (globs.length === 0 ||
           globs.some((g) => !checks.some((c) => c.attempt === run.attempt && matchesCheck(c.name, g)))));
-    if (r.target.kind === 'run') r.ignoredByConfig = checks.some((c) => ignoreRuleFor(c, r.ci.ignore) !== undefined);
-    const ignored = norm.ignored;
-    const now = clock.now();
-
-    const previousApprovals = r.last?.approvals ?? [];
-    if (res.pull && res.pull.state !== 'OPEN') {
-      r.last = { checks, ignored, expected: r.last?.expected ?? [], open };
-      yield* ensureApprovals(r, st, r.last, groups, previousApprovals);
-      finish(r, 'closed', res.pull.state === 'MERGED' ? 'merged' : 'closed', null);
-      return;
-    }
 
     await ensureEta(r, st, checks);
     const estimate = computeEta(
@@ -1108,8 +1115,8 @@ export async function* runWait(
     );
     const ob = observe(st.machine, { checks, ignored, eta: estimate.eta, now, open }, cfg);
     st.machine = ob.state;
-    st.settledAt = groups.size > 0 ? null : settledAt(checks);
-    r.last = { checks, ignored, expected: ob.expected, open };
+    st.settledAt = deployments.open ? null : settledAt(checks);
+    r.last = { checks, ignored, expected: ob.expected, open, approvals: deployments.approvals };
     if (!r.started) {
       r.started = true;
       yield {
@@ -1132,11 +1139,11 @@ export async function* runWait(
     await ensureTimeouts(r, st, checks);
     const stalled = await stalls(r, st, checks, ob.expected);
     const diagnosis = (c: Check) => (c.jobId === null ? undefined : st.diagnoses[String(c.jobId)]);
-    const confirmed = yield* ensureApprovals(r, st, r.last, groups, previousApprovals);
+    yield* approvalEvents(r, st, deployments, previousApprovals);
     const d = decide(
       st.machine,
       { checks, ignored, now: clock.now(), open },
-      { cfg, diagnosis, stalled, approvals: confirmed },
+      { cfg, diagnosis, stalled, approvals: deployments.confirmed },
     );
     r.lastDecision = d;
     // The gate's settled clock counts only while CI stays settled: a tick that does not reach the gate (a

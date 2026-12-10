@@ -16,7 +16,8 @@ import type { ApiRequest } from '../../gh/api.ts';
 import { type Gh, GhFailure } from '../../gh/index.ts';
 import type { RateBudget } from '../../gh/ratelimit.ts';
 import type { RepoRef } from '../../gh/types.ts';
-import type { RollupContext } from '../checks.ts';
+import { matchesGlob } from '../../util/glob.ts';
+import { type IgnoreRule, ignoreRuleFor, type RollupContext } from '../checks.ts';
 import { invalidFromRun, invalidRunNode, isInvalidRun } from '../invalid-runs.ts';
 import { CI_COMMIT_FIELDS, CI_SNAPSHOT_QUERY, CiCommit, completeRollup } from '../snapshot.ts';
 import { branchPath } from './fetch.ts';
@@ -403,6 +404,7 @@ export interface PollerOptions {
   now: () => number;
   /** Restored state (ETags, suite map) from a previous process. */
   initial?: PollerState;
+  ignore?: readonly IgnoreRule[];
 }
 
 export function createPoller(o: PollerOptions): Poller {
@@ -614,17 +616,27 @@ export function createPoller(o: PollerOptions): Poller {
       // A listed waiting check goes through the normal rollup, ignore and --check filters.
       // Only use the run-level fallback when no such job is visible for its suite.
       waitingRuns: workflowRuns.workflow_runs
-        .filter(
-          (r) =>
-            r.status === 'waiting' &&
-            !runs.some(
-              (j) =>
-                j.status === 'waiting' &&
-                j.check_suite &&
-                (j.check_suite.id === r.check_suite_id || st.suites[j.check_suite.id]?.databaseId === r.id),
-            ) &&
-            !(r.check_suite_id != null && outside(r.check_suite_id)),
-        )
+        .filter((r) => {
+          if (r.status !== 'waiting' || (r.check_suite_id != null && outside(r.check_suite_id))) return false;
+          const ignore = o.ignore ?? [];
+          const workflow = r.name ?? null;
+          if (
+            workflow &&
+            ignore.some(
+              (rule) => typeof rule !== 'string' && rule.workflow !== undefined && matchesGlob(workflow, rule.workflow),
+            )
+          )
+            return false;
+          const visible = runs.filter(
+            (j) =>
+              j.check_suite &&
+              (j.check_suite.id === r.check_suite_id || st.suites[j.check_suite.id]?.databaseId === r.id),
+          );
+          return (
+            !visible.some((j) => j.status === 'waiting') &&
+            !(visible.length > 0 && visible.every((j) => ignoreRuleFor({ name: j.name, workflow }, ignore)))
+          );
+        })
         .map((r) => r.id),
       nodes,
       source: 'rest',

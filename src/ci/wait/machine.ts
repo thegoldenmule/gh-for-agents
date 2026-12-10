@@ -302,6 +302,10 @@ export function decide(
   const expected = expectedState(consideredDefs(state, obs.ignored, o.cfg), checks, state.agedOut);
   const phase = openPhase(expectedPhase(checks, expected), obs.open, checks);
   const settled = phase === 'settled';
+  const blocking = o.approvals?.find(isBlocking);
+  if (blocking && red.length > 0) {
+    return { outcome: 'red', reason: 'first-failure', settled: false, ...none, failing: red };
+  }
   if (o.cfg.until === 'first-failure' && !settled) {
     const reported = new Set(state.reported);
     if (red.some((c) => !reported.has(failureKey(c)))) {
@@ -312,8 +316,7 @@ export function decide(
     const outcome = red.length === 0 ? 'green' : redOutcome(red, o.diagnosis);
     return { outcome, reason: 'settled', settled: true, ...none, failing: red, gate: o.cfg.until === 'mergeable' };
   }
-  const blocking = !o.cfg.throughApproval && o.approvals?.find(isBlocking);
-  if (blocking) {
+  if (blocking && !o.cfg.throughApproval) {
     return {
       outcome: 'awaiting-approval',
       reason: blocking.gate === 'reviewers' ? 'deployment-approval' : 'deployment-protection',

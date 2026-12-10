@@ -113,3 +113,34 @@ test('404 returns an unavailable result', async () => {
   assert.equal(r.ok, false);
   assert.ok(!r.ok && r.reason);
 });
+
+test('transient deployment failures retry without confirming an unknown gate', async () => {
+  const { fake, gh } = ciEnv();
+  const serverError = { exitCode: 1, stdout: '', stderr: 'gh: Bad Gateway (HTTP 502)' };
+  const networkError = { exitCode: 1, stdout: '', stderr: 'connection reset by peer' };
+  fake.on(endpoint, [serverError, networkError, ok([]), serverError, notFound()]);
+  const groups = waitingGroups([check('deploy', { status: 'waiting' })]);
+  let cache: ApprovalCache = {};
+  for (const emptyReads of [0, 0, 1, 1, 2]) {
+    const result = await resolveApprovals({ gh, repo, cache, groups, now: T0 });
+    cache = result.cache;
+    assert.equal(cache[1]?.emptyReads ?? 0, emptyReads);
+    assert.equal(result.confirmed.length, emptyReads === 2 ? 1 : 0);
+  }
+});
+
+test('a confirmed unknown is refreshed after five minutes', async () => {
+  const { fake, gh } = ciEnv();
+  fake.on(endpoint, [notFound(), notFound(), ok([{ environment: { name: 'prod' }, wait_timer: 1 }])]);
+  const groups = waitingGroups([check('deploy', { status: 'waiting' })]);
+  let cache: ApprovalCache = {};
+  for (const [minutes, gate] of [
+    [0, undefined],
+    [1, 'unknown'],
+    [6, 'wait-timer'],
+  ] as const) {
+    const result = await resolveApprovals({ gh, repo, cache, groups, now: T0 + minutes * MIN });
+    assert.equal(result.confirmed[0]?.gate, gate);
+    cache = result.cache;
+  }
+});

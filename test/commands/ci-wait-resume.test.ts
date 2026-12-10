@@ -451,3 +451,24 @@ test('resuming a gated head reuses the cached deployment read', async () => {
   assert.equal(again.json.results[0].approvals[0].environment, 'production');
   assert.equal(sim.callsTo(/pending_deployments$/).length, 1);
 });
+
+test('resume preserves one empty deployment read across a transient failure', async () => {
+  const { clock, sim, a } = world();
+  set(sim, 0, [{ ...a, status: 'waiting' }]);
+  const shutdown = createShutdown();
+  const first = startWait(sim, ['o/r#7'], { shutdown });
+  await clock.advance(1_000);
+  assert.equal(sim.callsTo(/pending_deployments$/).length, 1);
+  shutdown.trigger('SIGTERM');
+  await clock.runUntil(first.isDone, { stepMs: 1_000, maxMs: MIN });
+  assert.equal((await first.p).exitCode, EXIT.SIGTERM);
+  let reads = 0;
+  sim.override(
+    (a) => a.some((arg) => arg.endsWith('/pending_deployments')) && ++reads === 1,
+    () => ({ status: 502, exitCode: 1, stdout: '', stderr: 'gh: Bad Gateway (HTTP 502)' }),
+  );
+  const again = await wait(sim, ['o/r#7'], { artifacts: first.artifacts });
+  assert.equal(again.exitCode, EXIT.CI_AWAITING_APPROVAL, again.stdout);
+  assert.equal(again.json.resumed, true);
+  assert.equal(reads, 2);
+});

@@ -1,7 +1,7 @@
 // GitHub reports deployment rules per run, without a mapping from jobs to environments.
 import { z } from 'zod';
 import { rethrowControlFlow } from '../core/control-flow.ts';
-import type { Gh } from '../gh/index.ts';
+import { type Gh, GhFailure } from '../gh/index.ts';
 import type { RepoRef } from '../gh/types.ts';
 import type { Check, PendingApproval } from '../schemas/ci.ts';
 import { webBase } from './checks.ts';
@@ -45,7 +45,7 @@ export async function fetchPendingDeployments(o: {
   gh: Gh;
   repo: RepoRef;
   runId: number;
-}): Promise<{ ok: true; rows: Row[] } | { ok: false; reason: string }> {
+}): Promise<{ ok: true; rows: Row[] } | { ok: false; reason: string; unavailable: boolean }> {
   try {
     const res = await o.gh.api(
       { repo: o.repo, path: `repos/{owner}/{repo}/actions/runs/${o.runId}/pending_deployments` },
@@ -53,10 +53,16 @@ export async function fetchPendingDeployments(o: {
       { retry: 'none' },
     );
     if (!res.notModified) return { ok: true, rows: res.data };
-    return { ok: false, reason: 'No deployment details returned' };
+    return { ok: false, reason: 'No deployment details returned', unavailable: false };
   } catch (e) {
     rethrowControlFlow(e);
-    return { ok: false, reason: e instanceof Error ? e.message : String(e) };
+    if (e instanceof GhFailure && e.failure.code === 'GH_RATE_LIMITED') throw e;
+    const status = e instanceof GhFailure ? e.failure.status : undefined;
+    return {
+      ok: false,
+      reason: e instanceof Error ? e.message : String(e),
+      unavailable: status === 403 || status === 404,
+    };
   }
 }
 
@@ -98,7 +104,7 @@ export function toApprovals(o: Observation & { deployments: ApprovalCache }): Pe
   const approvals: PendingApproval[] = [];
   for (const [runId, checks] of o.groups) {
     const entry = o.deployments[runId];
-    if (!entry) continue;
+    if (!entry || (checks.length === 0 && entry.rows?.length === 0)) continue;
     const firstSeen = entry.firstSeenAt ?? entry.fetchedAt;
     const times = checks.map((c) => {
       const start = c.startedAt ? Date.parse(c.startedAt) : Number.NaN;
@@ -135,32 +141,55 @@ export function toApprovals(o: Observation & { deployments: ApprovalCache }): Pe
   return approvals.sort((a, b) => order[a.gate] - order[b.gate]);
 }
 
-/** A new waiting set needs one read, plus a confirming read next tick for an unknown rule. */
+/** Recheck unknown protection rules even if the waiting job IDs stay the same. */
+const APPROVAL_REFRESH_MS = 5 * 60_000;
+
 export async function resolveApprovals(o: Observation & { gh: Gh; cache: ApprovalCache }) {
   const cache: ApprovalCache = {};
   const changed = new Set<number>();
+  const errors = new Map<number, string>();
   for (const [runId, checks] of o.groups) {
     const ids = checks.flatMap((c) => (c.jobId === null ? [] : [c.jobId])).sort((a, b) => a - b);
     const old = o.cache[runId];
-    const same = old && ids.length === old.waitingJobs.length && ids.every((id, i) => id === old.waitingJobs[i]);
-    if (same && old.emptyReads !== 1) {
-      cache[runId] = old;
-    } else {
-      const result = await fetchPendingDeployments({ gh: o.gh, repo: o.repo, runId });
-      const rows = result.ok ? result.rows : null;
-      const unknown = !rows?.length || rows.some((r) => gate(r) === 'unknown');
-      cache[runId] = {
-        waitingJobs: ids,
-        fetchedAt: o.now,
-        firstSeenAt: same ? (old.firstSeenAt ?? old.fetchedAt) : o.now,
-        rows,
-        emptyReads: unknown ? (same ? old.emptyReads : 0) + 1 : 0,
-        ...(result.ok ? {} : { reason: result.reason }),
-      };
-      changed.add(runId);
+    if (!checks.length && old?.waitingJobs.length) {
+      // The jobs moved on. Ignore a lagging run-level status until a new waiting set appears.
+      cache[runId] = { waitingJobs: [], fetchedAt: o.now, rows: [], emptyReads: 0 };
+      continue;
     }
+    const same = old && ids.length === old.waitingJobs.length && ids.every((id, i) => id === old.waitingJobs[i]);
+    const refresh =
+      old &&
+      (!old.rows?.length || old.rows.some((row) => gate(row) === 'unknown')) &&
+      o.now - old.fetchedAt >= APPROVAL_REFRESH_MS;
+    if (same && old.emptyReads !== 1 && !refresh) {
+      cache[runId] = old;
+      continue;
+    }
+    const result = await fetchPendingDeployments({ gh: o.gh, repo: o.repo, runId });
+    if (!result.ok) {
+      errors.set(runId, result.reason);
+      if (!result.unavailable) {
+        if (same) cache[runId] = old;
+        continue;
+      }
+    }
+    const rows = result.ok ? result.rows : null;
+    const empty = rows === null || (checks.length > 0 && rows.length === 0);
+    cache[runId] = {
+      waitingJobs: ids,
+      fetchedAt: o.now,
+      firstSeenAt: same ? (old.firstSeenAt ?? old.fetchedAt) : o.now,
+      rows,
+      emptyReads: empty ? (same ? old.emptyReads : 0) + 1 : 0,
+      ...(result.ok ? {} : { reason: result.reason }),
+    };
+    changed.add(runId);
   }
   const approvals = toApprovals({ ...o, deployments: cache });
-  const confirmed = approvals.filter((a) => a.gate !== 'unknown' || (cache[a.runId]?.emptyReads ?? 0) >= 2);
-  return { cache, changed, approvals, confirmed };
+  const confirmed = approvals.filter(
+    (a) => a.gate !== 'unknown' || cache[a.runId]?.rows?.length || (cache[a.runId]?.emptyReads ?? 0) >= 2,
+  );
+  // A transient failure leaves a run-only signal unresolved. A successful empty list clears it.
+  const open = [...o.groups].some(([id, checks]) => checks.length > 0 || cache[id]?.rows?.length !== 0);
+  return { cache, changed, approvals, confirmed, open, errors };
 }
