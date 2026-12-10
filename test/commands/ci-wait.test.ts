@@ -500,16 +500,72 @@ test('changing the waiting job IDs refetches once and emits the new set', async 
   assert.equal(sim.callsTo(/pending_deployments$/).length, 2);
 });
 
-test('settled returns red while a deployment is gated', async () => {
+test('a reported first failure continues to the gate, then through approval to settlement', async () => {
+  const deploy = running(1, 'deploy', { status: 'waiting' });
   const { sim } = world(
-    [running(1, 'deploy', { status: 'waiting' }), done(running(2, 'test'), 0, 'failure')],
+    [deploy, done(running(2, 'test'), 0, 'failure')],
     {},
-    { deployments: { 600: [reviewerDeployment] } },
+    {
+      deployments: { 600: [reviewerDeployment] },
+    },
   );
-  const r = await wait(sim, ['o/r#7', '--until', 'settled', '--no-diagnose']);
-  assert.equal(r.exitCode, EXIT.CI_RED, r.stdout);
-  assert.equal(r.json.results[0].ci.failing[0].name, 'test');
+  change(sim, 3 * MIN, done(deploy, 3 * MIN));
+  const args = ['o/r#7', '--no-diagnose'];
+  const first = await wait(sim, args);
+  assert.equal(first.exitCode, EXIT.CI_RED, first.stdout);
+  assert.deepEqual(first.json.results[0].next, ['ghx ci wait o/r#7 --no-diagnose']);
+  const resume = { artifacts: first.artifacts };
+  const gated = await wait(sim, args, resume);
+  assert.equal(gated.exitCode, EXIT.CI_AWAITING_APPROVAL, gated.stdout);
+  const through = await wait(sim, [...args, '--through-approval'], resume);
+  assert.equal(through.exitCode, EXIT.CI_RED, through.stdout);
+  assert.equal(through.json.results[0].reason, 'settled');
 });
+
+for (const mode of ['settled', 'mergeable']) {
+  test(`${mode} diagnoses a red while gated and waits for settlement with --through-approval`, async () => {
+    const deploy = running(1, 'deploy', { status: 'waiting' });
+    const { sim } = world(
+      [deploy, done(running(2, 'test'), 0, 'failure')],
+      {},
+      {
+        deployments: { 600: [reviewerDeployment] },
+      },
+    );
+    change(sim, 3 * MIN, done(deploy, 3 * MIN));
+    const args = ['o/r#7', '--until', mode, '--no-diagnose'];
+    const r = await wait(sim, args);
+    assert.equal(r.exitCode, EXIT.CI_RED, r.stdout);
+    assert.equal(r.json.results[0].reason, 'red-while-gated');
+    assert.deepEqual(r.json.results[0].next, ['ghx ci why o/r#7']);
+    assert.equal(r.json.results[0].ci.failing[0].name, 'test');
+    // The mergeable fixture exercises its settle hook separately.
+    if (mode === 'settled') {
+      const through = await wait(sim, [...args, '--through-approval'], { artifacts: r.artifacts });
+      assert.equal(through.exitCode, EXIT.CI_RED, through.stdout);
+      assert.equal(through.json.results[0].reason, 'settled');
+    }
+  });
+}
+
+for (const mode of ['first-failure', 'settled', 'mergeable']) {
+  test(`approval takes precedence over a shared red in ${mode}`, async () => {
+    const tests = ['src/a.test.ts > flaky on main'];
+    const failed = done(running(41, 'unit'), 0, 'failure', { tests });
+    const { sim } = world(
+      [failed, running(1, 'deploy', { status: 'waiting', runId: 601 })],
+      {
+        mainRuns: [
+          { id: 950, jobs: [{ ...failed, id: 9501, runId: 950, startedAt: -60 * MIN, completedAt: -50 * MIN }] },
+        ],
+      },
+      { deployments: { 601: [reviewerDeployment] } },
+    );
+    const r = await wait(sim, ['o/r#7', '--until', mode]);
+    assert.equal(r.exitCode, EXIT.CI_AWAITING_APPROVAL, r.stdout);
+    assert.equal(r.json.results[0].diagnosis.jobs[0].sameOnMain, 'same-tests');
+  });
+}
 
 for (const ignore of [
   ['advisory'],

@@ -87,6 +87,8 @@ export interface NextInput {
   identical: string;
   /** Fix-the-file lines for runs GitHub rejected before any job ran (invalidRunNext); they replace a red's `next`. */
   workflowInvalid?: readonly string[];
+  /** Target to diagnose when CI is red while blocked on approval. */
+  gatedRedRef?: string | undefined;
 }
 
 export function nextFor(n: NextInput): string[] {
@@ -101,6 +103,7 @@ export function nextFor(n: NextInput): string[] {
     case 'red':
       // Neither a re-wait nor a rerun changes a rejected workflow file.
       if (n.workflowInvalid && n.workflowInvalid.length > 0) return [...n.workflowInvalid];
+      if (n.gatedRedRef) return [`ghx ci why ${n.gatedRedRef}`];
       // An early red: the identical command continues to the next failure or to settle.
       return [...rerunFlaky, ...(n.settled ? [] : [n.identical])];
     case 'stalled':

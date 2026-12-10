@@ -303,17 +303,17 @@ export function decide(
   const phase = openPhase(expectedPhase(checks, expected), obs.open, checks);
   const settled = phase === 'settled';
   const blocking = o.approvals?.find(isBlocking);
-  if (blocking && red.length > 0) {
-    return { outcome: 'red', reason: 'first-failure', settled: false, ...none, failing: red };
-  }
-  if (o.cfg.until === 'first-failure' && !settled) {
+  const outcome = red.length ? redOutcome(red, o.diagnosis) : 'green';
+  if (o.cfg.until === 'first-failure' && !settled && (!blocking || outcome === 'red')) {
     const reported = new Set(state.reported);
     if (red.some((c) => !reported.has(failureKey(c)))) {
-      return { outcome: redOutcome(red, o.diagnosis), reason: 'first-failure', settled: false, ...none, failing: red };
+      return { outcome, reason: 'first-failure', settled: false, ...none, failing: red };
     }
   }
+  if (blocking && !o.cfg.throughApproval && o.cfg.until !== 'first-failure' && outcome === 'red') {
+    return { outcome, reason: 'red-while-gated', settled: false, ...none, failing: red };
+  }
   if (settled) {
-    const outcome = red.length === 0 ? 'green' : redOutcome(red, o.diagnosis);
     return { outcome, reason: 'settled', settled: true, ...none, failing: red, gate: o.cfg.until === 'mergeable' };
   }
   if (blocking && !o.cfg.throughApproval) {

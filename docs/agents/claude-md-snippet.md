@@ -48,7 +48,7 @@ Run `ghx ci wait <pr>` with the Bash tool and `run_in_background: true`. Then co
 | 7 | gh or API failure after retries, permission, rate limit | Retry later, or fix access |
 | 8 | Deadline exceeded | Retry |
 | 9 | GitHub state forbids it now: head moved, conflict, CI pending, dropped from the merge queue | Change the state, then retry |
-| 10 | `ci wait`: CI is red | Fix it from the diagnosis, or `ghx ci rerun <pr> --flaky`. `workflow-invalid`: fix the workflow file |
+| 10 | `ci wait`: CI is red | Fix it from the diagnosis, or `ghx ci rerun <pr> --flaky`. `workflow-invalid`: fix the workflow file. For `red-while-gated`, inspect the failure with `ghx ci why <pr>` |
 | 11 | `ci wait`: red, but every failure is also red on main | Before merging, `ghx ci wait <pr> --until mergeable` |
 | 12 | `ci wait`: the head moved, or the PR closed or merged | Re-read with `ghx pr status` |
 | 13 | `ci wait`: no checks registered | `merge-conflict`: merge the base and push; else `ghx ci retrigger <pr>` |

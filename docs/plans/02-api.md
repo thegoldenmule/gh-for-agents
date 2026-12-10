@@ -979,7 +979,7 @@ Why not Monitor:
 | `awaiting-approval` | 16 | A considered deployment needs reviewers (`deployment-approval`) or a confirmed pending deployment has an unknown protection rule (`deployment-protection`). A timer alone keeps waiting |
 | `interrupted` | 130/143 | SIGINT or SIGTERM |
 
-Aggregate precedence is 10 > 16 > 14 > 13 > 12 > 15 > 11 > 0. In every `--until` mode, a considered red check plus a confirmed blocking deployment on the same target returns `red` (exit 10).
+Aggregate precedence is 10 > 16 > 14 > 13 > 12 > 15 > 11 > 0. On one target with a confirmed blocking deployment, first-failure mode reports a new unshared failure once. The identical command then returns exit 16, or waits for approval with `--through-approval`. In settled and mergeable modes (including `pr land`), an unshared failure returns exit 10 with reason `red-while-gated` and a `ghx ci why` command. With `--through-approval`, these modes wait for settlement. A blocking deployment takes precedence over failures shared with main (16 before 11).
 
 **PR landing.** For a gated PR-head check, `pr land` returns `awaiting-approval` before attempting a merge. Read `wait.approvals` or re-run the land command with `--through-approval`. This applies to non-required checks too, subject to `ci.ignore`.
 

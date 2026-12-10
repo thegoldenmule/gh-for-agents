@@ -182,7 +182,9 @@ on the same PR follows the first instead of polling again. `ghx pr land <pr>`
 waits until the PR is mergeable and then merges it.
 A deployment approval returns `awaiting-approval` (exit 16) with the environment and run URL in
 `results[].approvals` for `ci wait` or `wait.approvals` for PR-head checks in `pr land`.
-Use `--through-approval` to keep waiting. GitHub provides no mapping from pending deployments to individual jobs.
+In first-failure mode, a new unshared failure returns exit 10 first. Re-run to see the approval.
+In settled and mergeable modes, including `pr land`, an unshared failure alongside a gate returns exit 10
+with reason `red-while-gated` and a `ghx ci why` command. Use `--through-approval` to wait for settlement. GitHub provides no mapping from pending deployments to individual jobs.
 When a run waits on several environments, each environment lists the same considered waiting jobs for that run.
 
 Where the base branch has a merge queue (a ruleset's "Require merge queue"),

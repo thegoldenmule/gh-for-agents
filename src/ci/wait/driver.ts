@@ -548,6 +548,7 @@ export async function* runWait(
         flaky: flaky.length > 0,
         identical: identical(),
         workflowInvalid: invalidRunNext(rejected),
+        gatedRedRef: reason === 'red-while-gated' ? targetArg(r.target, r.repo, st.boundSha) : undefined,
       }),
     };
   };
@@ -1304,10 +1305,11 @@ export async function* runWait(
    * superseded stop this wait would have restarted.
    */
   const answers = (r: Run, t: NonNullable<WaitState['terminal']>): boolean => {
-    if (t.outcome === 'awaiting-approval' && o.throughApproval) return false;
+    if (o.throughApproval && (t.outcome === 'awaiting-approval' || t.summary.reason === 'red-while-gated'))
+      return false;
     if (!sameSelection(t.check)) return false;
     if (o.compareMain && t.compareMain !== true) return false;
-    if (t.until !== o.until && !(o.until === 'first-failure' && t.until === 'settled')) return false;
+    if (t.until !== o.until && !(o.until === 'first-failure' && t.until === 'settled' && t.settled)) return false;
     if (o.expectHead !== undefined && !t.summary.headSha?.toLowerCase().startsWith(o.expectHead.toLowerCase()))
       return false;
     // exactHead without --expect-head, in a checkout of the target repo: a follower has not read the PR, so
