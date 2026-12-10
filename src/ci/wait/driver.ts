@@ -867,6 +867,20 @@ export async function* runWait(
     }
   }
 
+  const diagnoserFor = (r: Run, st: WaitState) =>
+    createDiagnoser({
+      gh: ctx.gh,
+      artifacts: ctx.artifacts,
+      clock,
+      repo: r.repo,
+      headSha: st.boundSha,
+      defaultBranch: st.defaultBranch,
+      runs: r.runs,
+      config: r.ci,
+      compareMain: o.compareMain,
+      warn,
+    });
+
   async function* diagnoseNew(r: Run, st: WaitState, failures: readonly Check[]): AsyncGenerator<WaitEventOut> {
     if (!o.diagnose) return;
     for (const c of failures) {
@@ -880,18 +894,7 @@ export async function* runWait(
       // Out of foreground time: leave it undiagnosed (not partial), so the re-run diagnoses it in full.
       const left = Math.min(budget, diagnoseBy - clock.monotonic());
       if (left <= 0) return;
-      r.diagnoser ??= createDiagnoser({
-        gh: ctx.gh,
-        artifacts: ctx.artifacts,
-        clock,
-        repo: r.repo,
-        headSha: st.boundSha,
-        defaultBranch: st.defaultBranch,
-        runs: r.runs,
-        config: r.ci,
-        compareMain: o.compareMain,
-        warn,
-      });
+      r.diagnoser ??= diagnoserFor(r, st);
       const t0 = clock.monotonic();
       const job: FailingJob = await r.diagnoser.job(c, { budgetMs: left, signal: ctx.signal });
       const spent = clock.monotonic() - t0;
@@ -1171,13 +1174,18 @@ export async function* runWait(
     ) {
       // Followers can stop on this observation even when this poll also ends the leader's wait.
       const failing = checks.filter(isRed);
+      const uncompared = failing.filter((c) => {
+        if (!isDiagnosable(c)) return false;
+        const job = diagnosis(c);
+        return !job || job.sameOnMain.verdict === 'not-compared';
+      });
       st.liveApproval = {
         lease: r.lease.nonce,
         headRef: res.pull?.headRef ?? null,
         check: globs,
         includeRequired,
         ...(failing.length
-          ? { red: { outcome: redOutcome(failing, diagnosis), failureKeys: failing.map(failureKey) } }
+          ? { red: { outcome: redOutcome(failing, diagnosis), failureKeys: failing.map(failureKey), uncompared } }
           : {}),
         summary: summarise(r, 'pending', blockingReason(blocking), null),
       };
@@ -1338,6 +1346,35 @@ export async function* runWait(
     return t.outcome !== 'superseded' || r.policy === 'stop';
   };
 
+  /** A live approval is saved after diagnosis. A leader that skipped comparison or ran out of
+   * budget cannot finish it on the next poll. Give the missing jobs the follower’s own budget. */
+  async function liveRedVerdict(
+    r: Run,
+    st: WaitState,
+    { red, summary }: NonNullable<WaitState['liveApproval']>,
+  ): Promise<'red' | 'red-shared' | undefined> {
+    if (!red || !o.diagnose || !o.compareMain) return red?.outcome;
+    if (!red.uncompared) {
+      // Older observations have no checks to retry. Follow until a judged observation or takeover.
+      const unknown = summary.ci.failing.some((c) => {
+        const job = st.diagnoses[String(c.jobId)];
+        return c.jobId !== null && c.runId !== null && (!job || job.sameOnMain.verdict === 'not-compared');
+      });
+      return unknown ? undefined : red.outcome;
+    }
+    if (!red.uncompared.length) return red.outcome;
+    const { jobs, partial } = await diagnoserFor(r, st).diagnose(red.uncompared, {
+      budgetMs: Math.min(DIAGNOSIS_BUDGET_MS, Math.max(0, diagnoseBy - clock.monotonic())),
+      signal: ctx.signal,
+    });
+    for (const job of jobs) st.diagnoses[String(job.jobId)] = job;
+    const failing = summary.ci.failing;
+    const diagnoses = failing.flatMap((c) => st.diagnoses[String(c.jobId)] ?? []);
+    summary.diagnosis = { jobs: diagnoses.slice(0, DIAGNOSIS_MAX_JOBS).map(compactDiagnosis), partial };
+    summary.rerunCandidates = diagnoses.filter((job) => job.flake.candidate).map((job) => job.jobId);
+    return redOutcome(failing, (c) => st.diagnoses[String(c.jobId)]);
+  }
+
   /** Adopt the answer the leader saved since this wait began following, if it answers this question. */
   const adopt = async (r: Run, follower: NonNullable<Run['following']>): Promise<boolean> => {
     const key = targetKey(r.target);
@@ -1355,7 +1392,6 @@ export async function* runWait(
     ) {
       const expected = o.expectHead ?? (r.defaultLooked ? null : await localHeadDefault(r, liveApproval.headRef));
       if (!expected || boundSha.startsWith(expected.toLowerCase())) {
-        r.st = loaded.state;
         const { red, summary } = liveApproval;
         let outcome: Outcome = 'awaiting-approval';
         let reason = summary.reason;
@@ -1368,11 +1404,16 @@ export async function* runWait(
             reportedByLeader ||
             red.failureKeys.some((key) => !loaded.state.machine.reported.includes(key))
           ) {
-            outcome = 'red';
-            reason = firstFailure ? 'first-failure' : 'red-while-gated';
-            r.store.reportFailures(boundKey(r.target, sha), sha, red.failureKeys);
+            const verdict = await liveRedVerdict(r, loaded.state, liveApproval);
+            if (verdict === undefined) return false;
+            if (verdict === 'red') {
+              outcome = 'red';
+              reason = firstFailure ? 'first-failure' : 'red-while-gated';
+              r.store.reportFailures(boundKey(r.target, sha), sha, red.failureKeys);
+            }
           }
         }
+        r.st = loaded.state;
         r.summary = {
           ...summary,
           outcome,

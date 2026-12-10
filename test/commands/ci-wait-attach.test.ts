@@ -2,9 +2,11 @@
 // the one already polling instead of starting a second poller, and returns the same answer; it takes over
 // when the leader is gone (exited, dead pid, or past the `until` it promised).
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { type TestContext, test } from 'node:test';
+import { DIAGNOSIS_BUDGET_MS } from '../../src/ci/diagnose.ts';
+import { FOLLOW_POLL_MS } from '../../src/ci/wait/driver.ts';
 import { createShutdown } from '../../src/core/signals.ts';
 import { EXIT } from '../contract/exit-table.ts';
 import { FakeClock } from '../helpers/fake-clock.ts';
@@ -257,8 +259,32 @@ test('a follower can stop on a gate discovered on the through leader’s final p
   assert.ok(codes(other).includes('WAIT_ATTACHED'));
 });
 
+// Start both processes and let them reach their poll sleeps before introducing the failure.
+async function attach(t: TestContext, sim: GitHubSim, leaderArgs: string[], followerArgs: string[]) {
+  const shutdown = createShutdown();
+  const leader = startWait(sim, leaderArgs, { shutdown });
+  await t.waitFor(() => assert.equal(sim.clock.pendingTimers(), 1), { timeout: 10_000 });
+  const follower = startWait(sim, followerArgs, { artifacts: leader.artifacts });
+  await t.waitFor(() => assert.equal(sim.clock.pendingTimers(), 2), { timeout: 10_000 });
+  return { leader, follower, shutdown };
+}
+
+// Stop fake time at the gate read. Log I/O and main comparison can now take as many real turns
+// as they need. Resume the follower only after the leader has published the observation.
+async function publishedGate(t: TestContext, sim: GitHubSim, artifacts: string) {
+  await sim.clock.runUntil(() => sim.callsTo(/pending_deployments$/).length > 0, { stepMs: 1_000, maxMs: 3 * MIN });
+  return t.waitFor(
+    () => {
+      const state = JSON.parse(readFileSync(join(leaseDir(artifacts), `pr-7-${H}.json`), 'utf8'));
+      assert.ok(state.liveApproval || state.terminal);
+      return state;
+    },
+    { timeout: 10_000 },
+  );
+}
+
 for (const leaderThrough of [true, false]) {
-  test(`followers respect red and approval together when leader through-approval is ${leaderThrough}`, async () => {
+  test(`followers respect red and approval together when leader through-approval is ${leaderThrough}`, async (t) => {
     const { clock, sim, a, b } = world();
     sim.at(2 * MIN, (s) => ({
       ...s,
@@ -270,33 +296,45 @@ for (const leaderThrough of [true, false]) {
       },
       deployments: { 600: [reviewerDeployment] },
     }));
-    sim.at(5 * MIN, (s) => ({
-      ...s,
-      checks: {
-        [H]: [
-          { ...a, status: 'completed', conclusion: 'success', completedAt: 5 * MIN },
-          { ...b, status: 'completed', conclusion: 'failure', completedAt: 2 * MIN },
-        ],
-      },
-    }));
+    const clearGate = () =>
+      sim.at(clock.monotonic(), (s) => ({
+        ...s,
+        checks: {
+          [H]: [
+            { ...a, status: 'completed', conclusion: 'success', completedAt: clock.monotonic() },
+            { ...b, status: 'completed', conclusion: 'failure', completedAt: 2 * MIN },
+          ],
+        },
+      }));
     const args = ['o/r#7', '--until', 'settled', '--no-diagnose'];
     const through = [...args, '--through-approval'];
-    const leader = startWait(sim, leaderThrough ? through : args);
-    await clock.advance(10_000);
-    const follower = startWait(sim, leaderThrough ? args : through, { artifacts: leader.artifacts });
-    await clock.runUntil(() => leader.isDone() && follower.isDone(), { stepMs: 5_000, maxMs: 7 * MIN });
+    const { leader, follower } = await attach(t, sim, leaderThrough ? through : args, leaderThrough ? args : through);
+    await publishedGate(t, sim, leader.artifacts);
+    if (!leaderThrough) clearGate();
+    await clock.advance(FOLLOW_POLL_MS);
+    const r = await follower.p;
+    if (leaderThrough) {
+      clearGate();
+      await clock.advance(MIN);
+    }
     const first = await leader.p;
     assert.equal(first.exitCode, EXIT.CI_RED);
     assert.equal(first.json.results[0].reason, leaderThrough ? 'settled' : 'red-while-gated');
-    const r = await follower.p;
+    assert.ok(codes(r).includes('WAIT_ATTACHED'), r.stdout);
     assert.equal(r.exitCode, EXIT.CI_RED, r.stdout);
     assert.equal(r.json.results[0].reason, leaderThrough ? 'red-while-gated' : 'settled');
     if (leaderThrough) assert.deepEqual(r.json.results[0].next, ['ghx ci why o/r#7']);
   });
 }
 
-for (const shared of [false, true]) {
-  test(`a first-failure follower handles a ${shared ? 'shared' : 'new'} failure while the leader waits through approval`, async () => {
+for (const scenario of [
+  'new failure',
+  'shared failure',
+  'shared failure after a diagnosis timeout',
+  'shared failure with --no-compare-main on the leader',
+] as const) {
+  test(`a first-failure follower handles a ${scenario} while the leader waits through approval`, async (t) => {
+    const shared = scenario !== 'new failure';
     const { clock, sim, a, b } = world();
     const failed: SimJob = {
       ...b,
@@ -314,17 +352,44 @@ for (const shared of [false, true]) {
       checks: { [H]: [{ ...a, status: 'waiting' }, failed] },
       deployments: { 600: [reviewerDeployment] },
     }));
-    const shutdown = createShutdown();
-    const leader = startWait(sim, ['o/r#7', '--until', 'settled', '--through-approval'], { shutdown });
-    await clock.advance(10_000);
     const args = ['o/r#7', '--foreground'];
-    const follower = startWait(sim, args, { artifacts: leader.artifacts });
-    await clock.runUntil(follower.isDone, { stepMs: 5_000, maxMs: 12 * MIN });
+    const { leader, follower, shutdown } = await attach(
+      t,
+      sim,
+      [
+        'o/r#7',
+        '--until',
+        'settled',
+        '--through-approval',
+        ...(scenario.includes('--no-compare-main') ? ['--no-compare-main'] : []),
+      ],
+      args,
+    );
+    if (scenario === 'shared failure after a diagnosis timeout') {
+      let hang = true;
+      sim.override(
+        (argv) => argv.some((arg) => arg.endsWith('/actions/jobs/32')),
+        () => {
+          if (!hang) return undefined;
+          hang = false;
+          return { status: 200, exitCode: 0, stderr: '', stdout: '', hang: true };
+        },
+      );
+      await clock.runUntil(() => sim.callsTo(/actions\/jobs\/32$/).length > 0, { stepMs: 1000, maxMs: 3 * MIN });
+      await clock.advance(DIAGNOSIS_BUDGET_MS);
+    }
+    const saved = await publishedGate(t, sim, leader.artifacts);
+    assert.equal(saved.diagnosis.partial, scenario === 'shared failure after a diagnosis timeout');
+    if (scenario.includes('timeout') || scenario.includes('--no-compare-main')) {
+      assert.equal(saved.diagnoses['32'].sameOnMain.verdict, 'not-compared');
+    }
+    await clock.advance(FOLLOW_POLL_MS);
     const r = await follower.p;
     assert.equal(r.exitCode, shared ? EXIT.CI_AWAITING_APPROVAL : EXIT.CI_RED, r.stdout);
     const result = r.json.results[0];
     assert.equal(result.reason, shared ? 'deployment-approval' : 'first-failure');
     assert.equal(result.ci.failing[0].name, 'e2e');
+    assert.equal(result.diagnosis.jobs[0].sameOnMain, shared ? 'same-tests' : 'no-main-run');
     assert.deepEqual(result.next, [
       shared ? 'ghx ci wait o/r#7 --foreground --through-approval' : 'ghx ci wait o/r#7 --foreground',
     ]);
@@ -335,7 +400,6 @@ for (const shared of [false, true]) {
       assert.equal(again.exitCode, EXIT.CI_AWAITING_APPROVAL, again.stdout);
     }
     shutdown.trigger('SIGTERM');
-    await clock.runUntil(leader.isDone, { stepMs: 1_000, maxMs: MIN });
     assert.equal((await leader.p).exitCode, EXIT.SIGTERM);
   });
 }
