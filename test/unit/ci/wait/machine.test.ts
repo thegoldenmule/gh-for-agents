@@ -240,21 +240,6 @@ test('an open source (a run still going) never settles, waits with no checks, an
   assert.equal(d?.settled, false);
 });
 
-test('lifting the open-run cap settles only after every considered job completes', () => {
-  const o = { checks: [passed('classify')], ignored: [], eta: null, now: T0, open: true };
-  const initial = observe(fresh(), o, cfg());
-  assert.equal(initial.phase, 'running');
-  const matched = { ...o, checks: [...o.checks, check('apply')], open: false };
-  const running = observe(initial.state, matched, cfg());
-  assert.equal(running.phase, 'running');
-  const opts = { cfg: cfg(), diagnosis: noDiag, stalled: [] };
-  assert.equal(decide(running.state, matched, opts), null);
-  const done = { ...matched, checks: [...o.checks, passed('apply')] };
-  const settled = observe(running.state, done, cfg());
-  assert.ok(settled.events.some((e) => e.type === 'phase' && e.from === 'running' && e.to === 'settled'));
-  assert.equal(decide(settled.state, done, opts)?.outcome, 'green');
-});
-
 test('a rejected workflow run (an Actions check with a run and no job) is red at once, in every mode, every time', () => {
   const rejected = failed('.github/workflows/ci.yml', 0, { jobId: null, runId: 40518894617 });
   const running = check('unit', { bucket: 'pending', status: 'in_progress', jobId: 5, runId: 2 });

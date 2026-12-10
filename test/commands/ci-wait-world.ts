@@ -21,6 +21,7 @@ export const sha = (c: string): string => c.repeat(40);
 export interface SimJob {
   id: number;
   runId: number;
+  attempt?: number;
   name: string;
   workflow?: string;
   workflowId?: number;
@@ -256,7 +257,7 @@ export class GitHubSim {
     return {
       id: j.id,
       run_id: j.runId,
-      run_attempt: 1,
+      run_attempt: j.attempt ?? 1,
       name: j.name,
       status,
       conclusion: status === 'completed' ? (j.conclusion ?? 'success') : null,

@@ -171,6 +171,25 @@ test('run:<id> after ci rerun: the new attempt is waited on, and the stored red 
   assert.equal(second.json.results[0].outcome, 'green');
 });
 
+test('run:<id> --check unit --until settled waits for the rerun when latest jobs still list the old failure', async () => {
+  const sim = new GitHubSim(new FakeClock(), state([job(1, 'unit', { attempt: 1, conclusion: 'failure' })]));
+  const args = [`run:${RUN}`, '--check', 'unit', '--until', 'settled', '--foreground', '-R', 'o/r'];
+  const first = await wait(sim, args);
+  assert.equal(first.exitCode, EXIT.CI_RED, first.stdout);
+
+  const now = sim.clock.monotonic();
+  sim.at(now, (s) => ({ ...s, runs: { [RUN]: { status: 'queued', attempt: 2 } } }));
+  sim.at(now + 2 * MIN, (s) => ({
+    ...s,
+    runs: { [RUN]: { status: 'in_progress', attempt: 2 } },
+    checks: { [H]: [job(2, 'unit', { attempt: 2, completedAt: now + 2 * MIN })] },
+  }));
+  const rerun = await wait(sim, args, { artifacts: first.artifacts });
+  assert.equal(rerun.exitCode, EXIT.OK, rerun.stdout);
+  assert.equal(rerun.json.results[0].outcome, 'green');
+  assert.ok(rerun.json.results[0].elapsedSec >= 2 * 60);
+});
+
 // --- ci.ignore and an explicitly named run (#16) ---
 
 const ADVISORY = 'Advisory review';

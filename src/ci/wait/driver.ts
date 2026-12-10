@@ -1021,11 +1021,13 @@ export async function* runWait(
     Object.assign(r.runs, norm.runs);
     // A rejected workflow run counts whatever --check selects: the checks it would have run never come.
     const checks = norm.checks.filter((c) => consider(c) || isInvalidRunCheck(c));
-    // An unfinished run may register more jobs. Once every selector matches, only its matches count.
+    // The latest jobs listing can lag a rerun. Each selector must match a job from this attempt.
+    const run = res.run;
     const open =
-      res.run != null &&
-      res.run.status !== 'completed' &&
-      !(globs.length > 0 && globs.every((g) => checks.some((c) => matchesCheck(c.name, g))));
+      run != null &&
+      run.status !== 'completed' &&
+      (globs.length === 0 ||
+        globs.some((g) => !checks.some((c) => c.attempt === run.attempt && matchesCheck(c.name, g))));
     if (r.target.kind === 'run') r.ignoredByConfig = checks.some((c) => ignoreRuleFor(c, r.ci.ignore) !== undefined);
     const ignored = norm.ignored;
     const now = clock.now();
