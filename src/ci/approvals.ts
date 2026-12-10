@@ -179,11 +179,8 @@ export async function readSummaryApprovals(
         if (!result.ok) {
           o.warn({ code: 'APPROVAL_DETAILS_UNAVAILABLE', message: `Run ${runId}: ${result.reason}` });
         }
-        deployments[runId] = {
-          fetchedAt,
-          rows: result.ok ? result.rows : null,
-          emptyReads: !result.ok && result.unavailable ? 1 : 0,
-        };
+        // One read, no retry: any failure is reported as an unknown gate, so a waiting run never drops out.
+        deployments[runId] = { fetchedAt, rows: result.ok ? result.rows : null, emptyReads: result.ok ? 0 : 1 };
       } catch (e) {
         o.signal.throwIfAborted();
         if (!budget.signal.aborted) rethrowControlFlow(e);
@@ -194,6 +191,8 @@ export async function readSummaryApprovals(
         if (budget.signal.aborted) break;
       }
     }
+    // Runs not read (a failed read, or the budget ran out) are still waiting: report them as unknown gates.
+    for (const runId of groups.keys()) deployments[runId] ??= { fetchedAt, rows: null, emptyReads: 1 };
     return toApprovals({ repo: o.repo, now: o.clock.now(), groups, deployments }).slice(0, 5);
   } finally {
     budget.cancel();

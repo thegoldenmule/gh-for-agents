@@ -426,7 +426,7 @@ const PrStatusOutput = z.object({ ref: PrRef, url: z.string(), number: z.number(
 
   Bot inline items keep their path and line (§8c3).
 - **Merge fields.** `merge.*` uses the same policy engine as `pr merge` (§8), so `ready` answers §8a.
-- **Deployment approvals.** When a considered head check is waiting, `pr status` reads pending deployments once per distinct waiting run, up to five runs per PR, within that PR's deadline share. A failed read adds an `APPROVAL_DETAILS_UNAVAILABLE` warning to the PR. When there are entries, `ci.pendingApprovals` contains up to five `PendingApproval` objects (§11.9). Each includes the environment, run URL, waiting jobs, gate and reviewer details. `waitingSince` approximates the start of the wait from a job timestamp or the time ghx first saw it. `--brief` keeps `environment`, `url`, `currentUserCanApprove`, `waitingSince` and `waitingSec` for each entry.
+- **Deployment approvals.** When a considered head check is waiting, `pr status` reads pending deployments once per distinct waiting run, up to five runs per PR, within that PR's deadline share: the pass is capped at 10 s or half the time left, whichever is less, and each read is made once (no retry). A failed or skipped read adds an `APPROVAL_DETAILS_UNAVAILABLE` warning to the PR and still reports the run, as an entry with `environment: null`, `gate: "unknown"` and `reviewers: null`, so a waiting run never drops out of `ci.pendingApprovals`. The entries are full `PendingApproval` objects (up to about 1.5 KB each), which can push a many-PR `{results}` document toward the spill threshold sooner. When there are entries, `ci.pendingApprovals` contains up to five `PendingApproval` objects (§11.9). Each includes the environment, run URL, waiting jobs, gate and reviewer details. `waitingSince` approximates the start of the wait from a job timestamp or the time ghx first saw it. `--brief` keeps `environment`, `url`, `currentUserCanApprove`, `waitingSince` and `waitingSec` for each entry.
 - **Truncation.**
   - Per-item caps: description 1,000, comment 500, finding 600, summary 400.
   - If the document is still over 16 KB, ghx drops resolved-finding bodies, then the oldest comment bodies, counts them in `omitted`, and adds a hint pointing to `pr feedback`.
@@ -465,6 +465,7 @@ All calls use the read-mode client, `gh graphql` and `gh api` GET only.
 6. **Expected set and ETA** (§11.3, §11.6), from cache.
 7. **Shared-with-main** for failing Actions checks, unless `--no-compare-main`. At most 5 jobs: `actions/jobs/{id}` and logs **[G-LOGS]**, plus the main run, jobs and logs.
 8. **`release-includes`:** `releases/latest` plus `compare`.
+9. **Deployment approvals**, only when a considered head check is `waiting`: `actions/runs/{id}/pending_deployments` once per distinct waiting run, at most 5 runs (§4.1).
 
 A green PR costs 2 GraphQL calls. A red one costs about 3 REST calls per failing job (versus 5–8 calls in §8b).
 

@@ -177,6 +177,21 @@ test('ci why on a PR reads at most five waiting runs once and warns about a fail
   assert.ok(r.json.next.includes('ghx ci wait o/run#1 --through-approval'));
 });
 
+test('a waiting job whose deployment read fails (5xx) still shows as an unknown gate', async () => {
+  const w = world([{ id: 3, runId: RUN, name: 'deploy', status: 'waiting', conclusion: null }]);
+  const fake = install(new FakeGh(), w);
+  fake.on((a) => a.some((x) => x.endsWith('/pending_deployments')), serverError());
+  const r = await why(w, [`run:${RUN}`, '-R', 'o/run'], { ...noPr, fake });
+  assert.equal(r.exitCode, EXIT.OK, r.stdout);
+  const [approval] = r.json.ci.pendingApprovals;
+  assert.equal(approval.gate, 'unknown');
+  assert.equal(approval.environment, null);
+  assert.equal(approval.reviewers, null);
+  assert.deepEqual(approval.jobs, ['deploy']);
+  assert.ok(r.json.warnings.some((x: { code: string }) => x.code === 'APPROVAL_DETAILS_UNAVAILABLE'));
+  assert.ok(r.json.next.includes(`ghx ci wait run:${RUN} -R o/run --through-approval`));
+});
+
 test('a bare branch name is USAGE_BAD_SELECTOR whose hint names branch:<name>', async () => {
   const r = await why(world(red), ['main', '-R', 'o/run'], noPr);
   assert.equal(r.exitCode, EXIT.USAGE);
