@@ -594,7 +594,7 @@ export function createPoller(o: PollerOptions): Poller {
       counter,
     );
     const suiteIds = [...new Set(runs.flatMap((r) => (r.check_suite ? [r.check_suite.id] : [])))];
-    const workflowRuns = await conditional(
+    const { workflow_runs: workflowRuns } = await conditional(
       { path: 'repos/{owner}/{repo}/actions/runs', repo, fields: { head_sha: target, per_page: 100 } },
       RunsRest,
       counter,
@@ -606,7 +606,7 @@ export function createPoller(o: PollerOptions): Poller {
         .map((r) => checkRunNode(r, st.suites, required)),
       ...status.statuses.map((s) => statusNode(s, required)),
       // Only a complete check-run listing proves a suite has none.
-      ...(runs.length < first.total_count ? [] : rejectedRuns(workflowRuns.workflow_runs, new Set(suiteIds))),
+      ...(runs.length < first.total_count ? [] : rejectedRuns(workflowRuns, new Set(suiteIds))),
     ];
     return {
       pull,
@@ -614,7 +614,7 @@ export function createPoller(o: PollerOptions): Poller {
       sha: target,
       // A listed waiting check goes through the normal rollup, ignore and --check filters.
       // Only use the run-level fallback when no such job is visible for its suite.
-      waitingRuns: workflowRuns.workflow_runs
+      waitingRuns: workflowRuns
         .filter((r) => {
           if (r.status !== 'waiting' || (r.check_suite_id != null && outside(r.check_suite_id))) return false;
           const ignore = o.ignore ?? [];

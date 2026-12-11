@@ -46,8 +46,10 @@ export interface MachineConfig {
 export interface MachineState {
   target: string;
   boundSha: string;
-  /** Epoch ms the binding started; the registering grace counts from here. */
+  /** Epoch ms the binding started. */
   boundAt: number;
+  /** First observation in the current stretch of empty checks. Absent in older saved states. */
+  emptySince?: number | null;
   /** null before the first observation. */
   phase: CiPhase | null;
   /** Last observed bucket per check key. */
@@ -75,9 +77,8 @@ export interface Observation {
   /** Epoch ms. */
   now: number;
   /**
-   * The source says more CI is coming although every listed check may be done: a run target whose run
-   * is not completed and may still register jobs needed by this wait. Never settled
-   * while open, and an open source with no checks yet is waiting, not no-checks.
+   * The source may still register jobs needed by this wait: a run target whose run is not completed,
+   * or a deployment approval (a waiting run, a wait timer, or --through-approval) that holds settlement.
    */
   open?: boolean;
 }
@@ -118,6 +119,7 @@ export function initialState(o: {
     target: o.target,
     boundSha: o.boundSha,
     boundAt: o.boundAt,
+    emptySince: null,
     phase: null,
     buckets: {},
     expected: [...o.expected],
@@ -227,6 +229,8 @@ export function observe(prev: MachineState, obs: Observation, cfg: MachineConfig
   return {
     state: {
       ...prev,
+      // The grace runs only while nothing holds the set open: an approval or open run that ends starts it fresh.
+      emptySince: checks.length === 0 && !obs.open ? (prev.emptySince ?? now) : null,
       phase,
       buckets,
       agedOut,
@@ -332,7 +336,7 @@ export function decide(
   }
   if (checks.length === 0) {
     if (obs.open) return null;
-    return now - state.boundAt >= o.cfg.graceMs
+    return now - (state.emptySince ?? state.boundAt) >= o.cfg.graceMs
       ? { outcome: 'no-checks', reason: 'grace', settled: false, ...none }
       : null;
   }
