@@ -69,6 +69,22 @@ test('a resumed binding gets a full grace period each time its checks disappear'
   assert.equal(tick(before.state, [], 1020).decision?.outcome, 'no-checks');
 });
 
+test('an empty set held open (a deployment approval) starts its grace only when the hold ends', () => {
+  const c = cfg();
+  const at = (prev: MachineState, sec: number, open: boolean) => {
+    const now = T0 + sec * SEC;
+    const o = observe(prev, { checks: [], ignored: [], eta: null, now, open }, c);
+    const d = decide(o.state, { checks: [], ignored: [], now, open }, { cfg: c, diagnosis: noDiag, stalled: [] });
+    return { state: o.state, decision: d };
+  };
+  const held = at(at(fresh(), 0, true).state, 600, true);
+  assert.equal(held.decision, null);
+  const released = at(held.state, 601, false);
+  assert.equal(released.decision, null);
+  assert.equal(at(released.state, 720, false).decision, null);
+  assert.equal(at(released.state, 721, false).decision?.outcome, 'no-checks');
+});
+
 test('checks registering inside the grace never end no-checks', () => {
   const s = tick(fresh(), [], 45).state;
   const r = tick(s, [check('test')], 130);

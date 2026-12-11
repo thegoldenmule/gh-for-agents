@@ -157,6 +157,36 @@ test('a resumed wait gives a failed-jobs rerun time to register its new checks',
   );
 });
 
+test('after a no-checks answer, a re-run (ci retrigger, same SHA) gives the new checks a full grace', async (t) => {
+  const { clock, sim, a } = world();
+  set(sim, 0, []);
+  t.mock.method(clock, 'sleep', (ms: number) => clock.advance(ms));
+  const run1 = startWait(sim, ['o/r#7']);
+  const first = await run1.p;
+  assert.equal(first.exitCode, EXIT.NO_CHECKS, first.stdout);
+
+  await clock.advance(5 * MIN);
+  const retriggerAt = clock.monotonic();
+  const queued: SimJob = {
+    id: 51,
+    runId: a.runId,
+    name: a.name,
+    status: 'queued',
+    createdAt: retriggerAt + 5_000,
+  };
+  set(sim, retriggerAt + 5_000, [queued]);
+  set(sim, retriggerAt + MIN, [
+    { ...queued, status: 'completed', conclusion: 'success', completedAt: retriggerAt + MIN },
+  ]);
+  const second = await startWait(sim, ['o/r#7'], { artifacts: run1.artifacts }).p;
+  assert.equal(second.exitCode, EXIT.OK, second.stdout);
+  assert.equal(second.json.resumed, true);
+  assert.ok(
+    sim.callsTo(/\/check-runs$/).some((c) => c.at === retriggerAt),
+    'observed the empty check set',
+  );
+});
+
 test('a run interrupted after `ci rerun` drops the stored red: the next all-304 run waits instead of replaying it', async () => {
   const { clock, sim, a, b } = world();
   const passB = { ...b, status: 'completed' as const, conclusion: 'success', completedAt: 0 };

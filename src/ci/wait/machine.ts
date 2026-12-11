@@ -77,8 +77,8 @@ export interface Observation {
   /** Epoch ms. */
   now: number;
   /**
-   * The source may still register jobs needed by this wait. For a PR or branch, a pending workflow
-   * run keeps an empty check set open. Run targets and deployment approvals can also hold settlement.
+   * The source may still register jobs needed by this wait: a run target whose run is not completed,
+   * or a deployment approval (a waiting run, a wait timer, or --through-approval) that holds settlement.
    */
   open?: boolean;
 }
@@ -229,7 +229,8 @@ export function observe(prev: MachineState, obs: Observation, cfg: MachineConfig
   return {
     state: {
       ...prev,
-      emptySince: checks.length === 0 ? (prev.emptySince ?? now) : null,
+      // The grace runs only while nothing holds the set open: an approval or open run that ends starts it fresh.
+      emptySince: checks.length === 0 && !obs.open ? (prev.emptySince ?? now) : null,
       phase,
       buckets,
       agedOut,

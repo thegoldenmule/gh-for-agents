@@ -74,6 +74,7 @@ import {
   initialState,
   type MachineConfig,
   type MachineEvent,
+  type MachineState,
   markReported,
   observe,
   openPhase,
@@ -625,6 +626,9 @@ export async function* runWait(
     // An unpinned branch target's state lives under its pinned key, the target its `next` names.
     r.key = boundKey(r.target, sha);
     const loaded = r.store.load(r.key, sha);
+    // After a no-checks answer the next step is `ci retrigger` on the same SHA: give its checks a full grace.
+    const afterNoChecks = (m: MachineState): MachineState =>
+      loaded.kind === 'hit' && loaded.state.terminal?.outcome === 'no-checks' ? { ...m, emptySince: null } : m;
     const first = !r.bound;
     r.bound = true;
     if (loaded.kind === 'hit') {
@@ -644,10 +648,10 @@ export async function* runWait(
           ...loaded.state,
           configFingerprint: r.configFingerprint,
           terminal: null,
-          machine: { ...loaded.state.machine, expected, othersSettledAt: null },
+          machine: { ...afterNoChecks(loaded.state.machine), expected, othersSettledAt: null },
         };
       }
-      return loaded.state;
+      return { ...loaded.state, machine: afterNoChecks(loaded.state.machine) };
     }
     if (loaded.kind === 'discarded') {
       warn({
