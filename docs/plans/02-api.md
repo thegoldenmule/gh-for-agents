@@ -976,7 +976,7 @@ Why not Monitor:
 | `red` | 10 | A considered check failed and isn't shared with main. A run GitHub rejected before any job ran (§1.5) ends the wait at once in every mode, whatever `--check` selects, with `reason: "workflow-invalid"` and `next` saying to fix each file (its run page has the error); re-running the identical command returns it again |
 | `red-shared` | 11 | Every failure is shared with main (§1.5) |
 | `superseded` / `closed` | 12 | The head moved (with `--on-head-change stop`), or the PR closed or merged |
-| `no-checks` | 13 | The check set has stayed empty for the registration grace (default 120 s), and there is no pending workflow run on the target (§11.3). On a PR GitHub reports as conflicting, `reason` is `merge-conflict`: GitHub runs no `pull_request` workflow on a conflicting PR, so a `MERGE_CONFLICT` warning says to merge or rebase the base and push, and `next` names that merge instead of `ci retrigger` |
+| `no-checks` | 13 | The set of considered checks has stayed empty for the registration grace (default 120 s, §11.3). On a PR GitHub reports as conflicting, `reason` is `merge-conflict`: GitHub runs no `pull_request` workflow on a conflicting PR, so a `MERGE_CONFLICT` warning says to merge or rebase the base and push, and `next` names that merge instead of `ci retrigger` |
 | `stalled` | 14 | See the stall rules below |
 | `pending` | 15 | Self-return in an unattended session (below). Re-run the identical command |
 | `awaiting-approval` | 16 | A considered deployment needs reviewers (`deployment-approval`) or a confirmed pending deployment has an unknown protection rule (`deployment-protection`). A timer alone keeps waiting |
@@ -994,7 +994,7 @@ The single `--through-approval` flag applies to both the PR head and the merge q
 
 **Stall rules.** A waiting job is never stalled. Stall detection is an early exit. It is not the safety net. GitHub cancels jobs at `timeout-minutes` (default 360) and queued jobs after 24 h, and `cancelled` counts as red, so ghx never waits forever. A check is stalled when any of these holds (the third rule, for required or config checks that never register, is in §11.3):
 - **Running too long:** it has run longer than `max(3 × p90, p90 + 15 min)` of its baseline. On a first run with no baseline, ghx uses the job's `timeout-minutes` from the workflow file, or 360 min.
-- **Stuck in the queue:** it has been queued longer than `ci.stall.queuedMinutes` (default 30) while no other job in its run has started, excluding siblings that finished before the queued job was created. A failed-jobs rerun can carry completed siblings forward with their original completion times. This signals a runner shortage or an outage, as when one session polled githubstatus.com during an Actions outage (§5.2).
+- **Stuck in the queue:** it has been queued longer than `ci.stall.queuedMinutes` (default 30) while no other job in its run has started, excluding siblings that finished before the queued job was created. A failed-jobs rerun can carry completed siblings forward with their original completion times. In a `needs:` chain, GitHub creates the dependent job after its dependencies finish. If it then waits for a runner past the queue threshold with no other activity in the run, the wait exits 14. This signals a runner shortage or an outage, as when one session polled githubstatus.com during an Actions outage (§5.2).
 
 A stall ends the wait with the diagnosis so far, the stalled checks, and `next` suggestions (`ci rerun`, or re-wait).
 
@@ -1045,7 +1045,7 @@ A stall ends the wait with the diagnosis so far, the stalled checks, and `next` 
 | baseline | Check names, in priority order: (1) the PR's previous head SHA (for branch targets, the previous commit); (2) the last PR merged into the base; (3) the base head (`confidence:"low"`). Cached | Ages to `absent` after `--expect-grace` (90 s) once everything else settles, emitting `expected-absent`. Covers path-filtered and main-only jobs |
 
 Phases:
-- **`registering`** begins when the wait first observes an empty set of considered checks. The grace period (default 120 s) starts then and survives a resume. Observing a check clears the timer, so a rerun on the same SHA gets a full grace period if the checks disappear again. Once the grace expires, the outcome is `no-checks` (exit 13) unless the run is still open or the head’s workflow run listing shows a run that is queued, in progress, requested, waiting or pending. A run GitHub rejected before any job ran is a reported (red) check, so it is never `no-checks` (§11.1).
+- **`registering`** begins when the wait first observes an empty set of considered checks. The grace period (default 120 s) starts then and survives a resume. Observing a check clears the timer, so a rerun on the same SHA gets a full grace period if the checks disappear again. Once the grace expires, the outcome is `no-checks` (exit 13) unless the wait targets a specific run that is still open. A run GitHub rejected before any job ran is a reported (red) check, so it is never `no-checks` (§11.1).
 - **`partial`:** some checks reported, but required or config checks are missing or baseline checks are still within their grace. Never green. This catches `workflow_run` chains and late registration.
 - **`running`:** all expected checks registered, some pending.
 - **`settled`:** done.

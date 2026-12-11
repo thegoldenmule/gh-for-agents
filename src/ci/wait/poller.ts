@@ -80,7 +80,6 @@ const RunRest = z.object({
   check_suite_id: z.number().int().nullish(),
 });
 const RunsRest = z.object({ total_count: z.number().int(), workflow_runs: z.array(RunRest) });
-const PENDING_RUN_STATUSES = new Set(['queued', 'in_progress', 'requested', 'waiting', 'pending']);
 
 const RunJobRest = z.object({
   created_at: z.string().nullish(),
@@ -271,8 +270,6 @@ export interface TickResult {
   nodes: RollupContext[];
   /** Run-level signal when the waiting job has not appeared in check-runs yet. */
   waitingRuns?: number[];
-  /** A workflow run on this commit is pending, even if its checks have yet to appear. */
-  runsPending?: boolean;
   source: 'rest' | 'graphql';
   /** Every REST read was a 304. */
   notModified: boolean;
@@ -615,7 +612,6 @@ export function createPoller(o: PollerOptions): Poller {
       pull,
       headSha,
       sha: target,
-      runsPending: workflowRuns.some((r) => r.status !== null && PENDING_RUN_STATUSES.has(r.status)),
       // A listed waiting check goes through the normal rollup, ignore and --check filters.
       // Only use the run-level fallback when no such job is visible for its suite.
       waitingRuns: workflowRuns

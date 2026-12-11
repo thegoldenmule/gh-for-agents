@@ -327,19 +327,13 @@ for (const completedAt of [3 * MIN, 23 * MIN]) {
   });
 }
 
-test('a pending head run holds an empty selection past grace until a selected check appears', async () => {
-  const other = running(51, 'other');
-  const { sim, clock } = world([other]);
-  const args = ['o/r#7', '--check', 'unit', '--foreground'];
-  const first = await wait(sim, args);
-  assert.equal(first.exitCode, EXIT.CI_PENDING_RESUME, first.stdout);
-  assert.ok(first.json.results[0].elapsedSec > 120);
-  sim.at(clock.monotonic(), (s) => ({
-    ...s,
-    checks: { [H]: [other, done(running(52, 'unit'), clock.monotonic())] },
-  }));
-  const second = await wait(sim, args, { artifacts: first.artifacts });
-  assert.equal(second.exitCode, EXIT.OK, second.stdout);
+test('an unmatched --check returns no-checks after grace while another workflow is running', async () => {
+  const { sim } = world([running(51, 'other')]);
+  const r = await wait(sim, ['o/r#7', '--check', 'unit', '--foreground'], { stepMs: 1_000 });
+  assert.equal(r.exitCode, EXIT.NO_CHECKS, r.stdout);
+  assert.equal(r.json.outcome, 'no-checks');
+  const { elapsedSec } = r.json.results[0];
+  assert.ok(elapsedSec >= 120 && elapsedSec < 135, `elapsed ${elapsedSec}s`);
 });
 
 test('stall: a required check that never registers ends stalled (missing) 10 min after the rest settled', async () => {

@@ -128,28 +128,33 @@ test('a resumed wait gives a failed-jobs rerun time to register its new checks',
   await clock.advance(15 * MIN);
   const rerunAt = clock.monotonic();
   set(sim, rerunAt, []);
-  const second = startWait(sim, ['o/r#7'], { artifacts: first.artifacts });
-  // Hold fake time still until the resumed wait has observed the empty check list.
-  await t.waitFor(() => assert.ok(second.isDone() || clock.pendingTimers() === 1), { timeout: 10_000 });
-  assert.equal(second.isDone(), false);
+  const queuedAt = rerunAt + 5_000;
   const queued: SimJob = {
     id: 41,
     runId: a.runId,
     name: a.name,
     attempt: 2,
     status: 'queued',
-    createdAt: rerunAt + 5_000,
+    createdAt: queuedAt,
   };
-  set(sim, rerunAt + 5_000, [queued]);
-  await clock.advance(12_000);
-  await t.waitFor(() => assert.equal(clock.pendingTimers(), 1), { timeout: 10_000 });
-  set(sim, clock.monotonic(), [
-    { ...queued, status: 'completed', conclusion: 'success', completedAt: clock.monotonic() },
-  ]);
-  await clock.advance(MIN);
-  const result = await second.p;
+  set(sim, queuedAt, [queued]);
+  const completedAt = rerunAt + MIN;
+  set(sim, completedAt, [{ ...queued, status: 'completed', conclusion: 'success', completedAt }]);
+
+  // The resumed wait drives fake time itself when it sleeps between polls.
+  t.mock.method(clock, 'sleep', (ms: number) => clock.advance(ms));
+  const result = await startWait(sim, ['o/r#7'], { artifacts: first.artifacts }).p;
   assert.equal(result.exitCode, EXIT.OK, result.stdout);
   assert.equal(result.json.resumed, true);
+  const reads = sim.callsTo(/\/check-runs$/);
+  assert.ok(
+    reads.some((c) => c.at === rerunAt),
+    'observed the empty check set',
+  );
+  assert.ok(
+    reads.some((c) => c.at >= queuedAt && c.at < completedAt),
+    'observed the queued attempt',
+  );
 });
 
 test('a run interrupted after `ci rerun` drops the stored red: the next all-304 run waits instead of replaying it', async () => {

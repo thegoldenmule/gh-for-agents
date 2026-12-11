@@ -318,6 +318,16 @@ test('a queued check with no startedAt is measured from when the wait first saw 
   );
 });
 
+test('a sibling that finished before firstSeen still counts when the queued check has no start time', async () => {
+  const queued = check('build', { status: 'queued', startedAt: null });
+  const sibling = passed('lint', 5);
+  const snapshot = await input(41 * MIN, {
+    checks: [queued, sibling],
+    firstSeen: { [checkKey(queued)]: T0 + 10 * MIN },
+  });
+  assert.deepEqual(detectStalls(snapshot), []);
+});
+
 test('a waiting job never stalls, even when the jobs endpoint lists a runner', async () => {
   const checks = [check('deploy', { status: 'waiting', jobId: 1 })];
   const jobs = [job(1, 'deploy', { status: 'waiting', runner_id: 42 })];

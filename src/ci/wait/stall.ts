@@ -105,13 +105,14 @@ function activity(c: Check, i: StallInput): Activity {
     }
     return null;
   }
-  const since = Number.isFinite(ms(c.startedAt)) ? ms(c.startedAt) : (i.firstSeen?.[checkKey(c)] ?? Number.NaN);
+  const startedAt = ms(c.startedAt);
+  const since = Number.isFinite(startedAt) ? startedAt : (i.firstSeen?.[checkKey(c)] ?? Number.NaN);
   if (c.status === 'in_progress') return { kind: 'running', since, runIdle: false };
   if (c.status === 'queued') {
     const siblings = c.runId === null ? [] : i.checks.filter((s) => s !== c && s.runId === c.runId);
-    // The rollup has no created_at; a queued check run's startedAt is its creation time (spike §3.5:
-    // started_at == created_at while queued), so this measures from created_at as the jobs rule does.
-    const runIdle = !siblings.some((s) => !completedBefore(s.completedAt, since) && checkStarted(s));
+    // A queued check's startedAt records creation (spike §3.5). firstSeen may be later, so it
+    // measures queue age but cannot establish that a sibling finished before creation.
+    const runIdle = !siblings.some((s) => !completedBefore(s.completedAt, startedAt) && checkStarted(s));
     return { kind: 'queued', since, runIdle };
   }
   return null;
