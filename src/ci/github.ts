@@ -117,6 +117,44 @@ export async function listWorkflowRuns(o: {
   return r.data.workflow_runs;
 }
 
+/** Pages of 100 jobs read per run: 300 jobs. */
+export const RUN_JOBS_MAX_PAGES = 3;
+
+/**
+ * The jobs of a run (latest attempt), or of one attempt with `attempt`, bounded to RUN_JOBS_MAX_PAGES pages;
+ * `truncated` when more jobs remain past the bound. `filter: 'latest'` asks for the latest attempt explicitly.
+ */
+export async function listRunJobsBounded(
+  o: {
+    gh: Gh;
+    repo: RepoRef;
+    runId: number;
+    attempt?: number;
+    filter?: 'latest';
+  },
+  call: ApiCallOptions = {},
+): Promise<{ jobs: ActionsJob[]; truncated: boolean }> {
+  const path =
+    o.attempt === undefined
+      ? `repos/{owner}/{repo}/actions/runs/${o.runId}/jobs`
+      : `repos/{owner}/{repo}/actions/runs/${o.runId}/attempts/${o.attempt}/jobs`;
+  const r = await o.gh.api(
+    {
+      path,
+      repo: o.repo,
+      ...(o.filter ? { fields: { filter: o.filter } } : {}),
+      paginate: { maxPages: RUN_JOBS_MAX_PAGES, itemsKey: 'jobs' },
+    },
+    JobsPage,
+    {
+      ...call,
+      notFound: 'RUN_NOT_FOUND',
+    },
+  );
+  if (r.notModified) throw new Error('unreachable: unconditional request returned 304');
+  return { jobs: r.data.jobs, truncated: r.truncated };
+}
+
 /** The jobs of a run (latest attempt), or of one attempt with `attempt`. Bounded to 3 pages. */
 export async function listRunJobs(
   o: {
@@ -128,25 +166,7 @@ export async function listRunJobs(
   },
   call: ApiCallOptions = {},
 ): Promise<ActionsJob[]> {
-  const path =
-    o.attempt === undefined
-      ? `repos/{owner}/{repo}/actions/runs/${o.runId}/jobs`
-      : `repos/{owner}/{repo}/actions/runs/${o.runId}/attempts/${o.attempt}/jobs`;
-  const r = await o.gh.api(
-    {
-      path,
-      repo: o.repo,
-      ...(o.filter ? { fields: { filter: o.filter } } : {}),
-      paginate: { maxPages: 3, itemsKey: 'jobs' },
-    },
-    JobsPage,
-    {
-      ...call,
-      notFound: 'RUN_NOT_FOUND',
-    },
-  );
-  if (r.notModified) throw new Error('unreachable: unconditional request returned 304');
-  return r.data.jobs;
+  return (await listRunJobsBounded(o, call)).jobs;
 }
 
 /**
