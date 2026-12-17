@@ -6,7 +6,6 @@ import { z } from 'zod';
 import type { Warning } from '../../core/command.ts';
 import { type IssueDetail, mapZodIssues } from '../../core/errors.ts';
 import { suggest } from '../../core/suggest.ts';
-import type { TestingItem } from '../../schemas/pr.ts';
 import { resolveComponent } from './components.ts';
 import { type CreateRulesConfig, type PartialRulesInput, splitChain, stripFooter } from './rules.ts';
 import { MAX_COMPONENTS, MAX_TESTING_ITEMS } from './schema.ts';
@@ -323,6 +322,15 @@ export interface Structured {
   issues: IssueDetail[];
 }
 
+/** Find an array's element schema through field wrappers, including the optional fields of a PR edit patch. */
+function arrayElement(s: z.ZodType): z.ZodType | undefined {
+  let cur = s;
+  while (cur instanceof z.ZodOptional || cur instanceof z.ZodNullable || cur instanceof z.ZodDefault) {
+    cur = cur.unwrap() as z.ZodType;
+  }
+  return cur instanceof z.ZodArray ? (cur.element as z.ZodType) : undefined;
+}
+
 /**
  * Every field of `value` parsed on its own against `schema`; `required` fields that are absent are
  * issues. Testing items are parsed one by one, so a bad item does not hide the rules on the good ones.
@@ -360,8 +368,9 @@ export function structureIssues(
       ...mapZodIssues(r.error, { schema: one, input: { [k]: v }, suggest: (w, c) => suggest(w, c) }).map(improve),
     );
     if (k === 'testing' && Array.isArray(v)) {
-      const item = (shape.testing as z.ZodArray<z.ZodType<TestingItem>>).element;
-      const good: TestingItem[] = [];
+      const item = arrayElement(s);
+      if (item === undefined) continue;
+      const good: unknown[] = [];
       testingAt = [];
       v.forEach((x, i) => {
         const p = item.safeParse(x);

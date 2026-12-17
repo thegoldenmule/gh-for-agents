@@ -17,6 +17,7 @@ import {
   endpoint,
   GitHubSim,
   type ProcResultLike,
+  reviewerDeployment,
   type SimJob,
   sha,
   startWait,
@@ -234,7 +235,7 @@ test('#12: --expect-head that never becomes the head (only in the commits list) 
 test('#12: the pushed local HEAD that never becomes the head is EXPECT_HEAD_NOT_SEEN after the default bound, exit 12; no PUT', async () => {
   const w = world();
   const { clock, sim } = w;
-  const run = startLand(w, ['o/r#7'], { git: pushedCheckout() });
+  const run = startLand(w, ['7', '-R', 'o/r', '--dry-run'], { git: pushedCheckout() });
   await clock.advance(EXPECT_HEAD_DEFAULT_WAIT_MS - 20_000);
   assert.equal(run.isDone(), false);
   await drive(sim, run.isDone, { stepMs: 5_000, maxMs: 5 * MIN });
@@ -254,7 +255,7 @@ test('#12: the pushed local HEAD that never becomes the head is EXPECT_HEAD_NOT_
     warning?.message ?? '',
     new RegExp(`To land ${PREV.slice(0, 7)}, pass --expect-head ${PREV.slice(0, 7)}`),
   );
-  assert.deepEqual(s.next, ['ghx pr status o/r#7', `ghx pr land o/r#7 --expect-head ${PREV.slice(0, 7)}`]);
+  assert.deepEqual(s.next, ['ghx pr status o/r#7', `ghx pr land 7 --expect-head ${PREV.slice(0, 7)} -R o/r --dry-run`]);
   assert.ok(clock.monotonic() < EXPECT_HEAD_WAIT_MS, 'the default keeps its own, shorter bound');
   assert.equal(sim.callsTo('repos/o/r/pulls/7/commits').length, 0, 'the commits list is not consulted');
   assert.equal(puts(sim), 0);
@@ -308,4 +309,28 @@ test('#12: a land outside a checkout of the repo (no default to look for) adopts
     'adopted: it never polled the checks itself',
   );
   assert.equal(puts(sim), 1);
+});
+
+test('a land follower reports a live deployment gate for its pushed head', async () => {
+  const w = world({ flipAt: 0 });
+  w.sim.at(0, (s) => ({
+    ...s,
+    checks: { [PUSHED]: [{ id: 22, runId: 601, name: 'deploy', status: 'waiting' }] },
+    deployments: { 601: [reviewerDeployment] },
+  }));
+  const leader = startWait(w.sim, ['o/r#7', '--through-approval']);
+  await w.clock.advance(5_000);
+  const follower = startLand(w, ['7', '-R', 'o/r', '--dry-run'], {
+    artifacts: leader.artifacts,
+    git: pushedCheckout(),
+  });
+  await drive(w.sim, follower.isDone, { stepMs: 5_000, maxMs: 5 * MIN });
+  const r = await follower.p;
+  assert.equal(r.exitCode, EXIT.CI_AWAITING_APPROVAL, r.stdout);
+  assert.equal(r.json.wait.approvals[0].environment, 'production');
+  assert.deepEqual(r.json.next, ['ghx pr land 7 --through-approval -R o/r --dry-run']);
+  assert.equal(leader.isDone(), false);
+  await drive(w.sim, leader.isDone, { stepMs: 5_000, maxMs: 5 * MIN });
+  assert.equal((await leader.p).exitCode, EXIT.OK);
+  assert.equal(puts(w.sim), 0);
 });

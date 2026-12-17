@@ -133,6 +133,7 @@ export default defineCommand({
         config,
         number: target.number,
         patch: s.parsed as PrEditInput,
+        ...(s.testingAt !== undefined ? { testingAt: s.testingAt } : {}),
         issues,
         discardUiEdits: discardUiEdits === true,
       });
