@@ -1,5 +1,5 @@
 // The multi-target aggregate (02 §6.1; 03 M4.9): the first exit that applies in
-// 10 > 14 > 13 > 12 > 15 > 11 > 0, for every pair of outcomes, with numbers read from exit-table.ts.
+// 10 > 16 > 14 > 13 > 12 > 15 > 11 > 0, for every pair of outcomes, with numbers read from exit-table.ts.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { aggregate, OUTCOME_EXIT } from '../../../../src/ci/wait/summary.ts';
@@ -8,6 +8,7 @@ import { EXIT } from '../../../contract/exit-table.ts';
 
 const ORDER = [
   EXIT.CI_RED,
+  EXIT.CI_AWAITING_APPROVAL,
   EXIT.CI_STALLED,
   EXIT.NO_CHECKS,
   EXIT.SUPERSEDED,
@@ -17,6 +18,7 @@ const ORDER = [
 ];
 const BY_OUTCOME: Record<Exclude<Outcome, 'interrupted'>, number> = {
   red: EXIT.CI_RED,
+  'awaiting-approval': EXIT.CI_AWAITING_APPROVAL,
   stalled: EXIT.CI_STALLED,
   'no-checks': EXIT.NO_CHECKS,
   superseded: EXIT.SUPERSEDED,

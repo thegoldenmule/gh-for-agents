@@ -12,6 +12,8 @@ import { matchesGlob } from '../util/glob.ts';
 export const RollupCheckRun = z.object({
   __typename: z.literal('CheckRun'),
   databaseId: z.number().int().nullable(),
+  /** Supplied by the REST jobs API for run targets. */
+  attempt: z.number().int().nullish(),
   name: z.string(),
   status: z.string(),
   conclusion: z.string().nullable(),
@@ -104,7 +106,7 @@ export function statusContextBucket(state: string): Bucket {
   }
 }
 
-function webBase(repo: RepoRef): string {
+export function webBase(repo: RepoRef): string {
   return `https://${repo.host || DEFAULT_HOST}/${repo.owner}/${repo.name}`;
 }
 
@@ -170,8 +172,7 @@ export function normaliseContext(node: RollupContext, o: { repo: RepoRef; headSh
       runId: run?.databaseId ?? null,
       // Only an Actions check run's id is a job id; an app's check-run id is not.
       jobId: actions ? node.databaseId : null,
-      // GraphQL exposes no run attempt; the jobs API (run_attempt) supplies it where it matters.
-      attempt: null,
+      attempt: node.attempt ?? null,
       url: absoluteUrl(node.detailsUrl, fallback),
       startedAt: node.startedAt,
       completedAt: node.completedAt,
@@ -193,7 +194,7 @@ export function collapseLatest(ranked: readonly RankedCheck[]): Check[] {
   return ranked.filter((r) => keep.has(r)).map((r) => r.check);
 }
 
-function globOrEqual(value: string, pattern: string): boolean {
+export function globOrEqual(value: string, pattern: string): boolean {
   return value === pattern || matchesGlob(value, pattern);
 }
 
@@ -211,11 +212,6 @@ export interface NormalisedRollup {
   checks: Check[];
   /** Names of ignored checks (counted in counts.ignored). */
   ignored: string[];
-  /**
-   * The ignored checks themselves (latest attempt), for callers that act on a whole run: ci rerun's
-   * rerun-failed-jobs reruns a run's ignored failed jobs too. Never summarised or gated on.
-   */
-  ignoredChecks: Check[];
   runs: Record<string, WorkflowRunInfo>;
 }
 
@@ -239,10 +235,10 @@ export function normaliseRollup(
   }
   const latest = collapseLatest(nodes.map((n) => normaliseContext(n, o)));
   const checks: Check[] = [];
-  const ignoredChecks: Check[] = [];
+  const ignored: string[] = [];
   for (const c of latest) {
-    if (ignoreRuleFor(c, o.ignore ?? [])) ignoredChecks.push(c);
+    if (ignoreRuleFor(c, o.ignore ?? [])) ignored.push(c.name);
     else checks.push(c);
   }
-  return { checks, ignored: ignoredChecks.map((c) => c.name), ignoredChecks, runs };
+  return { checks, ignored, runs };
 }

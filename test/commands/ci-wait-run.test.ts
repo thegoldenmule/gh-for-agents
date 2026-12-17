@@ -1,6 +1,6 @@
 // ci wait run:<id> (02 §11, §11.5): one workflow run, without a PR. It reads the run and its latest jobs
-// (both conditional), expects nothing beyond them, and never settles while the run itself is going: jobs
-// that `needs` others, or a rerun's new attempt, come later. ci.ignore does not apply to a named run (#16).
+// (both conditional) and waits for run completion unless --check selects specific jobs.
+// Jobs with dependencies can appear later. ci.ignore does not apply to a named run (#16).
 // Also: targets ci wait refuses before any call, and the no-checks of a PR that conflicts with its base.
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
@@ -11,7 +11,7 @@ import { EXIT } from '../contract/exit-table.ts';
 import { FakeClock } from '../helpers/fake-clock.ts';
 import { fakeGit } from '../helpers/fake-git.ts';
 import { runInProcess, scratchDir } from '../helpers/harness.ts';
-import { endpoint, GitHubSim, type SimJob, type SimState, sha, wait } from './ci-wait-world.ts';
+import { endpoint, GitHubSim, reviewerDeployment, type SimJob, type SimState, sha, wait } from './ci-wait-world.ts';
 import { httpReply } from './ci-why-world.ts';
 
 const H = sha('e');
@@ -106,6 +106,43 @@ test('run:<id>: every listed job done while the run is still going is not settle
   assert.equal(r.json.results[0].ci.counts.pass, 2);
 });
 
+test('run:<id> --check classify settles on the first poll while apply waits for approval', async () => {
+  const sim = new GitHubSim(new FakeClock(), state([job(1, 'classify'), job(2, 'apply', { status: 'waiting' })]));
+  const r = await wait(sim, [`run:${RUN}`, '--check', 'classify', '--foreground', '-R', 'o/r']);
+  assert.equal(r.exitCode, EXIT.OK, r.stdout);
+  const { ci } = r.json.results[0];
+  assert.equal(ci.phase, 'settled');
+  assert.equal(ci.state, 'green');
+  assert.equal(sim.callsTo(/pending_deployments$/).length, 0);
+  assert.equal(ci.counts.pass, 1);
+  assert.equal(ci.counts.pending, 0);
+  assert.equal(sim.callsTo(`repos/o/r/actions/runs/${RUN}/jobs`).length, 1);
+});
+
+test('run:<id> --foreground reports running and pending when all listed jobs have passed on an open run', async () => {
+  const sim = new GitHubSim(new FakeClock(), state([job(1, 'build')], { runs: { [RUN]: { status: 'in_progress' } } }));
+  const r = await wait(sim, [`run:${RUN}`, '--foreground', '-R', 'o/r']);
+  assert.equal(r.exitCode, EXIT.CI_PENDING_RESUME, r.stdout);
+  const { ci } = r.json.results[0];
+  assert.equal(ci.phase, 'running');
+  assert.equal(ci.state, 'pending');
+  assert.equal(ci.counts.pass, 1);
+  assert.equal(ci.counts.pending, 0);
+});
+
+test('run:<id> with a matched glob and a later exact --check waits until the later job completes', async () => {
+  const initial = [job(1, 'classify'), job(2, 'other', { status: 'queued' })];
+  const sim = new GitHubSim(new FakeClock(), state(initial));
+  sim.at(2 * MIN, (s) => ({ ...s, checks: { [H]: [...initial, job(3, 'apply', { status: 'in_progress' })] } }));
+  sim.at(4 * MIN, (s) => ({ ...s, checks: { [H]: [...initial, job(3, 'apply', { completedAt: 4 * MIN })] } }));
+  const r = await wait(sim, [`run:${RUN}`, '--check', 'class*', '--check', 'apply', '--foreground', '-R', 'o/r']);
+  assert.equal(r.exitCode, EXIT.OK, r.stdout);
+  const t = r.json.results[0];
+  assert.ok(t.elapsedSec >= 4 * 60);
+  assert.equal(t.ci.phase, 'settled');
+  assert.equal(t.ci.counts.pass, 2);
+});
+
 test('run:<id>: a queued run with no jobs yet keeps waiting past the grace (not no-checks)', async () => {
   const sim = new GitHubSim(new FakeClock(), state([], { runs: { [RUN]: { status: 'queued' } } }));
   sim.at(10 * MIN, (s) => ({ ...s, runs: {}, checks: { [H]: [job(1, 'build', { completedAt: 10 * MIN })] } }));
@@ -133,6 +170,25 @@ test('run:<id> after ci rerun: the new attempt is waited on, and the stored red 
   const second = await wait(sim, [`run:${RUN}`, '--until', 'settled', '-R', 'o/r'], { artifacts: first.artifacts });
   assert.equal(second.exitCode, EXIT.OK, second.stdout);
   assert.equal(second.json.results[0].outcome, 'green');
+});
+
+test('run:<id> --check unit --until settled waits for the rerun when latest jobs still list the old failure', async () => {
+  const sim = new GitHubSim(new FakeClock(), state([job(1, 'unit', { attempt: 1, conclusion: 'failure' })]));
+  const args = [`run:${RUN}`, '--check', 'unit', '--until', 'settled', '--foreground', '-R', 'o/r'];
+  const first = await wait(sim, args);
+  assert.equal(first.exitCode, EXIT.CI_RED, first.stdout);
+
+  const now = sim.clock.monotonic();
+  sim.at(now, (s) => ({ ...s, runs: { [RUN]: { status: 'queued', attempt: 2 } } }));
+  sim.at(now + 2 * MIN, (s) => ({
+    ...s,
+    runs: { [RUN]: { status: 'in_progress', attempt: 2 } },
+    checks: { [H]: [job(2, 'unit', { attempt: 2, completedAt: now + 2 * MIN })] },
+  }));
+  const rerun = await wait(sim, args, { artifacts: first.artifacts });
+  assert.equal(rerun.exitCode, EXIT.OK, rerun.stdout);
+  assert.equal(rerun.json.results[0].outcome, 'green');
+  assert.ok(rerun.json.results[0].elapsedSec >= 2 * 60);
 });
 
 // --- ci.ignore and an explicitly named run (#16) ---
@@ -352,4 +408,86 @@ test('no-checks on a PR without a conflict still suggests ci retrigger', async (
   assert.equal(r.exitCode, EXIT.NO_CHECKS, r.stdout);
   assert.equal(r.json.results[0].reason, 'grace');
   assert.deepEqual(r.json.results[0].next, ['ghx ci retrigger o/r#7', 'ghx ci wait o/r#7']);
+});
+
+test('waiting run returns 16 on the first read and reports the job creation time', async () => {
+  const j: SimJob = { id: 12, runId: RUN, name: 'apply', status: 'waiting', createdAt: -2 * MIN };
+  const sim = new GitHubSim(new FakeClock(), state([j], { deployments: { [RUN]: [reviewerDeployment] } }));
+  const r = await wait(sim, [`run:${RUN}`, '-R', 'o/r']);
+  assert.equal(r.exitCode, EXIT.CI_AWAITING_APPROVAL, r.stdout);
+  const t = r.json.results[0];
+  assert.equal(t.reason, 'deployment-approval');
+  assert.equal(t.approvals[0].waitingSec, 120);
+  assert.deepEqual(t.approvals[0].jobs, ['apply']);
+  assert.equal(t.approvals[0].currentUserCanApprove, false);
+  assert.deepEqual(t.next, [`ghx ci wait run:${RUN} -R o/r --through-approval`]);
+  assert.equal(sim.callsTo(/pending_deployments$/).length, 1);
+  assert.deepEqual(sim.mutations(), []);
+});
+
+test('waiting run before any job registers confirms an unreadable gate on the next poll', async () => {
+  const sim = new GitHubSim(
+    new FakeClock(),
+    state([], { runs: { [RUN]: { status: 'waiting' } }, deployments: { [RUN]: 'forbidden' } }),
+  );
+  const r = await wait(sim, [`run:${RUN}`, '-R', 'o/r']);
+  assert.equal(r.exitCode, EXIT.CI_AWAITING_APPROVAL, r.stdout);
+  const t = r.json.results[0];
+  assert.equal(t.reason, 'deployment-protection');
+  assert.equal(t.approvals[0].reviewers, null);
+  assert.equal(t.approvals[0].gate, 'unknown');
+  assert.deepEqual(t.approvals[0].jobs, []);
+  const calls = sim.callsTo(/pending_deployments$/);
+  assert.equal(calls.length, 2);
+  assert.ok(calls[1]!.at > calls[0]!.at);
+  assert.equal(t.approvals[0].waitingSec, Math.floor((calls[1]!.at - calls[0]!.at) / 1000));
+  assert.ok(r.json.warnings.some((w: { code: string }) => w.code === 'APPROVAL_DETAILS_UNAVAILABLE'));
+});
+
+for (const through of [true, false]) {
+  test(
+    through ? '--through-approval emits waiting and cleared and finishes green' : 'a timer alone waits to green',
+    async () => {
+      const j = job(1, 'apply', { status: 'waiting' });
+      const deployment = through ? reviewerDeployment : { ...reviewerDeployment, reviewers: [], wait_timer: 2 };
+      const sim = new GitHubSim(new FakeClock(), state([j], { deployments: { [RUN]: [deployment] } }));
+      sim.at(4 * MIN, state([job(1, 'apply')]));
+      const r = await wait(sim, [`run:${RUN}`, '-R', 'o/r', ...(through ? ['--through-approval'] : [])]);
+      assert.equal(r.exitCode, EXIT.OK, r.stdout);
+      assert.equal(r.json.results[0].approvals, undefined);
+      const events = readFileSync(r.json.eventsPath, 'utf8')
+        .trim()
+        .split('\n')
+        .map((l) => JSON.parse(l))
+        .filter((e) => e.type === 'approval');
+      assert.deepEqual(
+        events.map((e) => [e.state, e.gate, e.action]),
+        ['waiting', 'cleared'].map((s) => [s, through ? 'reviewers' : 'wait-timer', 'through']),
+      );
+      assert.equal(sim.callsTo(/pending_deployments$/).length, 1);
+    },
+  );
+}
+
+test('a job leaving its timer clears the gate while the run still says waiting', async () => {
+  const apply = job(2, 'apply', { status: 'waiting' });
+  const sim = new GitHubSim(
+    new FakeClock(),
+    state([apply], {
+      deployments: { [RUN]: [{ ...reviewerDeployment, reviewers: [], wait_timer: 1 }] },
+    }),
+  );
+  sim.at(
+    MIN,
+    state([{ ...apply, status: 'in_progress' }], {
+      runs: { [RUN]: { status: 'waiting' } },
+      deployments: { [RUN]: [] },
+    }),
+  );
+  sim.at(3 * MIN, state([job(2, 'apply', { completedAt: 3 * MIN })]));
+  const r = await wait(sim, [`run:${RUN}`, '-R', 'o/r']);
+  assert.equal(r.exitCode, EXIT.OK, r.stdout);
+  assert.equal(r.json.results[0].approvals, undefined);
+  assert.ok(sim.clock.monotonic() >= 3 * MIN);
+  assert.equal(sim.callsTo(/pending_deployments$/).length, 1);
 });

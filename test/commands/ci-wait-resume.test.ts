@@ -9,7 +9,7 @@ import { createShutdown } from '../../src/core/signals.ts';
 import { WaitSummary } from '../../src/schemas/ci.ts';
 import { EXIT } from '../contract/exit-table.ts';
 import { FakeClock, flush } from '../helpers/fake-clock.ts';
-import { GitHubSim, type SimCall, type SimJob, sha, startWait, wait } from './ci-wait-world.ts';
+import { GitHubSim, reviewerDeployment, type SimCall, type SimJob, sha, startWait, wait } from './ci-wait-world.ts';
 
 const H = sha('a');
 const H2 = sha('b');
@@ -113,6 +113,78 @@ test('a re-run after `ci rerun` on the same SHA waits for the new attempt instea
   const second = await wait(sim, ['o/r#7'], { artifacts: first.artifacts });
   assert.equal(second.exitCode, EXIT.OK, second.stdout);
   assert.equal(second.json.resumed, true);
+});
+
+test('a resumed wait gives a failed-jobs rerun time to register its new checks', async (t) => {
+  const { clock, sim, a } = world();
+  set(sim, 0, [{ ...a, status: 'completed', conclusion: 'failure', completedAt: 0 }]);
+  const first = startWait(sim, ['o/r#7']);
+  assert.equal((await first.p).exitCode, EXIT.CI_RED);
+  const path = join(first.artifacts, 'github.com', 'o', 'r', 'ci-wait', `pr-7-${H}.json`);
+  const saved = JSON.parse(readFileSync(path, 'utf8'));
+  delete saved.machine.emptySince; // A state file written before the empty-check timer existed.
+  writeFileSync(path, JSON.stringify(saved));
+
+  await clock.advance(15 * MIN);
+  const rerunAt = clock.monotonic();
+  set(sim, rerunAt, []);
+  const queuedAt = rerunAt + 5_000;
+  const queued: SimJob = {
+    id: 41,
+    runId: a.runId,
+    name: a.name,
+    attempt: 2,
+    status: 'queued',
+    createdAt: queuedAt,
+  };
+  set(sim, queuedAt, [queued]);
+  const completedAt = rerunAt + MIN;
+  set(sim, completedAt, [{ ...queued, status: 'completed', conclusion: 'success', completedAt }]);
+
+  // The resumed wait drives fake time itself when it sleeps between polls.
+  t.mock.method(clock, 'sleep', (ms: number) => clock.advance(ms));
+  const result = await startWait(sim, ['o/r#7'], { artifacts: first.artifacts }).p;
+  assert.equal(result.exitCode, EXIT.OK, result.stdout);
+  assert.equal(result.json.resumed, true);
+  const reads = sim.callsTo(/\/check-runs$/);
+  assert.ok(
+    reads.some((c) => c.at === rerunAt),
+    'observed the empty check set',
+  );
+  assert.ok(
+    reads.some((c) => c.at >= queuedAt && c.at < completedAt),
+    'observed the queued attempt',
+  );
+});
+
+test('after a no-checks answer, a re-run (ci retrigger, same SHA) gives the new checks a full grace', async (t) => {
+  const { clock, sim, a } = world();
+  set(sim, 0, []);
+  t.mock.method(clock, 'sleep', (ms: number) => clock.advance(ms));
+  const run1 = startWait(sim, ['o/r#7']);
+  const first = await run1.p;
+  assert.equal(first.exitCode, EXIT.NO_CHECKS, first.stdout);
+
+  await clock.advance(5 * MIN);
+  const retriggerAt = clock.monotonic();
+  const queued: SimJob = {
+    id: 51,
+    runId: a.runId,
+    name: a.name,
+    status: 'queued',
+    createdAt: retriggerAt + 5_000,
+  };
+  set(sim, retriggerAt + 5_000, [queued]);
+  set(sim, retriggerAt + MIN, [
+    { ...queued, status: 'completed', conclusion: 'success', completedAt: retriggerAt + MIN },
+  ]);
+  const second = await startWait(sim, ['o/r#7'], { artifacts: run1.artifacts }).p;
+  assert.equal(second.exitCode, EXIT.OK, second.stdout);
+  assert.equal(second.json.resumed, true);
+  assert.ok(
+    sim.callsTo(/\/check-runs$/).some((c) => c.at === retriggerAt),
+    'observed the empty check set',
+  );
 });
 
 test('a run interrupted after `ci rerun` drops the stored red: the next all-304 run waits instead of replaying it', async () => {
@@ -434,4 +506,41 @@ test('a --check run stores the unfiltered expected set: an unfiltered re-run sti
   const second = await wait(sim, ['o/r#7'], { artifacts: first.artifacts });
   assert.notEqual(second.exitCode, EXIT.OK, second.stdout);
   assert.deepEqual(second.json.results[0].ci.expectedMissing, ['e2e']);
+});
+
+test('resuming a gated head reuses the cached deployment read', async () => {
+  const { sim, a } = world();
+  sim.at(0, (s) => ({
+    ...s,
+    checks: { [H]: [{ ...a, status: 'waiting' }] },
+    deployments: { 600: [reviewerDeployment] },
+  }));
+  const first = await wait(sim, ['o/r#7']);
+  assert.equal(first.exitCode, EXIT.CI_AWAITING_APPROVAL);
+  const again = await wait(sim, ['o/r#7'], { artifacts: first.artifacts });
+  assert.equal(again.exitCode, EXIT.CI_AWAITING_APPROVAL);
+  assert.equal(again.json.resumed, true);
+  assert.equal(again.json.results[0].approvals[0].environment, 'production');
+  assert.equal(sim.callsTo(/pending_deployments$/).length, 1);
+});
+
+test('resume preserves one empty deployment read across a transient failure', async () => {
+  const { clock, sim, a } = world();
+  set(sim, 0, [{ ...a, status: 'waiting' }]);
+  const shutdown = createShutdown();
+  const first = startWait(sim, ['o/r#7'], { shutdown });
+  await clock.advance(1_000);
+  assert.equal(sim.callsTo(/pending_deployments$/).length, 1);
+  shutdown.trigger('SIGTERM');
+  await clock.runUntil(first.isDone, { stepMs: 1_000, maxMs: MIN });
+  assert.equal((await first.p).exitCode, EXIT.SIGTERM);
+  let reads = 0;
+  sim.override(
+    (a) => a.some((arg) => arg.endsWith('/pending_deployments')) && ++reads === 1,
+    () => ({ status: 502, exitCode: 1, stdout: '', stderr: 'gh: Bad Gateway (HTTP 502)' }),
+  );
+  const again = await wait(sim, ['o/r#7'], { artifacts: first.artifacts });
+  assert.equal(again.exitCode, EXIT.CI_AWAITING_APPROVAL, again.stdout);
+  assert.equal(again.json.resumed, true);
+  assert.equal(reads, 2);
 });

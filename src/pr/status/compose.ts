@@ -71,6 +71,7 @@ export interface PrStatusState {
   snapshot: PrSnapshot;
   ci: CiSummary;
   ciFacts: CiFacts;
+  requiredContexts: string[];
   evaluation: MergeEvaluation;
   /** Snapshot, block, fold, CI and policy warnings, in that order. */
   warnings: Warning[];
@@ -131,7 +132,7 @@ export async function loadPrStatus(o: LoadPrStatusOptions): Promise<PrStatusStat
     o.deadline === undefined
       ? o.compareBudgetMs
       : Math.max(0, Math.min(o.compareBudgetMs ?? COMPARE_BUDGET_MS, usableMs(o)));
-  const { summary, facts } = await buildCiSummary({
+  const { summary, facts, requiredContexts } = await buildCiSummary({
     gh: o.gh,
     artifacts: o.artifacts,
     clock: o.clock,
@@ -168,6 +169,7 @@ export async function loadPrStatus(o: LoadPrStatusOptions): Promise<PrStatusStat
     snapshot,
     ci: summary,
     ciFacts: facts,
+    requiredContexts,
     evaluation,
     excludedChecks,
     warnings: [

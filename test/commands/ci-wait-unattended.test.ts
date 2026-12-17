@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { EXIT } from '../contract/exit-table.ts';
 import { FakeClock } from '../helpers/fake-clock.ts';
-import { endpoint, GitHubSim, type SimJob, sha, startWait, wait } from './ci-wait-world.ts';
+import { endpoint, GitHubSim, reviewerDeployment, type SimJob, sha, startWait, wait } from './ci-wait-world.ts';
 
 const H = sha('a');
 const MIN = 60_000;
@@ -122,4 +122,18 @@ test('self-return with a target that never bound (rate limited from the start): 
     ],
   );
   assert.equal(r.json.results[1].headSha, null, 'never bound: no head SHA');
+});
+
+test('pending self-return keeps the deployment and through-approval continuation', async () => {
+  const { sim, t } = world();
+  sim.at(0, (s) => ({
+    ...s,
+    checks: { [H]: [{ ...t, status: 'waiting' }] },
+    deployments: { 600: [reviewerDeployment] },
+  }));
+  const r = await wait(sim, ['o/r#7', '--through-approval'], { env: UNSET });
+  assert.equal(r.exitCode, EXIT.CI_PENDING_RESUME, r.stdout);
+  assert.equal(r.json.results[0].approvals[0].environment, 'production');
+  assert.match(r.json.results[0].next[0], /--through-approval/);
+  assert.equal(sim.callsTo(/pending_deployments$/).length, 1);
 });

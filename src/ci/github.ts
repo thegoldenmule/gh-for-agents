@@ -122,35 +122,51 @@ export const RUN_JOBS_MAX_PAGES = 3;
 
 /**
  * The jobs of a run (latest attempt), or of one attempt with `attempt`, bounded to RUN_JOBS_MAX_PAGES pages;
- * `truncated` when more jobs remain past the bound.
+ * `truncated` when more jobs remain past the bound. `filter: 'latest'` asks for the latest attempt explicitly.
  */
-export async function listRunJobsBounded(o: {
-  gh: Gh;
-  repo: RepoRef;
-  runId: number;
-  attempt?: number;
-}): Promise<{ jobs: ActionsJob[]; truncated: boolean }> {
+export async function listRunJobsBounded(
+  o: {
+    gh: Gh;
+    repo: RepoRef;
+    runId: number;
+    attempt?: number;
+    filter?: 'latest';
+  },
+  call: ApiCallOptions = {},
+): Promise<{ jobs: ActionsJob[]; truncated: boolean }> {
   const path =
     o.attempt === undefined
       ? `repos/{owner}/{repo}/actions/runs/${o.runId}/jobs`
       : `repos/{owner}/{repo}/actions/runs/${o.runId}/attempts/${o.attempt}/jobs`;
   const r = await o.gh.api(
-    { path, repo: o.repo, paginate: { maxPages: RUN_JOBS_MAX_PAGES, itemsKey: 'jobs' } },
+    {
+      path,
+      repo: o.repo,
+      ...(o.filter ? { fields: { filter: o.filter } } : {}),
+      paginate: { maxPages: RUN_JOBS_MAX_PAGES, itemsKey: 'jobs' },
+    },
     JobsPage,
-    { notFound: 'RUN_NOT_FOUND' },
+    {
+      ...call,
+      notFound: 'RUN_NOT_FOUND',
+    },
   );
   if (r.notModified) throw new Error('unreachable: unconditional request returned 304');
   return { jobs: r.data.jobs, truncated: r.truncated };
 }
 
-/** listRunJobsBounded's jobs, for callers that do not act on a whole run. */
-export async function listRunJobs(o: {
-  gh: Gh;
-  repo: RepoRef;
-  runId: number;
-  attempt?: number;
-}): Promise<ActionsJob[]> {
-  return (await listRunJobsBounded(o)).jobs;
+/** The jobs of a run (latest attempt), or of one attempt with `attempt`. Bounded to 3 pages. */
+export async function listRunJobs(
+  o: {
+    gh: Gh;
+    repo: RepoRef;
+    runId: number;
+    attempt?: number;
+    filter?: 'latest';
+  },
+  call: ApiCallOptions = {},
+): Promise<ActionsJob[]> {
+  return (await listRunJobsBounded(o, call)).jobs;
 }
 
 /**
@@ -163,32 +179,32 @@ export async function listLatestRunJobs(o: {
   repo: RepoRef;
   runId: number;
 }): Promise<{ jobs: ActionsJob[]; complete: boolean }> {
-  const r = await o.gh.api(
-    {
-      path: `repos/{owner}/{repo}/actions/runs/${o.runId}/jobs`,
-      repo: o.repo,
-      fields: { filter: 'latest' },
-      paginate: { maxPages: RUN_JOBS_MAX_PAGES, itemsKey: 'jobs' },
-    },
-    JobsPage,
-    { notFound: 'RUN_NOT_FOUND' },
-  );
-  if (r.notModified) throw new Error('unreachable: unconditional request returned 304');
-  return { jobs: r.data.jobs, complete: !r.truncated };
+  const r = await listRunJobsBounded({ ...o, filter: 'latest' });
+  return { jobs: r.jobs, complete: !r.truncated };
 }
 
 /**
  * GET repos/{o}/{r}/actions/runs?head_sha=… (newest first): the runs on one commit, or only those of one
- * trigger with `event` (e.g. merge_group). One page of per_page 20, never more: a commit with more runs
- * is cut to its newest 20.
+ * trigger with `event` (e.g. merge_group). Defaults to the newest 20. With requireComplete, follow
+ * up to ten pages of 100 and return no runs if the result is incomplete.
  */
 export async function listRunsForSha(
-  o: { gh: Gh; repo: RepoRef; headSha: string; event?: string },
+  o: { gh: Gh; repo: RepoRef; headSha: string; event?: string; requireComplete?: boolean },
   call: ApiCallOptions = {},
 ): Promise<ActionsRun[]> {
-  const fields = { head_sha: o.headSha, ...(o.event ? { event: o.event } : {}), per_page: 20 };
-  const r = await o.gh.api({ path: 'repos/{owner}/{repo}/actions/runs', repo: o.repo, fields }, RunsPage, call);
+  const fields = { head_sha: o.headSha, ...(o.event ? { event: o.event } : {}) };
+  const r = await o.gh.api(
+    {
+      path: 'repos/{owner}/{repo}/actions/runs',
+      repo: o.repo,
+      fields: o.requireComplete ? fields : { ...fields, per_page: 20 },
+      ...(o.requireComplete ? { paginate: { maxPages: 10, itemsKey: 'workflow_runs' } } : {}),
+    },
+    RunsPage,
+    call,
+  );
   if (r.notModified) throw new Error('unreachable: unconditional request returned 304');
+  if (o.requireComplete && (r.truncated || r.data.workflow_runs.length < r.data.total_count)) return [];
   return r.data.workflow_runs;
 }
 

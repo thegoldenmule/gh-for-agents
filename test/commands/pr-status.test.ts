@@ -13,6 +13,7 @@ import { FakeClock } from '../helpers/fake-clock.ts';
 import { FakeGh } from '../helpers/fake-gh.ts';
 import { scratchDir } from '../helpers/harness.ts';
 import {
+  checkRun,
   ENQUEUED_AT,
   isMergeable,
   isQ1,
@@ -22,7 +23,8 @@ import {
   queueFields,
   REPO,
 } from '../unit/pr/snapshot-fixture.ts';
-import { CONFIG, install, NOW, REF, run, workedPr } from './pr-status-world.ts';
+import { okJson } from './ci-why-world.ts';
+import { at, CONFIG, install, NOW, PR_RUN, REF, run, SLUG, workedPr } from './pr-status-world.ts';
 
 const GOLDEN = JSON.parse(
   readFileSync(join(import.meta.dirname, '..', 'fixtures', 'golden', 'pr-status-3301.json'), 'utf8'),
@@ -61,9 +63,48 @@ test('02 §14.5: the worked example matches the golden document field by field',
   }
   assert.deepEqual(Object.keys(r.json).sort(), Object.keys(GOLDEN).sort());
   fake.expectNoMutations();
+  assert.ok(!('pendingApprovals' in r.json.ci));
+  fake.expectNoCall((argv) => argv.some((a) => a.endsWith('/pending_deployments')));
   fake.expectNoCall({ prefix: ['run', 'view'] });
   const paths = fake.calls.flatMap((c) => c.argv.filter((a) => a.startsWith('repos/')));
   assert.ok(!paths.some((p) => /\/(rules|branches)\//.test(p)), `a quiet read makes no expected-set call: ${paths}`);
+});
+
+test('waiting checks in one run report its pending environment and jobs with one read', async () => {
+  const deploy = { ...checkRun('deploy', null, { status: 'WAITING' }), isRequired: true };
+  const contexts = [deploy, checkRun('publish', null, { status: 'WAITING', id: 2 }), checkRun('test', null)];
+  const fake = install(undefined, { pr: workedPr({}, { contexts }) });
+  const endpoint = at(`/actions/runs/${PR_RUN}/pending_deployments`);
+  fake.on(
+    endpoint,
+    okJson([
+      {
+        environment: { name: 'production', html_url: 'https://example.org/production' },
+        current_user_can_approve: true,
+        reviewers: [{ type: 'User', reviewer: { login: 'octocat' } }],
+      },
+    ]),
+  );
+  const r = await run(['pr', 'status', REF], fake);
+  assert.equal(r.exitCode, EXIT.OK, r.stdout);
+  assert.deepEqual(r.json.ci.pendingApprovals, [
+    {
+      environment: 'production',
+      runId: PR_RUN,
+      workflow: 'CI',
+      jobs: ['deploy', 'publish'],
+      required: true,
+      gate: 'reviewers',
+      url: `https://github.com/${SLUG}/actions/runs/${PR_RUN}`,
+      environmentUrl: 'https://example.org/production',
+      reviewers: [{ type: 'User', name: 'octocat' }],
+      currentUserCanApprove: true,
+      waitTimerMinutes: null,
+      waitingSince: new Date(deploy.startedAt).toISOString(),
+      waitingSec: (NOW - Date.parse(deploy.startedAt)) / 1000,
+    },
+  ]);
+  assert.equal(fake.calls.filter((c) => endpoint(c.argv)).length, 1);
 });
 
 test('unstructured items are kept with structured:false and bots are separated (brief 7)', async () => {

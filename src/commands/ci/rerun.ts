@@ -105,7 +105,7 @@ export default defineCommand({
     "A run's failed jobs are read from the run (by job id), not the check rollup. On a PR, a job ci.ignore " +
     'ignores is never selected, but an ignored failure in the same run still counts: with one other failed job, ' +
     'that job is rerun alone; with two or more, or when --job widens, the ignored one is rerun too ' +
-    '(RERUN_INCLUDES_IGNORED). --job matching an ignored job in a run not rerun whole warns ' +
+    '(RERUN_WIDENED names it, with RERUN_INCLUDES_IGNORED). --job matching an ignored job in a run not rerun whole warns ' +
     'RERUN_IGNORED_NOT_SELECTED with the run:<id> command that reruns it. A run GitHub rejected before any job ' +
     'ran is never rerun (WORKFLOW_INVALID): fix the file and push. A rerun reuses the original merge ' +
     'ref: after a base change, use ghx ci retrigger. ci.ignore does not apply to run:<id>, which names the run: ' +

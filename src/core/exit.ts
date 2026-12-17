@@ -17,6 +17,7 @@ export const ExitCode = {
   NO_CHECKS: 13,
   CI_STALLED: 14,
   CI_PENDING_RESUME: 15,
+  CI_AWAITING_APPROVAL: 16,
   SIGINT: 130,
   SIGTERM: 143,
 } as const;
@@ -32,6 +33,7 @@ export function exitForSignal(signal: string | undefined): ExitCode {
 /** When `ci wait` watches several targets, the aggregate exit is the first that applies (02 §6.1). */
 export const CI_WAIT_EXIT_PRECEDENCE: readonly ExitCode[] = [
   ExitCode.CI_RED,
+  ExitCode.CI_AWAITING_APPROVAL,
   ExitCode.CI_STALLED,
   ExitCode.NO_CHECKS,
   ExitCode.SUPERSEDED,

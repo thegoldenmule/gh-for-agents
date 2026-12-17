@@ -211,6 +211,19 @@ test('nothingRerunnable after the POSTs: a race (RUN_IN_PROGRESS) outranks a ref
   assert.match(e.message, /nope/);
 });
 
+test('classifyRuns: an ignored red job counts among its run’s red jobs but is never matched; alone it starts no run', () => {
+  const [e2e, notify, other] = [check(1, 10, 'fail', 'e2e'), check(2, 10, 'fail', 'notify'), check(3, 20, 'fail')];
+  const r = classifyRuns(input([e2e], { ignoredChecks: [notify, other] }), new Map([[10, row(10)]]));
+  assert.deepEqual(
+    r.rerunnable.map((g) => [g.runId, g.red.map((c) => c.name), g.matched.map((c) => c.name)]),
+    [[10, ['e2e', 'notify'], ['e2e']]],
+  );
+  assert.equal(
+    codeOf(() => failingRunIds(input([], { ignoredChecks: [notify] }))),
+    'NO_FAILED_RUNS',
+  );
+});
+
 function group(red: Check[], matched = red, ignored: Check[] = []): RunGroup {
   const r = [...red, ...ignored] as RunGroup['red'];
   return {
@@ -234,7 +247,6 @@ test('targeting: no selection reruns the failed jobs of the run', () => {
   const s = selectJobs([group([check(1, 10, 'fail'), check(2, 10, 'fail')])], {
     ref: 'o/r#7',
     headSha: H,
-    byJob: false,
     flake: null,
   });
   assert.equal(s.actions[0]?.method, 'failed-jobs');
@@ -246,7 +258,6 @@ test('targeting: --flaky with one candidate of two posts that job; two of three 
   const one = selectJobs([group([a, b] as Check[])], {
     ref: 'o/r#7',
     headSha: H,
-    byJob: false,
     flake: new Map([
       [1, flake(true)],
       [2, flake(false)],
@@ -260,7 +271,6 @@ test('targeting: --flaky with one candidate of two posts that job; two of three 
   const two = selectJobs([group([a, b, c] as Check[])], {
     ref: 'o/r#7',
     headSha: H,
-    byJob: false,
     flake: new Map([
       [1, flake(true)],
       [2, flake(true)],
@@ -275,7 +285,6 @@ test('targeting: --flaky with one candidate of two posts that job; two of three 
   const all = selectJobs([group([a, b] as Check[])], {
     ref: 'o/r#7',
     headSha: H,
-    byJob: false,
     flake: new Map([
       [1, flake(true)],
       [2, flake(true)],
@@ -290,7 +299,6 @@ test('targeting: --job selecting two of three widens to the run (RERUN_WIDENED)'
   const s = selectJobs([group([a, b, c] as Check[], [a, b] as Check[])], {
     ref: 'o/r#7',
     headSha: H,
-    byJob: true,
     flake: null,
   });
   assert.equal(s.actions[0]?.method, 'failed-jobs');
@@ -300,7 +308,7 @@ test('targeting: --job selecting two of three widens to the run (RERUN_WIDENED)'
 test('targeting: --flaky with no candidate anywhere is NO_FLAKY_CANDIDATES; an unassessed job is no candidate', () => {
   const g = group([check(1, 10, 'fail', 'Test Reactor')]);
   assert.equal(
-    codeOf(() => selectJobs([g], { ref: 'o/r#7', headSha: H, byJob: false, flake: new Map() })),
+    codeOf(() => selectJobs([g], { ref: 'o/r#7', headSha: H, flake: new Map() })),
     'NO_FLAKY_CANDIDATES',
   );
 });
@@ -432,7 +440,12 @@ test('selectJobs, red ⊋ considered: the default reruns one considered job alon
     [['failed-jobs', ['e2e', 'unit', 'notify']]],
   );
   assert.deepEqual(two.includesIgnored, [{ runId: 10, ignored: ['notify'] }]);
-  assert.deepEqual(two.widened, []);
+  // As #27 has it: the run reruns more than the considered jobs, so RERUN_WIDENED names the ignored one.
+  assert.deepEqual(two.widened, [{ runId: 10, selected: ['e2e', 'unit'], extra: ['notify'] }]);
+
+  // A cut job list alone (no ignored job) is no widening: the default asked for the run's failed jobs.
+  const cut = selectJobs([{ ...group([e2e]), complete: false }], sel(false, null));
+  assert.deepEqual([cut.actions.map((a) => a.method), cut.widened], [['failed-jobs'], []]);
 });
 
 test('selectJobs: a cut job list is never "all selected", so a filter does not fall back to rerun-failed-jobs', () => {

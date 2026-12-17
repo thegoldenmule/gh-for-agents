@@ -33,11 +33,11 @@ export interface Subject {
   headSha: string;
   defaultBranch: string;
   summary: CiSummary;
-  /** Considered checks (ci.ignore applied). */
+  /** Considered checks: ci.ignore applied. */
   checks: Check[];
   /**
-   * The checks ci.ignore removed, kept out of `summary` and `checks`. ci rerun counts their red jobs when it
-   * targets a run: rerun-failed-jobs reruns them too.
+   * The checks ci.ignore removed. ci rerun never picks them, but GitHub's rerun-failed-jobs reruns a
+   * run's ignored failed jobs too, so it must see them.
    */
   ignoredChecks: Check[];
   runs: Record<string, Pick<WorkflowRunInfo, 'workflowId'>>;
@@ -74,7 +74,7 @@ export function jobCheck(j: ActionsJob, repo: RepoRef): Check {
     jobId: j.id,
     attempt: j.run_attempt ?? null,
     url: j.html_url ?? `https://${repo.host}/${repo.owner}/${repo.name}/actions/runs/${j.run_id}/job/${j.id}`,
-    startedAt: j.started_at ?? null,
+    startedAt: j.started_at ?? (j.status === 'waiting' ? j.created_at : null) ?? null,
     completedAt: j.completed_at ?? null,
   };
 }
@@ -94,20 +94,22 @@ export async function readSubject(
 async function prSubject(ctx: Context, resolved: ResolvedRepo, number: number, ignore: IgnoreRules): Promise<Subject> {
   let snapshot: Awaited<ReturnType<typeof fetchCiSnapshot>>;
   try {
-    snapshot = await fetchCiSnapshot({ gh: ctx.gh, repo: resolved.repo, number, ignore, warn: ctx.warn });
+    // Read without ci.ignore, then split here, so the ignored checks are kept (Subject.ignoredChecks).
+    snapshot = await fetchCiSnapshot({ gh: ctx.gh, repo: resolved.repo, number, warn: ctx.warn });
   } catch (e) {
     throw enrichNotFound(e, resolved, `PR #${number}`);
   }
   const ref = formatPrRef(resolved.repo, snapshot.number);
+  const split = splitIgnored(snapshot.checks, ignore);
   return {
     ref,
     arg: ref,
     target: ref,
     headSha: snapshot.headSha,
     defaultBranch: snapshot.defaultBranch,
-    summary: snapshotSummary(snapshot),
-    checks: snapshot.checks,
-    ignoredChecks: snapshot.ignoredChecks,
+    summary: snapshotSummary({ ...snapshot, checks: split.checks, ignored: split.ignored }),
+    checks: split.checks,
+    ignoredChecks: split.ignoredChecks,
     runs: snapshot.runs,
     jobsByRun: new Map(),
     jobsTruncated: new Set(),
@@ -136,6 +138,14 @@ function rejectedChecks(
   return out;
 }
 
+/** Split checks into considered and ignored by ci.ignore. */
+function splitIgnored(all: readonly Check[], ignore: IgnoreRules) {
+  const checks: Check[] = [];
+  const ignoredChecks: Check[] = [];
+  for (const c of all) (ignoreRuleFor(c, ignore) ? ignoredChecks : checks).push(c);
+  return { checks, ignoredChecks, ignored: ignoredChecks.map((c) => c.name) };
+}
+
 /** Checks from job lists (plus rejected runs), ci.ignore applied, with the summary over them. */
 function fromJobs(
   repo: RepoRef,
@@ -144,10 +154,7 @@ function fromJobs(
   ignore: IgnoreRules,
   rejected: readonly Check[] = [],
 ) {
-  const all = [...jobs.map((j) => jobCheck(j, repo)), ...rejected];
-  const checks = all.filter((c) => !ignoreRuleFor(c, ignore));
-  const ignoredChecks = all.filter((c) => ignoreRuleFor(c, ignore));
-  const ignored = ignoredChecks.map((c) => c.name);
+  const { checks, ignoredChecks, ignored } = splitIgnored([...jobs.map((j) => jobCheck(j, repo)), ...rejected], ignore);
   return { checks, ignoredChecks, summary: summariseCi({ headSha, checks, ignored }) };
 }
 

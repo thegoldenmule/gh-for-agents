@@ -180,17 +180,26 @@ foreground with `--foreground`, which returns within 9 minutes (exit 15 if CI
 hasn't settled; it re-runs the identical command, which resumes). A second wait
 on the same PR follows the first instead of polling again. `ghx pr land <pr>`
 waits until the PR is mergeable and then merges it.
+A deployment approval returns `awaiting-approval` (exit 16) with the environment and run URL in
+`results[].approvals` for `ci wait` or `wait.approvals` for PR-head checks in `pr land`.
+In first-failure mode, a new unshared failure returns exit 10 first. Re-run to see the approval.
+In settled and mergeable modes, including `pr land`, an unshared failure alongside a gate returns exit 10
+with reason `red-while-gated` and a `ghx ci why` command. Use `--through-approval` to wait for settlement. GitHub provides no mapping from pending deployments to individual jobs.
+When a run waits on several environments, each environment lists the same considered waiting jobs for that run.
 
 Where the base branch has a merge queue (a ruleset's "Require merge queue"),
 GitHub refuses a direct merge, so `ghx pr merge` adds the PR to the queue
 instead, pinned to the evaluated head, and reports `queued: true`. `ghx pr land`
 then keeps waiting until the queue has merged the PR (`outcome: merged`) or
 removed it (`outcome: queue-dropped`, exit 9), with the same `--foreground` and
-exit 15 behavior. The queue decides how it merges, so `--method` must name the
-queue's method; `ghx pr status` shows it in `merge.queue`, with the PR's state
-and position in the queue. When `merge.queue.required` and
-`merge.allowedMethods` has `merge.queue.method`, `merge.ready` previews landing
-with it.
+exit 15 behavior. A deployment approval on the merge group returns exit 16 with
+the PR still queued and the run URL in top-level `approvals[].url`. Use
+`--through-approval` to keep waiting through gates on both the PR head and the
+merge group. The final land document keeps the observed merge-group approvals.
+The queue decides how it merges, so `--method` must name the queue's method.
+`ghx pr status` shows it in `merge.queue`, with the PR's state and position.
+When `merge.queue.required` and `merge.allowedMethods` has `merge.queue.method`,
+`merge.ready` previews landing with it.
 
 Before turning a queue on, run `ghx doctor --merge-queue`. This read-only
 preflight of the default branch fails `QUEUE_NO_REQUIRED_CHECKS` when the

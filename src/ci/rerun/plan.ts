@@ -20,7 +20,8 @@
 // rerun-failed-jobs reruns an ignored failed job too, so a run's `red` counts its ignored red jobs. A run
 // whose only red jobs are ignored is not rerun (#16). Without --job or --flaky, a run with one considered
 // red job and ignored ones reruns that job alone (jobs/{id}/rerun), so the ignored failure is not rerun;
-// with two or more, the run's failed jobs, ignored ones included (RERUN_INCLUDES_IGNORED).
+// with two or more, the run's failed jobs, ignored ones included (RERUN_WIDENED naming them as `extra`,
+// and RERUN_INCLUDES_IGNORED).
 import { GhxError } from '../../core/errors.ts';
 import { type RepoRef, repoSlug } from '../../gh/types.ts';
 import type { Check, CiSummary, Flake } from '../../schemas/ci.ts';
@@ -379,8 +380,11 @@ export interface RerunAction {
 export interface SelectInput {
   ref: string;
   headSha: string;
-  /** --job given. */
-  byJob: boolean;
+  /**
+   * --job given. With --job or --flaky, one selected job short of the run's red jobs is rerun alone; without
+   * them, only when the rest are ignored (a cut job list alone still reruns the run's failed jobs).
+   */
+  byJob?: boolean;
   /** --flaky: flake per job id (a job missing here was not assessed and is not a candidate). */
   flake: ReadonlyMap<number, Flake> | null;
 }
@@ -411,7 +415,7 @@ export function selectJobs(groups: readonly RunGroup[], i: SelectInput): Selecti
       ? selected.map((c) => ({ job: c.name, jobId: c.jobId, ...(flake.get(c.jobId) as Flake) }))
       : null;
     const base = { runId: g.runId, workflow: g.workflow, previousAttempt: g.attempt, url: g.url, flake: evidence };
-    const filtered = i.byJob || flake !== null;
+    const filtered = i.byJob === true || flake !== null;
     // Over every red job of the run, ignored ones included: rerun-failed-jobs reruns them all. A cut job
     // list may hide red jobs, so it is never "all".
     const all = g.complete && selected.length === g.red.length;
@@ -440,13 +444,11 @@ export function selectJobs(groups: readonly RunGroup[], i: SelectInput): Selecti
       }
       continue;
     }
-    if (filtered && !all) {
+    if (!all) {
+      // More than was selected: other --job matches' runs, or (any selection) the ignored red jobs.
       const names = new Set(selected.map((c) => c.jobId));
-      widened.push({
-        runId: g.runId,
-        selected: selected.map((c) => c.name),
-        extra: g.red.filter((c) => !names.has(c.jobId)).map((c) => c.name),
-      });
+      const extra = g.red.filter((c) => !names.has(c.jobId)).map((c) => c.name);
+      if (extra.length > 0) widened.push({ runId: g.runId, selected: selected.map((c) => c.name), extra });
     }
     if (g.ignored.length > 0) includesIgnored.push({ runId: g.runId, ignored: g.ignored.map((c) => c.name) });
     actions.push({ ...base, method: 'failed-jobs', jobId: null, jobs: g.red.map((c) => c.name) });
