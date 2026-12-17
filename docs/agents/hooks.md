@@ -84,6 +84,14 @@ It registers with matcher `Bash|Monitor`.
 
 **It judges the words bash passes, after brace expansion.** Bash expands unquoted braces before gh runs, so `gh {pr,merge,1} --squash` is `gh pr merge 1 --squash`, and `gh api -X PUT repos/o/r/pulls/1/{merge,}` calls the merge endpoint. The hook follows bash 5.2's rules: comma lists, sequences (`{1..3}`, `{01..10..2}`, `{a..e}`), nesting, text before and after the braces, and several braces in one word, in the command word too. Braces in quotes or after a backslash, `${…}`, `{}` and `{a}` stay as typed, and so do the assignments in front of a command (`X={a,b} cmd`). A denial quotes the command as typed and as expanded. One word may expand to at most 1024 words, and one command to 16,384, within a step budget. When an expansion runs past those limits, or is one the hook does not model (a letter range through `\` or a backquote, a number past 32 bits, a line continuation inside the word), the hook can't tell what runs. If that expansion is in a gh call, an `eval`, a shell, or the words that pick the command, it denies the call in every mode, as a wrapped write. Elsewhere, as in `echo {1..5000}`, it changes nothing. Zsh, which expands braces differently, is not modeled.
 
+**It reads heredocs and substitutions as bash does.**
+
+- **Heredocs.** The delimiter is any word after `<<` or `<<-`, with its quotes removed (`'E F'`, `"$E"`, `\$E`, `$'E\x4fF'`, `1`). The body ends only at a line that is exactly the delimiter (after leading tabs, for `<<-`). The body is data unless a shell reads it (`bash <<'EOF'`), but when no part of the delimiter word is quoted, the body's `$(…)` and backquotes run, so the hook checks them. If the hook can't read a delimiter word as bash does (none at all, a substitution or `${…}` in it, an odd `$'…'` escape), or a body has no delimiter line, it can't tell what runs after it. It then denies the call in every mode.
+- **Substitutions.** An unquoted `$(…)` or backquote stays part of the word that holds it, and the hook checks the commands inside it too.
+- **Computed command names.** When the shell computes a command's name (`$GH`, `"$GH"`, `g$(:)h`, ``g`:`h``, `$'gh'`, a glob such as `/usr/bin/g?`), the hook judges the call as if it were gh. If it would then be a raw gh write that ghx wraps, the hook denies it in every mode. So `"$EDITOR" file` and `$PYTHON script.py` still run, and so does a path that ends in `/ghx`.
+- **Computed gh commands.** When the shell computes a gh call's command group, or its verb under `pr` or `run` (`gh pr "$V" 1`, `gh pr $(echo merge) 1`), the hook can't tell which command runs. It denies the call in every mode. `gh api` endpoints and other arguments (`gh pr view "$PR"`) are not affected.
+- **Scanner errors.** If the scanner can't read a command at all (an internal error, such as deep nesting), the hook denies the call instead of failing open.
+
 In a configured repo it handles these cases:
 
 | Tool call | Reply |
