@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { allowlistFrom } from '../../src/hook/allow.ts';
 import { decideHookRule, type HookOutput, runHook } from '../../src/hook/rules.ts';
-import { scanShell } from '../../src/hook/shell.ts';
+import { ansiC, scanShell } from '../../src/hook/shell.ts';
 import { FakeClock } from '../helpers/fake-clock.ts';
 import { runInProcess } from '../helpers/harness.ts';
 
@@ -718,6 +718,14 @@ test('fuzz: the write rule never throws, and runHook always answers null or JSON
     'frobnicate',
     'constructor',
     '__proto__',
+    "$'",
+    '\\u0050',
+    '\\x50',
+    '\\120',
+    '\\U',
+    '\\0',
+    '"$O"',
+    'owner=$O',
   ];
   let seed = 11;
   const rand = (n: number): number => {
@@ -777,7 +785,9 @@ test('scanShell marks the words the shell would still rewrite', () => {
     ['gh api graphql -f query=${Q}', ['query=${Q}']],
     ['gh api repos/{owner}/{repo}/pulls -f x=*', ['repos/{owner}/{repo}/pulls', 'x=*']],
     ['gh api ~/x', ['~/x']],
-    ["gh api graphql -f query=$'mutation'", ['query=$mutation']],
+    // ANSI-C quoting is static: decoded as bash does, and literal unless a NUL makes it uncertain.
+    ["gh api graphql -f query=$'mutation'", undefined],
+    ["gh api graphql -f query=$'a\\x50\\0b'", ['query=aPb']],
   ];
   for (const [c, want] of cases) {
     const inv = scanShell(c).invocations[0];
@@ -812,6 +822,98 @@ test('a GraphQL document the shell would still rewrite is not provably a query; 
   assertStopped(`gh api graphql -f query="mutation { addStar(input: {starrableId: \\"$ID\\"}) { x } }"`, {
     allow: ['mutation addStar'],
   });
+});
+
+test("ansiC decodes a $'…' body as bash does", () => {
+  const body = (b: string) => ansiC(`${b}'`, 0);
+  assert.deepEqual(body('a\\x50b'), { text: 'aPb', end: 6, certain: true });
+  assert.equal(body('\\120\\u0050\\U00000050\\x50').text, 'PPPP');
+  assert.equal(body('\\a\\b\\e\\E\\f\\n\\r\\t\\v\\\\\\\'\\"\\?').text, '\x07\b\x1b\x1b\f\n\r\t\v\\\'"?');
+  assert.equal(body('\\cA\\z\\x\\u').text, '\x01\\z\\x\\u');
+  assert.equal(body('\\x500').text, 'P0', '\\x takes at most two digits');
+  assert.equal(body('\\u00500').text, 'P0', '\\u takes at most four');
+  assert.equal(body('\\1201').text, 'P1', 'octal takes at most three');
+  assert.equal(body('a\\0b').certain, false, 'a NUL ends the word in bash');
+  assert.equal(body('\\U00110000').certain, false);
+  assert.deepEqual(ansiC('unterminated\\', 0), { text: 'unterminated\\', end: 13, certain: true });
+});
+
+test("escapes do not hide a wrapped mutation: JSON \\u in an --input body, ANSI-C $'…', shell backslashes", () => {
+  const allow = ['mutation addStar', 'POST graphql.json'];
+  const json = '{"query":"mutation { merge\\u0050ullRequest(input:{pullRequestId:\\"PR_1\\"}){clientMutationId} }"}';
+  for (const c of [
+    `gh api graphql --input - <<'EOF'\n${json}\nEOF`,
+    `gh api graphql --input - <<EOF\n${json}\nEOF`,
+    `gh api graphql --input - <<< '${json}'`,
+    `echo '${json}' | gh api graphql --input -`,
+    `printf '%s' '${json}' | gh api https://api.github.com/graphql --input -`,
+    `EP=graphql; echo '${json}' | gh api "$EP" --input -`,
+    `gh api graphql --input - <<< "{\\"query\\":\\"mutation { merge\\\\u0050ullRequest }\\"}"`,
+    `gh api graphql --input - <<'EOF'\n{"query":"mutation { \\u006d\\u0065rgePullRequest }"}\nEOF`,
+    // ANSI-C quoting, in the argv and in a variable set earlier in the command.
+    `gh api graphql -f query=$'mutation { merge\\x50ullRequest(input:{}) { x } }'`,
+    `gh api graphql -f query=$'mutation { merge\\120ullRequest(input:{}) { x } }'`,
+    `gh api graphql -f query=$'mutation { merge\\u0050ullRequest(input:{}) { x } }'`,
+    `gh api graphql -f query=$'mutation { merge\\U00000050ullRequest(input:{}) { x } }'`,
+    `gh api graphql -f query=$'mutation { mergeP\\0ullRequest }'`,
+    `Q=$'mutation { merge\\x50ullRequest }'; gh api graphql -f query="$Q"`,
+    `Q=merge\\PullRequest; gh api graphql -f query="mutation { $Q }"`,
+    `Q=merge\\\nPullRequest; gh api graphql -f query="mutation { $Q }"`,
+  ]) {
+    assertWrapped(c, { allow }, /mergePullRequest|ghx pr merge/);
+  }
+  // A JSON or shell escape in an inline query is GraphQL text, which has no name escapes: the server reads
+  // `merge\u0050ullRequest` as a syntax error, so it stays a request the hook cannot read.
+  assertStopped(`gh api graphql -f query='mutation { merge\\u0050ullRequest }'`, { allow });
+  // ANSI-C quoting makes a static query provable.
+  assertSilent(`gh api graphql -f query=$'query { viewer { login } }\\n'`);
+});
+
+test('the whole-command scan runs only when the query, the endpoint or the --input source is hidden', () => {
+  // An expanded word that is plainly another field or flag hides nothing: the inline query decides.
+  for (const c of [
+    `gh api graphql -F owner="$OWNER" -f query='query($owner: String!) { repositoryOwner(login: $owner) { id } }' | jq '.addComment'`,
+    `gh api graphql -F owner="$OWNER" -f query='query { viewer { login } }' && echo mergePullRequest`,
+    `gh api graphql -H "Authorization: bearer $T" -f query='query { viewer { login } }'; echo addComment`,
+    `gh api graphql --jq ".data.$K" -f query='query { viewer { login } }'; echo addComment`,
+    `gh api graphql -Fowner="$O" --field=name="$N" -f query='query { viewer { login } }'; echo addComment`,
+  ]) {
+    assertSilent(c);
+  }
+  // A hidden query, endpoint or body still sends the scan over the whole command.
+  for (const c of [
+    `Q='mutation { addComment }'; gh api graphql -F owner="$O" -f query="$Q"`,
+    `Q='mutation { addComment }'; gh api graphql -f "$F" -f owner=o; echo $Q`,
+    `gh api graphql -f "query=$Q" -F owner=o; Q='addComment'`,
+    `gh api graphql -f 'query[]'="$Q"; Q=addComment`,
+    `EP='graphql?query=mutation{addComment}'; gh api "$EP" -X POST -f query='query { a }'`,
+    `gh api graphql --input "$F"; echo addComment`,
+    `gh api graphql -F owner="$O"; echo addComment`,
+  ]) {
+    assertWrapped(c, {}, /addComment|ghx pr comment/);
+  }
+});
+
+test('the whole-command scan is linear: many hidden calls in a long command stay fast', () => {
+  const pad = `echo ${'w '.repeat(50_000)}`;
+  const cases = [
+    `${'gh api graphql --input x; '.repeat(2000)}${pad}; gh pr merge 7 --squash`,
+    `${'gh api graphql -F query=@q.graphql; '.repeat(2000)}${pad}; gh issue delete 1 --yes`,
+    `${'gh api graphql -f query="$Q"; '.repeat(2000)}${pad}\\u0050`,
+    `${'gh api graphql --input x; '.repeat(2000)}${pad}; gh api graphql --input - <<< 'merge\\u0050ullRequest'`,
+  ];
+  for (const c of cases) {
+    // Warm up once, then take the best of three, so a slow CI machine does not flake it.
+    rule(c, 'deny');
+    let best = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < 3; i++) {
+      const t = performance.now();
+      for (const mode of MODES) rule(c, mode);
+      best = Math.min(best, performance.now() - t);
+    }
+    // Quadratic, these took 6 s or more each; linear, about 100 ms per mode here.
+    assert.ok(best < 1500, `${Math.round(best)} ms for ${c.length} bytes: ${c.slice(0, 40)}…`);
+  }
 });
 
 test('prototype names in a gh command never make the hook throw, so a later write is still caught', () => {

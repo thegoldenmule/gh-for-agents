@@ -7,27 +7,9 @@ import { type ApiCallShape, apiPath, apiShape, isGraphqlMutation, readApiPath } 
 import { ghCall, ghVerbReads, WRAPPED_WRITES } from '../passthrough/policy.ts';
 import { type Allowlist, EMPTY_ALLOWLIST, isGraphqlPath, PLAIN_SEGMENT, STOPPED_GH_GROUPS } from './allow.ts';
 import { graphqlOps, lexGraphql } from './graphql.ts';
+import { WRAPPED_MUTATIONS } from './wrapped-mutations.ts';
 
-/**
- * GraphQL mutations ghx has a command for, and that command: the hook denies them in every mode, as it
- * does `gh pr merge` and `gh api -X PUT …/merge`.
- */
-export const WRAPPED_MUTATIONS: ReadonlyMap<string, string> = new Map([
-  ['mergePullRequest', 'pr merge'],
-  ['enablePullRequestAutoMerge', 'pr merge'],
-  ['enqueuePullRequest', 'pr merge'],
-  ['createPullRequest', 'pr create'],
-  ['updatePullRequest', 'pr edit'],
-  ['markPullRequestReadyForReview', 'pr ready'],
-  ['convertPullRequestToDraft', 'pr ready'],
-  ['addComment', 'pr comment'],
-  ['closePullRequest', 'pr comment'],
-  ['addPullRequestReview', 'pr review'],
-  ['submitPullRequestReview', 'pr review'],
-  ['addPullRequestReviewComment', 'pr review'],
-  ['addPullRequestReviewThread', 'pr review'],
-  ['resolveReviewThread', 'pr resolve'],
-]);
+export { WRAPPED_MUTATIONS };
 
 /** A raw write the hook stops. */
 export interface WriteFinding {
@@ -95,9 +77,12 @@ export function apiWrite(
   const endpointPath = shape.endpoint === undefined ? undefined : apiPath(shape.endpoint);
   const graphql = endpointPath !== undefined && isGraphqlPath(endpointPath);
   if (graphql || isApiWrite(shape)) {
+    const rewritten = new Set(expanded);
     // An endpoint the hook cannot place, or one the shell still rewrites ("$EP"), may be graphql.
-    const unplaced = shape.ambiguous || endpointPath === undefined || expanded.includes(shape.endpoint ?? '');
-    const wrapped = wrappedInRequest(shape, graphql || unplaced ? hiddenDocument(raw, shape, expanded, script) : '');
+    const endpointHidden = shape.endpoint !== undefined && rewritten.has(shape.endpoint);
+    const unplaced = shape.ambiguous || endpointPath === undefined || endpointHidden;
+    const hidden = (graphql || unplaced) && (endpointHidden || documentHidden(raw, shape, rewritten));
+    const wrapped = wrappedInRequest(shape, hidden ? script : '');
     if (wrapped !== undefined) return wrapped;
   }
   if (shape.ambiguous || shape.endpoint === undefined) {
@@ -133,26 +118,80 @@ function wrappedName(doc: string): string | undefined {
 
 const WORD = /[_A-Za-z][_0-9A-Za-z]*/g;
 
+/** gh api flags whose value is never the document: `-H "Authorization: $T"` hides nothing. */
+const NOT_DOCUMENT = /^(?:-[HqtpX]|--(?:header|jq|template|preview|hostname|cache|method)(?:=|$))/;
+/** A field word whose key is spelled out: `owner=$O`, `-Fowner=$O`, `--field=owner=$O`, `query[]=$Q`. */
+const FIELD_KEY = /^(?:-[fF]|--(?:raw-)?field=)?([\w.-]+)(?:\[[^\]$`]*\])*=/;
+
 /**
- * Where else a GraphQL request's document may be spelled out: the whole command (`script`) when the
- * argv does not hold it, because it comes from --input (a heredoc, a here-string, a file written earlier
- * in the command), a -F query=@file, a word the shell still expands (`query="$Q"` after `Q='…'`), or
- * there is no query field at all. Empty when the argv holds the whole document.
+ * Is the request's GraphQL document out of the argv's sight? Its source is --input (a heredoc, a
+ * here-string, a pipe, a file), a -F query=@file, a word the shell still rewrites that is or may be a
+ * query field (`query="$Q"`, `"$F"`), or there is no query field at all. An expanded word that is plainly
+ * another field (`-F owner="$O"`) or another flag's value (`-H "$H"`) hides nothing.
  */
-function hiddenDocument(
-  raw: readonly string[],
-  shape: ApiCallShape,
-  expanded: readonly string[],
-  script: string,
-): string {
+function documentHidden(raw: readonly string[], shape: ApiCallShape, rewritten: ReadonlySet<string>): boolean {
+  if (shape.input) return true;
   const queries = shape.fieldList.filter((f) => f.key === 'query' || f.key.startsWith('query['));
-  const rewritten = new Set(expanded);
-  const hidden =
-    shape.input ||
-    queries.length === 0 ||
-    queries.some((q) => q.typed && q.value.startsWith('@')) ||
-    raw.some((w) => rewritten.has(w));
-  return hidden ? script : '';
+  if (queries.length === 0 || queries.some((q) => q.typed && q.value.startsWith('@'))) return true;
+  if (rewritten.size === 0) return false;
+  return raw.some((w, i) => {
+    if (!rewritten.has(w)) return false;
+    const prev = raw[i - 1] ?? '';
+    if (NOT_DOCUMENT.test(w) || (NOT_DOCUMENT.test(prev) && !prev.includes('='))) return false;
+    const key = FIELD_KEY.exec(w)?.[1];
+    return key === undefined || key === 'query';
+  });
+}
+
+/** Text with every backslash escape a shell or JSON could decode replaced by what it may stand for. */
+function unescaped(text: string): string {
+  return text.replace(
+    /\\+(?:([uU])([0-9A-Fa-f]{1,8})|x([0-9A-Fa-f]{1,2})|([0-7]{1,3})|\n|(.))/g,
+    (
+      _m,
+      u: string | undefined,
+      uh: string | undefined,
+      xh: string | undefined,
+      oct: string | undefined,
+      other: string | undefined,
+    ) => {
+      const code =
+        uh !== undefined
+          ? Number.parseInt(u === 'u' ? uh.slice(0, 4) : uh, 16)
+          : xh !== undefined
+            ? Number.parseInt(xh, 16)
+            : oct !== undefined
+              ? Number.parseInt(oct, 8) & 0xff
+              : undefined;
+      if (code !== undefined) {
+        const rest = u === 'u' && uh !== undefined ? uh.slice(4) : '';
+        return (code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : ' ') + rest;
+      }
+      if (other === undefined) return ''; // a line continuation
+      return /[abefnrtv]/.test(other) ? ' ' : other;
+    },
+  );
+}
+
+/** The first name of WRAPPED_MUTATIONS among `text`'s words. */
+function firstWrappedWord(text: string): string | undefined {
+  for (const m of text.matchAll(WORD)) if (WRAPPED_MUTATIONS.has(m[0])) return m[0];
+  return undefined;
+}
+
+let lastScript: { script: string; hit: string | undefined } | undefined;
+
+/**
+ * A mutation ghx wraps named anywhere in the command: as written, or once its escapes are decoded (a JSON
+ * `\u0050` in an --input body, which GitHub decodes; a `\x50` in a `$'…'` assigned earlier). Memoized on
+ * the last command, so many hidden invocations in one command cost one scan, in both of the hook's passes.
+ */
+function wrappedInScript(script: string): string | undefined {
+  if (lastScript?.script !== script) {
+    const hit = firstWrappedWord(script) ?? (script.includes('\\') ? firstWrappedWord(unescaped(script)) : undefined);
+    lastScript = { script, hit };
+  }
+  return lastScript.hit;
 }
 
 /**
@@ -174,7 +213,7 @@ function wrappedInRequest(shape: ApiCallShape, elsewhere: string): WriteFinding 
     );
   }
   const names = texts.map(wrappedName);
-  if (elsewhere !== '') names.push(elsewhere.match(WORD)?.find((w) => WRAPPED_MUTATIONS.has(w)));
+  if (elsewhere !== '') names.push(wrappedInScript(elsewhere));
   for (const name of names) {
     const command = name === undefined ? undefined : WRAPPED_MUTATIONS.get(name);
     if (name !== undefined && command !== undefined) {
@@ -219,7 +258,8 @@ function graphqlWrite(
   // The word that carries the document: the shell may still rewrite it ($VAR, `…`, "\x"), so what gh sends
   // is not what the hook reads.
   const suffix = `${q.key}=${q.value}`;
-  if (raw.some((w) => w.endsWith(suffix) && expanded.includes(w))) {
+  const rewritten = new Set(expanded);
+  if (raw.some((w) => rewritten.has(w) && w.endsWith(suffix))) {
     return unknown('the query holds a shell expansion ($VAR, $(…), `…`) whose value the hook cannot see');
   }
   if (ops === undefined) {
@@ -297,7 +337,9 @@ export function wrappedMutation(
 export function withoutEscapes(raw: readonly string[]): readonly string[] {
   if (raw[0] !== 'api') return raw;
   const escapes = apiShape(raw).escapeFlags;
-  return escapes.length === 0 ? raw : raw.filter((_, i) => !escapes.includes(i));
+  if (escapes.length === 0) return raw;
+  const drop = new Set(escapes);
+  return raw.filter((_, i) => !drop.has(i));
 }
 
 /** The write rule's finding for one gh invocation's argv (without 'gh'), or undefined. */

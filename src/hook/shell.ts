@@ -159,6 +159,80 @@ function backquoteEnd(src: string, j: number): number {
   return Math.min(k, src.length);
 }
 
+const SIMPLE_ESCAPES: Readonly<Record<string, string>> = {
+  a: '\x07',
+  b: '\b',
+  e: '\x1b',
+  E: '\x1b',
+  f: '\f',
+  n: '\n',
+  r: '\r',
+  t: '\t',
+  v: '\v',
+  '\\': '\\',
+  "'": "'",
+  '"': '"',
+  '?': '?',
+};
+
+/**
+ * The body of a bash `$'…'` word from `start` (just past the opening quote) to its closing quote, decoded
+ * as bash does: \a \b \e \f \n \r \t \v \\ \' \" \?, \NNN octal, \xHH, \uHHHH, \UHHHHHHHH and
+ * \cX; any other backslash stays. `end` is the closing quote's index. `certain` is false when the
+ * result depends on the shell (a NUL, which ends the word in bash, or a code point out of range), so
+ * the caller treats the word as one the shell rewrites.
+ */
+export function ansiC(src: string, start: number): { text: string; end: number; certain: boolean } {
+  let text = '';
+  let certain = true;
+  let i = start;
+  const hex = (from: number, max: number): string => {
+    let j = from;
+    while (j < from + max && j < src.length && /[0-9A-Fa-f]/.test(src[j] as string)) j++;
+    return src.slice(from, j);
+  };
+  while (i < src.length && src[i] !== "'") {
+    const c = src[i] as string;
+    if (c !== '\\' || i + 1 >= src.length) {
+      text += c;
+      i++;
+      continue;
+    }
+    const e = src[i + 1] as string;
+    let code: number | undefined;
+    let used = 2;
+    if (Object.hasOwn(SIMPLE_ESCAPES, e)) {
+      text += SIMPLE_ESCAPES[e];
+      i += 2;
+      continue;
+    }
+    if (/[0-7]/.test(e)) {
+      let j = i + 1;
+      while (j < i + 4 && j < src.length && /[0-7]/.test(src[j] as string)) j++;
+      code = Number.parseInt(src.slice(i + 1, j), 8) & 0xff;
+      used = j - i;
+    } else if (e === 'x' || e === 'u' || e === 'U') {
+      const digits = hex(i + 2, e === 'x' ? 2 : e === 'u' ? 4 : 8);
+      if (digits !== '') {
+        code = Number.parseInt(digits, 16);
+        used = 2 + digits.length;
+      }
+    } else if (e === 'c' && i + 2 < src.length) {
+      code = (src[i + 2] as string).charCodeAt(0) & 0x1f;
+      used = 3;
+    }
+    if (code === undefined) {
+      text += c + e;
+      i += 2;
+      continue;
+    }
+    if (code === 0 || code > 0x10ffff) certain = false;
+    else text += String.fromCodePoint(code);
+    i += used;
+  }
+  return { text, end: Math.min(i, src.length), certain };
+}
+
 /**
  * Split into simple commands, noting pipes. Heredoc bodies are data on the command they feed, not commands.
  * `nested` lexes the inside of a `$(` from `start` and stops at its unmatched `)`.
@@ -207,6 +281,15 @@ function segments(src: string, start = 0, nested = false): Lexed {
         inToken = true;
         i++;
       }
+      continue;
+    }
+    if (c === '$' && next === "'") {
+      // ANSI-C quoting: static, so the word stays literal once decoded, unless the decoding is uncertain.
+      const q = ansiC(src, i + 2);
+      quote();
+      cur += q.text;
+      if (!q.certain) literal = false;
+      i = q.end;
       continue;
     }
     if (c === "'") {
