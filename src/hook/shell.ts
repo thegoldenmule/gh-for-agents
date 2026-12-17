@@ -1,7 +1,8 @@
 // A small, forgiving shell scanner (03 M12.2, M12.4): finds the simple commands inside a Bash or
 // Monitor command string, so the PreToolUse hook and the acceptance scorer agree on what counts as a
 // gh call, a pipe, a sleep or a loop. It is not a shell parser: it splits on operators outside quotes,
-// strips env assignments and common wrappers (timeout, watch, env, nohup, perl alarm, xargs), and
+// strips env assignments and common wrappers (timeout, watch, env, nice, stdbuf, nohup, perl alarm, xargs,
+// parallel; find -exec's command is listed too), and
 // rescans `bash -c '…'` and `eval '…'` scripts and `"$(…)"` inside double quotes. Heredoc bodies are data
 // (`cat > x.sh <<'EOF'`) unless a shell reads them as its script (`bash <<'EOF'`). Anything it can't
 // follow (`cat <<'EOF' | bash`) is simply not matched. Each command word goes through bash's brace
@@ -26,6 +27,18 @@ export interface Invocation {
    * expansion is in the words that pick its command: argv may not be what bash runs. The hook fails closed.
    */
   uncertain?: true;
+  /** Words a wrapper fills in from its input: xargs, parallel, find -exec. */
+  fed?: Fed;
+}
+
+/**
+ * How a wrapper adds words to the command it runs: at the end (`xargs gh pr` with `merge 1` on stdin), or
+ * where a placeholder stands (`xargs -I{} gh pr view {}`, find -exec's `{}`). A word containing a hole is
+ * not the word that runs.
+ */
+export interface Fed {
+  append: boolean;
+  holes: readonly string[];
 }
 
 export interface ShellScan {
@@ -561,8 +574,73 @@ function skipFlags(words: Token[], i: number, valueFlags: ReadonlySet<string>): 
 
 const TIMEOUT_FLAGS = new Set(['-s', '--signal', '-k', '--kill-after']);
 const WATCH_FLAGS = new Set(['-n', '--interval', '-d', '--differences']);
-const ENV_FLAGS = new Set(['-u', '--unset', '-C', '--chdir', '-S', '--split-string']);
-const XARGS_FLAGS = new Set(['-I', '-n', '-P', '-L', '-d', '-E', '-s', '-a']);
+const ENV_FLAGS = new Set(['-u', '--unset', '-C', '--chdir']);
+const NICE_FLAGS = new Set(['-n', '--adjustment']);
+const STDBUF_FLAGS = new Set(['-i', '-o', '-e', '--input', '--output', '--error']);
+const SUDO_FLAGS = new Set(['-u', '--user', '-g', '--group', '-C', '--close-from', '-D', '--chdir', '-p']);
+for (const f of ['--prompt', '-r', '--role', '-t', '--type', '-U', '--other-user', '-T', '--command-timeout'])
+  SUDO_FLAGS.add(f);
+const XARGS_FLAGS = new Set(['-n', '-P', '-L', '-d', '-E', '-s', '-a', '--max-args', '--max-procs']);
+for (const f of ['--max-lines', '--delimiter', '--arg-file', '--max-chars', '--process-slot-var']) XARGS_FLAGS.add(f);
+const PARALLEL_FLAGS = new Set(['-j', '--jobs', '-P', '--max-procs', '-S', '--sshlogin', '--sshloginfile']);
+for (const f of [
+  ...['--slf', '-a', '--arg-file', '-d', '--delimiter', '-E', '--colsep', '-C', '-n', '--max-args', '-N', '-L'],
+  ...['--max-lines', '-s', '--max-chars', '--tmpdir', '--joblog', '--results', '--res', '--tagstring', '--timeout'],
+  ...['--retries', '--delay', '--load', '--memfree', '--basefile', '--bf', '--return', '--workdir', '--wd', '--env'],
+  ...['--halt', '--sshdelay', '--arg-sep', '--arg-file-sep', '--termseq', '--nice', '--shebang-wrap'],
+])
+  PARALLEL_FLAGS.add(f);
+/** find's actions that run a command, up to `;` (or `{} +`). */
+const FIND_EXEC = new Set(['-exec', '-execdir', '-ok', '-okdir']);
+/** How many commands inside commands (find -exec find -exec …) the scanner follows. */
+const MAX_INNER = 8;
+
+/**
+ * env's flags from `i`: where its command starts, and the -S/--split-string text, which env splits into
+ * words that go in front of the rest (`env -S 'gh pr merge' 1`).
+ */
+function envFlags(words: Token[], i: number): { next: number; split?: string } {
+  while (i < words.length) {
+    const t = (words[i] as Token).text;
+    if (t === '--') return { next: i + 1 };
+    if (!t.startsWith('-') || t === '-') return { next: i };
+    if (t === '--split-string') return { next: i + 2, split: words[i + 1]?.text ?? '' };
+    if (t.startsWith('--split-string=')) return { next: i + 1, split: t.slice('--split-string='.length) };
+    const m = /^-[iv0]*S(.*)$/s.exec(t);
+    if (m)
+      return m[1] === '' ? { next: i + 2, split: words[i + 1]?.text ?? '' } : { next: i + 1, split: m[1] as string };
+    i += ENV_FLAGS.has(t) ? 2 : 1;
+  }
+  return { next: i };
+}
+
+/** xargs's or parallel's flags from `i`: where its command starts, and its -I/-i/--replace string. */
+function replaceFlags(
+  words: Token[],
+  i: number,
+  valueFlags: ReadonlySet<string>,
+): { next: number; replace: string | undefined } {
+  let replace: string | undefined;
+  while (i < words.length) {
+    const t = (words[i] as Token).text;
+    if (t === '--') return { next: i + 1, replace };
+    if (!t.startsWith('-') || t === '-') break;
+    const big = /^-[0prtx]*I(.*)$/s.exec(t);
+    const small = /^-[0prtx]*i(.*)$/s.exec(t);
+    if (big) {
+      replace = big[1] === '' ? (words[i + 1]?.text ?? '') : big[1];
+      i += big[1] === '' ? 2 : 1;
+    } else if (small || t === '--replace') {
+      replace = small?.[1] || '{}';
+      i++;
+    } else if (t.startsWith('--replace=')) {
+      replace = t.slice('--replace='.length);
+      i++;
+    } else i += valueFlags.has(t) ? 2 : 1;
+  }
+  return { next: i, replace };
+}
+
 const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh']);
 
 /** `bash`, `sh -s x`, `bash -e -o pipefail`: no script operand, so the shell runs its stdin. */
@@ -641,7 +719,31 @@ export function scanShell(command: string, depth = 0): ShellScan {
       }
       if (m[2] === '') k++; // `> file`: the bare operator also takes the next word.
     }
-    const wrappers: string[] = [];
+    return scanWords(seg, words, unsure, [], undefined, 0);
+  };
+  /** Prefix the wrappers (and input) of the command whose script an inner scan read. */
+  const mergeUnder = (inner: ShellScan, wrappers: readonly string[], fed: Fed | undefined): void => {
+    for (const inv of inner.invocations) {
+      inv.wrappers = [...wrappers, ...inv.wrappers];
+      if (fed !== undefined) inv.fed ??= fed;
+    }
+    merge(inner);
+  };
+  /**
+   * Scan the words of one command: strip its wrappers, then list it, or scan the script it runs. `outer`
+   * and `fed` come from a command that runs this one with words of its own (find -exec, xargs, parallel).
+   */
+  const scanWords = (
+    seg: Segment,
+    all: Token[],
+    unsure: ReadonlySet<Token> | undefined,
+    outer: readonly string[],
+    fedBy: Fed | undefined,
+    inner: number,
+  ): ReadonlySet<Token> => {
+    let words = all;
+    const wrappers = [...outer];
+    let fed = fedBy;
     let i = 0;
     for (;;) {
       const w = words[i];
@@ -664,14 +766,26 @@ export function scanShell(command: string, depth = 0): ShellScan {
         continue;
       }
       const b = base(t);
-      if (b === 'command' || b === 'exec' || b === 'nohup' || b === 'builtin' || b === 'sudo' || b === 'nice') {
+      if (b === 'command' || b === 'exec' || b === 'nohup' || b === 'builtin') {
         wrappers.push(b);
         i = skipFlags(words, i + 1, new Set());
         continue;
       }
+      if (b === 'sudo' || b === 'nice' || b === 'stdbuf') {
+        wrappers.push(b);
+        i = skipFlags(words, i + 1, b === 'sudo' ? SUDO_FLAGS : b === 'nice' ? NICE_FLAGS : STDBUF_FLAGS);
+        continue;
+      }
       if (b === 'env') {
         wrappers.push(b);
-        i = skipFlags(words, i + 1, ENV_FLAGS);
+        const e = envFlags(words, i + 1);
+        if (e.split !== undefined) {
+          // env -S 'gh pr merge' 1: the string's words, then the rest, read as the command env runs.
+          const script = [e.split, ...words.slice(e.next).map((t) => t.raw)].join(' ');
+          mergeUnder(scanShell(script, depth + 1), wrappers, fed);
+          return new Set(words.slice(i));
+        }
+        i = e.next;
         continue;
       }
       if (b === 'timeout' || b === 'gtimeout') {
@@ -688,7 +802,29 @@ export function scanShell(command: string, depth = 0): ShellScan {
       }
       if (b === 'xargs') {
         wrappers.push(b);
-        i = skipFlags(words, i + 1, XARGS_FLAGS);
+        const x = replaceFlags(words, i + 1, XARGS_FLAGS);
+        // Without -I, xargs appends its input's words to the command; with it, they replace the string.
+        fed = x.replace === undefined ? { append: true, holes: [] } : { append: false, holes: [x.replace] };
+        i = x.next;
+        continue;
+      }
+      if (b === 'parallel') {
+        wrappers.push(b);
+        const p = replaceFlags(words, i + 1, PARALLEL_FLAGS);
+        // The command runs up to the first ::: (or ::::); the arguments after it fill the command in.
+        const stop = words.findIndex((w, k) => k >= p.next && /^::::?\+?$/.test(w.text));
+        const args = stop === -1 ? [] : words.slice(stop + 1);
+        if (stop !== -1) words = words.slice(0, stop);
+        const holes = p.replace === undefined ? ['{'] : ['{', p.replace];
+        if (p.next >= words.length) {
+          // No command: each argument is one (parallel ::: 'gh pr merge 1').
+          for (const a of args) if (!/^::::?\+?$/.test(a.text)) mergeUnder(scanShell(a.text, depth + 1), wrappers, fed);
+          return new Set(args);
+        }
+        // parallel appends the arguments unless the command has a replacement string ({}, {.}, {1}, …).
+        const append = !words.slice(p.next).some((w) => holes.some((h) => w.text.includes(h)));
+        fed = { append, holes };
+        i = p.next;
         continue;
       }
       if (b === 'perl') {
@@ -713,13 +849,15 @@ export function scanShell(command: string, depth = 0): ShellScan {
       const b = base(rest[0]?.text ?? '');
       const head = words.slice(0, i + 1).some((w) => unsure?.has(w));
       if (head || b === 'gh' || b === 'eval' || SHELLS.has(b) || (wrappers.length > 0 && rest.length === 1)) {
-        out.invocations.push({ argv: rest.map((t) => t.text), wrappers, typed: typed(words), uncertain: true });
+        const inv: Invocation = { argv: rest.map((t) => t.text), wrappers, typed: typed(words), uncertain: true };
+        if (fed !== undefined) inv.fed = fed;
+        out.invocations.push(inv);
         return NONE;
       }
     }
-    // One quoted argument left (watch 'gh pr checks 1', xargs sh -c '…'): rescan it as a script.
+    // One quoted argument left (watch 'gh pr checks 1', parallel 'gh pr view {}'): rescan it as a script.
     if (rest.length === 1 && (rest[0] as Token).quoted && wrappers.length > 0) {
-      merge(scanShell((rest[0] as Token).text, depth + 1));
+      mergeUnder(scanShell((rest[0] as Token).text, depth + 1), wrappers, fed);
       return new Set(rest);
     }
     const argv = rest.map((t) => t.text);
@@ -746,8 +884,34 @@ export function scanShell(command: string, depth = 0): ShellScan {
     if (origin.size > 0 && rest.some((t) => origin.has(t))) inv.typed = typed(rest);
     const expanded = rest.filter((t) => !t.literal).map((t) => t.text);
     if (expanded.length > 0) inv.expanded = expanded;
+    if (fed !== undefined) inv.fed = fed;
     out.invocations.push(inv);
-    return NONE;
+    let covered = NONE;
+    if (b === 'find') {
+      // find … -exec cmd … ; (or {} +): each action's command runs, with `{}` standing for a path.
+      const scanned = new Set<Token>();
+      for (let k = 1; k < rest.length; k++) {
+        if (!FIND_EXEC.has(argv[k] as string)) continue;
+        let end = k + 1;
+        while (end < rest.length && argv[end] !== ';' && !(argv[end] === '+' && argv[end - 1] === '{}')) end++;
+        const action = rest.slice(k + 1, end);
+        if (inner >= MAX_INNER) out.deep ||= action.some((t) => mentionsGh(t.text));
+        else {
+          const sub = scanWords(
+            seg,
+            action,
+            unsure,
+            [...wrappers, 'find'],
+            { append: false, holes: ['{}'] },
+            inner + 1,
+          );
+          for (const t of sub) scanned.add(t);
+        }
+        k = end;
+      }
+      covered = scanned;
+    }
+    return covered;
   };
   for (const seg of segs) {
     const covered = scanSegment(seg);
