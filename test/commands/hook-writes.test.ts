@@ -813,3 +813,20 @@ test('a GraphQL document the shell would still rewrite is not provably a query; 
     allow: ['mutation addStar'],
   });
 });
+
+test('prototype names in a gh command never make the hook throw, so a later write is still caught', () => {
+  // `gh toString` reached Object.prototype through gh's alias tables and threw; runHook then failed open
+  // for the whole command, `gh pr merge` included.
+  const names = new Set([
+    ...Object.getOwnPropertyNames(Object.prototype),
+    ...Object.getOwnPropertyNames(Function.prototype),
+    'prototype',
+  ]);
+  const templates = ['gh X', 'gh X x', 'gh pr X', 'gh issue X 1', 'gh X pr merge 1', 'gh api X', 'gh co X', 'gh run X'];
+  for (const n of names) {
+    for (const t of templates) {
+      const c = `${t.replaceAll('X', n)}; gh pr merge 1`;
+      for (const mode of MODES) assert.equal(rule(c, mode).rule, 'wrapped-write', `${mode}: ${c}`);
+    }
+  }
+});
