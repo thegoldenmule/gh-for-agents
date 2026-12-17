@@ -243,6 +243,37 @@ describe('failures', () => {
     assert.equal(r.json.error.details.passthrough.stderr, DIFF_406);
   });
 
+  // gh 2.97.0+ refuses to print output with terminal escape sequences and advises the flag; passthrough
+  // refuses that flag, so the advice is replaced with what ghx offers, and gh's stderr is not relayed.
+  test("gh's escape-sequence refusal is GH_FAILED with ghx alternatives, never advice to pass the flag", async () => {
+    const rows: [argv: string[], stderr: string, hint: RegExp][] = [
+      [
+        ['pr', 'diff', '12', '-R', 'o/r'],
+        'the diff contains terminal escape sequences; pass --allow-escape-sequences to output it anyway\n',
+        /ghx pr diff 12 --name-only\. .*git fetch origin pull\/12\/head && git diff origin\/<base>\.\.\.FETCH_HEAD/,
+      ],
+      [
+        ['api', 'repos/o/r/contents/a.txt', '-H', 'Accept: application/vnd.github.raw'],
+        'the response contains terminal escape sequences; pass --allow-escape-sequences to output it anyway\n',
+        /ghx ci why job:<id>.*failing\.logPath/,
+      ],
+    ];
+    for (const [argv, stderr, hint] of rows) {
+      const fake = new FakeGh().on({ prefix: [argv[0] as string] }, { exitCode: 1, stdout: '', stderr });
+      const r = await runInProcess(argv, { gh: fake });
+      assert.equal(r.exitCode, EXIT.GH_FAILED, r.stdout);
+      assert.equal(r.json.error.code, 'GH_FAILED');
+      assert.match(
+        r.json.error.message,
+        /refused to print its output because it contains terminal escape sequences\.$/,
+      );
+      assert.match(r.json.error.hint, hint);
+      assert.doesNotMatch(r.stdout, /allow-escape-sequences/, 'no advice to pass the flag, anywhere in the error');
+      assert.equal(r.json.error.details.passthrough.exitCode, 1);
+      assert.equal(fake.calls.length, 1, 'not retried');
+    }
+  });
+
   test('a 406 from anything but pr diff stays GH_FAILED', async () => {
     const fake = new FakeGh().on(
       { prefix: ['api'] },

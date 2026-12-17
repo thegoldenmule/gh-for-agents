@@ -21,6 +21,7 @@
 // end; the result then carries the warning LOG_TRUNCATED.
 import { rmSync, statSync } from 'node:fs';
 import type { ArtifactStore } from '../../core/artifacts.ts';
+import { type Clock, holdIo } from '../../core/clock.ts';
 import { rethrowControlFlow } from '../../core/control-flow.ts';
 import { type Gh, GhFailure } from '../../gh/index.ts';
 import type { RepoRef } from '../../gh/types.ts';
@@ -58,6 +59,8 @@ export interface FetchJobLogOptions {
   jobId: number;
   /** Per-attempt gh timeout (ci wait's diagnosis budget passes 20 s). */
   timeoutMs?: number;
+  /** Its hold() brackets the local strip (real I/O), so a test's fake clock cannot run a budget past it. */
+  clock?: Clock;
   /** The per-log cap; default LOG_CAP_BYTES. */
   maxBytes?: number;
 }
@@ -110,7 +113,10 @@ export async function fetchJobLog(o: FetchJobLogOptions): Promise<JobLogResult> 
     const cap = o.maxBytes ?? LOG_CAP_BYTES;
     const size = statSync(raw).size;
     const start = size > cap ? size - cap : 0;
-    const r = await stripLogFile(raw, path, (text, i, ts) => seg.push(text, i, ts), { start });
+    const r = await holdIo(
+      o.clock,
+      stripLogFile(raw, path, (text, i, ts) => seg.push(text, i, ts), { start }),
+    );
     const warning: LogWarning | null =
       start > 0
         ? {
@@ -145,11 +151,15 @@ async function ghAllowsEscapeSequences(gh: Gh): Promise<boolean> {
   }
 }
 
-/** gh 2.97.0+'s refusal of a raw body with terminal escape sequences (stderr names the flag). */
+/**
+ * gh 2.97.0+'s refusal of a raw body with terminal escape sequences. Its own wording only: pflag's
+ * `unknown flag: --allow-escape-sequences` (a gh that does not know the flag) is a plain GH_FAILED, with
+ * gh's stderr kept, not a refusal to reword or retry.
+ */
 function isEscapeRefusal(e: unknown): e is GhFailure {
   if (!(e instanceof GhFailure)) return false;
   const stderr = `${e.result?.stderr ?? ''}\n${String(e.details?.stderrTail ?? '')}\n${e.message}`;
-  return /terminal escape sequences|--allow-escape-sequences/.test(stderr);
+  return /the response contains terminal escape sequences/.test(stderr);
 }
 
 /** The refusal without gh's "pass --allow-escape-sequences" advice, which is not the caller's to follow. */

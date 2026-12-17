@@ -95,6 +95,17 @@ test('decision and rule for each branch; lines append in order', async () => {
   await hook(at('bash-gh-pr-view.json', PLAIN), env);
   await hook(at('bash-gh-pr-view.json', CONFIGURED), { ...env, GHX_HOOK_MODE: 'ask' });
   await hook(at('bash-gh-pr-view.json', CONFIGURED), { ...env, GHX_HOOK_MODE: 'off' });
+  await hook(
+    { ...at('bash-gh-pr-view.json', CONFIGURED), tool_input: { command: 'gh pr diff 12 --allow-escape-sequences' } },
+    { ...env, GHX_HOOK_MODE: 'off' },
+  );
+  await hook(
+    {
+      ...at('bash-gh-pr-view.json', CONFIGURED),
+      tool_input: { command: 'gh api -X PUT repos/{owner}/{repo}/pulls/12/merge --allow-escape-sequences' },
+    },
+    { ...env, GHX_HOOK_MODE: 'off' },
+  );
   const got = readLog(p).map((l) => [l.tool, l.decision, l.rule, l.enforce, l.mode, l.run_in_background]);
   assert.deepEqual(got, [
     ['Bash', 'rewrite', 'ci-wait-background', true, 'deny', false],
@@ -106,6 +117,8 @@ test('decision and rule for each branch; lines append in order', async () => {
     ['Bash', 'allow', null, false, 'deny', false],
     ['Bash', 'ask', 'replaces', true, 'ask', false],
     ['Bash', 'allow', null, true, 'off', false],
+    ['Bash', 'deny', 'escape-sequences', true, 'off', false],
+    ['Bash', 'deny', 'wrapped-write', true, 'off', false],
   ]);
   assert.equal(readLog(p)[0]?.reason, undefined, 'a rewrite has no reason');
 });
