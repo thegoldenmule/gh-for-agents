@@ -114,7 +114,7 @@ function gobble(text: string, start: number, satisfy: '{' | '}' | ',', s: State)
 /** The index after the `)` closing the `$(`, `<(` or `>(` at `i`. */
 function skipSubstitution(text: string, i: number, s: State): number {
   const end = s.parenEnd(text, i + 2);
-  step(s, end - i);
+  step(s, end - i + 32);
   return end + 1;
 }
 

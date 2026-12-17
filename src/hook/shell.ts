@@ -7,6 +7,7 @@
 // follow (`cat <<'EOF' | bash`) is simply not matched. Each command word goes through bash's brace
 // expansion (src/hook/braces.ts), so `gh {pr,merge,1}` is the gh pr merge 1 that bash runs.
 import { type BraceBudget, braceExpand } from './braces.ts';
+import { heredocWord } from './heredoc.ts';
 
 export interface Invocation {
   /** The command words with quotes removed: ['gh', 'pr', 'checks', '3266']. */
@@ -15,6 +16,11 @@ export interface Invocation {
   wrappers: string[];
   /** The words as typed, when brace expansion changed them: ['gh', '{pr,merge,1}', '--squash']. */
   typed?: string[];
+  /**
+   * The words (as in argv) the shell still rewrites: a `$`, backquote or `$(…)` outside single quotes, or an
+   * unquoted glob character. Their argv text is not what the program receives. Absent when there are none.
+   */
+  expanded?: string[];
   /**
    * A brace expansion in it was too large or too odd to follow, and it is a gh call, a shell or eval, or the
    * expansion is in the words that pick its command: argv may not be what bash runs. The hook fails closed.
@@ -35,6 +41,11 @@ export interface ShellScan {
   timeout: boolean;
   /** `perl -e '… alarm …'`. */
   perlAlarm: boolean;
+  /**
+   * A heredoc it can't read as bash does: a delimiter word it can't read, or a body with no end. What runs
+   * after it is unknown, so the hook fails closed.
+   */
+  uncertain: boolean;
 }
 
 interface Token {
@@ -44,20 +55,67 @@ interface Token {
   lead: string;
   /** Scripts of the `$(…)` and backquote substitutions inside its double quotes, which the shell runs. */
   subs: string[];
-  /** Its source text, quotes included, which brace expansion reads. */
-  raw: string;
+  /** Its source text, quotes included, which brace expansion reads (sliced when read). */
+  readonly raw: string;
+  /** The length of `raw`. */
+  readonly rawSize: number;
+  /** Nothing in it is left for the shell to expand: no `$`, backquote, `$(…)` or glob outside single quotes. */
+  literal: boolean;
+}
+
+/** A token that slices its source text only when it is read. */
+class SourceToken implements Token {
+  readonly text: string;
+  readonly quoted: boolean;
+  readonly lead: string;
+  readonly subs: string[];
+  readonly literal: boolean;
+  readonly #src: string;
+  readonly #from: number;
+  readonly #to: number;
+  constructor(
+    text: string,
+    quoted: boolean,
+    lead: string,
+    subs: string[],
+    literal: boolean,
+    src: string,
+    from: number,
+    to: number,
+  ) {
+    this.text = text;
+    this.quoted = quoted;
+    this.lead = lead;
+    this.subs = subs;
+    this.literal = literal;
+    this.#src = src;
+    this.#from = from;
+    this.#to = to;
+  }
+  get raw(): string {
+    return this.#src.slice(this.#from, this.#to);
+  }
+  get rawSize(): number {
+    return this.#to - this.#from;
+  }
 }
 
 /** A simple command: its words, and the bodies of the heredocs that feed it. */
 interface Segment {
   tokens: Token[];
   heredocs: string[];
+  /** The bodies the shell expands (no part of the delimiter quoted): their `$(…)` and backquotes run. */
+  expands: string[];
+  /** Already in the lexer's list (a command waiting on a substitution is listed when it opens). */
+  listed?: true;
 }
 
 interface Heredoc {
   delim: string;
   /** `<<-`: leading tabs are stripped from body lines and the delimiter line. */
   strip: boolean;
+  /** No part of the delimiter word was quoted, so the body is expanded. */
+  expands: boolean;
   owner: Segment;
 }
 
@@ -88,41 +146,19 @@ const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const REDIRECT = /^\d*(>>?|<<?<?|>&|<&|&>>?)(.*)$/;
 const MAX_DEPTH = 3;
 
-/** The delimiter after a `<<` at `k`, or undefined when it doesn't look like one (`$((1<<2))`). */
-function heredocOperator(src: string, k: number): { delim: string; strip: boolean; end: number } | undefined {
-  let strip = false;
-  if (src[k] === '-') {
-    strip = true;
-    k++;
-  }
-  while (src[k] === ' ' || src[k] === '\t') k++;
-  let delim = '';
-  while (k < src.length && !/[\s;&|()<>]/.test(src[k] as string)) {
-    const c = src[k] as string;
-    if (c === "'" || c === '"') {
-      const e = src.indexOf(c, k + 1);
-      if (e === -1) return undefined;
-      delim += src.slice(k + 1, e);
-      k = e + 1;
-      continue;
-    }
-    if (c === '\\') {
-      delim += src[k + 1] ?? '';
-      k += 2;
-      continue;
-    }
-    delim += c;
-    k++;
-  }
-  return /^[A-Za-z_][\w.-]*$/.test(delim) ? { delim, strip, end: k } : undefined;
-}
-
 /**
  * Read the bodies of the pending heredocs from `p`, the start of the line after their operators, onto their
- * segments. Returns where lexing resumes: after each delimiter line, or at a `)` right after the last
- * delimiter (`EOF)` closing a `$(cat <<EOF …`).
+ * segments. A body ends at a line that is exactly its delimiter, as in bash (after leading tabs, for `<<-`),
+ * or, inside `$(…)` (`inSub`), at the delimiter followed by the `)` that closes it (`EOF)`). Returns where
+ * lexing resumes, and whether a body with text in it ran to the end unterminated.
  */
-function heredocBodies(src: string, p: number, pending: readonly Heredoc[]): number {
+function heredocBodies(
+  src: string,
+  p: number,
+  pending: readonly Heredoc[],
+  inSub: boolean,
+): { resume: number; unterminated: boolean } {
+  let unterminated = false;
   for (const h of pending) {
     const start = p;
     let body: string | undefined;
@@ -131,28 +167,55 @@ function heredocBodies(src: string, p: number, pending: readonly Heredoc[]): num
       const lineEnd = nl === -1 ? src.length : nl;
       const line = src.slice(p, lineEnd);
       const test = h.strip ? line.replace(/^\t+/, '') : line;
-      if (test.trimEnd() === h.delim) {
+      if (test === h.delim) {
         body = src.slice(start, p);
         p = lineEnd + 1;
         break;
       }
-      if (test.startsWith(h.delim) && test.slice(h.delim.length).startsWith(')')) {
+      if (inSub && test.startsWith(h.delim) && test.slice(h.delim.length).startsWith(')')) {
         body = src.slice(start, p);
         p += line.length - test.length + h.delim.length;
         break;
       }
       p = lineEnd + 1;
     }
+    if (body === undefined && start < src.length) unterminated = true;
     h.owner.heredocs.push(body ?? src.slice(start));
+    if (h.expands) h.owner.expands.push(body ?? src.slice(start));
   }
-  return Math.min(p, src.length);
+  return { resume: Math.min(p, src.length), unterminated };
 }
 
-/** Lexed source: its simple commands, whether any was piped, and (nested) the index of the closing `)`. */
+/**
+ * Lexed source: its simple commands, whether any was piped, (nested) the index of the closing `)`, and
+ * whether a heredoc could not be read as bash reads it (an unreadable delimiter word, or no end).
+ */
 interface Lexed {
   segs: Segment[];
   pipe: boolean;
   end: number;
+  uncertain: boolean;
+}
+
+/** An open `$(`, backquote or `(`; a substitution keeps the command it is part of until it closes. */
+interface Level {
+  kind: 'sub' | 'bq' | 'paren';
+  /** In `$((…))` or `((…))`, this level or an outer one: `<<` is a shift there, not a heredoc. */
+  arith: boolean;
+  /** In a `$(…)` or backquote, this level or an outer one. */
+  sub: boolean;
+  /** Where the substitution starts (its `$` or backquote). */
+  start: number;
+  /** The enclosing command's state when the substitution opened. */
+  outer?: {
+    seg: Segment;
+    cur: string;
+    lead: string;
+    subs: string[];
+    quoted: boolean;
+    inToken: boolean;
+    tokStart: number;
+  };
 }
 
 /** The index of the backquote closing the one at `j`, or src.length. */
@@ -164,18 +227,22 @@ function backquoteEnd(src: string, j: number): number {
 
 /**
  * Split into simple commands, noting pipes. Heredoc bodies are data on the command they feed, not commands.
- * `nested` lexes the inside of a `$(` from `start` and stops at its unmatched `)`.
+ * An unquoted `$(…)` or backquote stays part of the word that holds it (`g$(:)h`), and the commands inside
+ * it are listed after the command around it. `nested` lexes the inside of a `$(` from `start` and stops at
+ * its unmatched `)`.
  */
 function segments(src: string, start = 0, nested = false): Lexed {
   const segs: Segment[] = [];
-  let seg: Segment = { tokens: [], heredocs: [] };
+  const open: Level[] = [];
+  let seg: Segment = { tokens: [], heredocs: [], expands: [] };
   let cur = '';
   let lead = '';
   let subs: string[] = [];
   let quoted = false;
+  let literal = true;
   let inToken = false;
   let pipe = false;
-  let depth = 0;
+  let uncertain = false;
   let pending: Heredoc[] = [];
   let tokStart = start;
   let tokEnd = start;
@@ -185,19 +252,60 @@ function segments(src: string, start = 0, nested = false): Lexed {
     inToken = true;
   };
   const endToken = (): void => {
-    if (inToken)
-      seg.tokens.push({ text: cur, quoted, lead: quoted ? lead : cur, subs, raw: src.slice(tokStart, tokEnd) });
+    if (inToken) {
+      seg.tokens.push(new SourceToken(cur, quoted, quoted ? lead : cur, subs, literal, src, tokStart, tokEnd));
+    }
     cur = '';
     lead = '';
     subs = [];
     quoted = false;
+    literal = true;
     inToken = false;
   };
   const endSeg = (): void => {
     endToken();
-    if (seg.tokens.length > 0) segs.push(seg);
-    seg = { tokens: [], heredocs: [] };
+    if (seg.tokens.length > 0 && seg.listed !== true) {
+      segs.push(seg);
+      seg.listed = true;
+    }
+    seg = { tokens: [], heredocs: [], expands: [] };
   };
+  /** Open a substitution at `at`: the command around it waits, listed first, until it closes. */
+  const openSub = (kind: 'sub' | 'bq', arith: boolean, at: number): void => {
+    if (seg.listed !== true) {
+      segs.push(seg);
+      seg.listed = true;
+    }
+    const top = open.at(-1);
+    const outer = { seg, cur, lead, subs, quoted, inToken, tokStart };
+    open.push({ kind, arith: arith || top?.arith === true, sub: true, start: at, outer });
+    seg = { tokens: [], heredocs: [], expands: [] };
+    cur = '';
+    lead = '';
+    subs = [];
+    quoted = false;
+    literal = true;
+    inToken = false;
+  };
+  /** Close the substitution `level` at `at`: back in the word around it, which now holds its text. */
+  const closeSub = (level: Level, at: number): void => {
+    endSeg();
+    const o = level.outer as NonNullable<Level['outer']>;
+    seg = o.seg;
+    // The word holds the substitution's text, shortened past 64 characters so deep nesting stays linear.
+    const text =
+      at + 1 - level.start > 64
+        ? `${src.slice(level.start, level.start + 32)}…${src.slice(at - 30, at + 1)}`
+        : src.slice(level.start, at + 1);
+    cur = o.cur + text;
+    lead = o.lead;
+    subs = o.subs;
+    quoted = o.quoted;
+    tokStart = o.inToken ? o.tokStart : level.start;
+    inToken = true;
+    literal = false;
+  };
+  const lexed = (end: number): Lexed => ({ segs: segs.filter((x) => x.tokens.length > 0), pipe, end, uncertain });
   for (let i = start; i < src.length; i++) {
     // The token's source runs from the char that started it to the one that ends it.
     if (inToken) tokEnd = i;
@@ -233,6 +341,7 @@ function segments(src: string, start = 0, nested = false): Lexed {
           j += 2;
           continue;
         }
+        if (src[j] === '$' || src[j] === '`') literal = false;
         // "$(…)" and "`…`" run their script; its quotes and heredocs are its own.
         if (src[j] === '$' && src[j + 1] === '(' && src[j + 2] !== '(') {
           const close = segments(src, j + 2, true).end;
@@ -263,20 +372,27 @@ function segments(src: string, start = 0, nested = false): Lexed {
       endToken();
       continue;
     }
-    if (c === '<' && next === '<' && src[i + 2] !== '<') {
-      const h = heredocOperator(src, i + 2);
-      if (h) {
+    if (c === '<' && next === '<' && src[i + 2] !== '<' && open.at(-1)?.arith !== true) {
+      const strip = src[i + 2] === '-';
+      const h = heredocWord(src, i + (strip ? 3 : 2));
+      if ('unreadable' in h) uncertain = true;
+      else {
         if (inToken && !quoted && /^\d+$/.test(cur)) inToken = false; // `0<<EOF`: the fd isn't a word
         endToken();
-        pending.push({ delim: h.delim, strip: h.strip, owner: seg });
+        pending.push({ delim: h.delim, strip, expands: !h.quoted, owner: seg });
         i = h.end - 1;
         continue;
       }
     }
     if (c === '$' && next === '(') {
-      endSeg();
-      if (nested) depth++;
+      openSub('sub', src[i + 2] === '(', i);
       i++;
+      continue;
+    }
+    if (c === '`') {
+      const top = open.at(-1);
+      if (top?.kind === 'bq') closeSub(open.pop() as Level, i);
+      else openSub('bq', false, i);
       continue;
     }
     if (c === '|') {
@@ -293,31 +409,70 @@ function segments(src: string, start = 0, nested = false): Lexed {
       endSeg();
       continue;
     }
-    if (nested && c === '(') depth++;
-    if (nested && c === ')') {
-      if (depth === 0) {
+    if (c === '(') {
+      const top = open.at(-1);
+      open.push({ kind: 'paren', arith: next === '(' || top?.arith === true, sub: top?.sub === true, start: i });
+      endSeg();
+      continue;
+    }
+    if (c === ')') {
+      const top = open.pop();
+      if (top === undefined) {
         endSeg();
-        return { segs, pipe, end: i };
+        if (nested) return lexed(i);
+      } else if (top.kind === 'sub') closeSub(top, i);
+      else {
+        if (top.kind === 'bq') open.push(top);
+        endSeg();
       }
-      depth--;
+      continue;
     }
     if (c === '\n' && pending.length > 0) {
       endSeg();
-      i = heredocBodies(src, i + 1, pending) - 1;
+      const r = heredocBodies(src, i + 1, pending, nested || open.at(-1)?.sub === true);
+      if (r.unterminated) uncertain = true;
+      i = r.resume - 1;
       pending = [];
       continue;
     }
-    if (c === ';' || c === '\n' || c === '\r' || c === '(' || c === ')' || c === '`') {
+    if (c === ';' || c === '\n' || c === '\r') {
       endSeg();
       continue;
     }
+    // Unquoted: parameter expansion and globs are the shell's to rewrite.
+    if (c === '$' || c === '*' || c === '?' || c === '[') literal = false;
     cur += c;
     inToken = true;
   }
   tokEnd = src.length;
+  // An unclosed substitution: its text still belongs to the word around it.
+  for (let level = open.pop(); level !== undefined; level = open.pop()) {
+    if (level.kind !== 'paren') closeSub(level, src.length - 1);
+    tokEnd = src.length;
+  }
   endSeg();
-  return { segs, pipe, end: src.length };
+  return lexed(src.length);
 }
+
+/** The scripts of the `$(…)` and backquote substitutions in a heredoc body the shell expands. */
+function substitutions(body: string): string[] {
+  const out: string[] = [];
+  for (let j = 0; j < body.length; j++) {
+    if (body[j] === '\\') j++;
+    else if (body[j] === '$' && body[j + 1] === '(') {
+      const close = segments(body, j + 2, true).end;
+      out.push(body.slice(j + 2, close));
+      j = close;
+    } else if (body[j] === '`') {
+      const close = backquoteEnd(body, j);
+      out.push(body.slice(j + 1, close));
+      j = close;
+    }
+  }
+  return out;
+}
+
+const NONE: ReadonlySet<Token> = new Set();
 
 const base = (word: string): string => word.slice(word.lastIndexOf('/') + 1);
 
@@ -336,7 +491,8 @@ function relex(word: string): Token[] | undefined {
   if (word.includes('<<')) return undefined;
   // `#` starts a comment only where a word starts in the command as typed.
   const lexed = segments(word.startsWith('#') ? `\\${word}` : word);
-  if (lexed.pipe || lexed.segs.length > 1 || lexed.segs.some((s) => s.heredocs.length > 0)) return undefined;
+  if (lexed.uncertain || lexed.segs.some((s) => s.heredocs.length > 0)) return undefined;
+  // The word's own command comes first; any after it are the scripts of its substitutions.
   const tokens = lexed.segs[0]?.tokens ?? [];
   return tokens.length > 1 ? undefined : tokens;
 }
@@ -347,7 +503,10 @@ function relex(word: string): Token[] | undefined {
  * short or not modeled; the tokens are then the first words, or the word as typed.
  */
 function braced(t: Token): { tokens: Token[]; sure: boolean } {
-  if (!t.raw.includes('{')) return { tokens: [t], sure: true };
+  // Every `{` in the source is in the text too (a long substitution's middle aside, where none expands).
+  if (!t.text.includes('{')) return { tokens: [t], sure: true };
+  braceBudget.work -= t.rawSize;
+  if (braceBudget.work < 0) return { tokens: [t], sure: false };
   // bash removes line continuations first; only trailing ones are modeled.
   const raw = t.raw.replace(/(?:\\\n)+$/, '');
   if (raw.includes('\\\n')) return { tokens: [t], sure: false };
@@ -401,6 +560,7 @@ export function scanShell(command: string, depth = 0): ShellScan {
     sleep: false,
     timeout: false,
     perlAlarm: false,
+    uncertain: false,
   };
   if (depth > MAX_DEPTH) return out;
   if (depth === 0) {
@@ -409,8 +569,9 @@ export function scanShell(command: string, depth = 0): ShellScan {
   }
   /** Brace-expanded words, mapped to the word as typed. */
   const origin = new Map<Token, Token>();
-  const { segs, pipe } = segments(command);
+  const { segs, pipe, uncertain } = segments(command);
   out.pipe = pipe;
+  out.uncertain = uncertain;
   const merge = (inner: ShellScan): void => {
     out.invocations.push(...inner.invocations);
     out.pipe ||= inner.pipe;
@@ -418,12 +579,13 @@ export function scanShell(command: string, depth = 0): ShellScan {
     out.sleep ||= inner.sleep;
     out.timeout ||= inner.timeout;
     out.perlAlarm ||= inner.perlAlarm;
+    out.uncertain ||= inner.uncertain;
   };
   /** Scan one simple command. Returns the words it rescanned as scripts, whose substitutions that covered. */
   const scanSegment = (seg: Segment): ReadonlySet<Token> => {
     const words: Token[] = [];
     /** Words from a brace expansion that was cut short. */
-    const unsure = new Set<Token>();
+    let unsure: Set<Token> | undefined;
     let command = false;
     for (let k = 0; k < seg.tokens.length; k++) {
       const t = seg.tokens[k] as Token;
@@ -438,7 +600,10 @@ export function scanShell(command: string, depth = 0): ShellScan {
         const e = braced(t);
         for (const w of e.tokens) {
           if (w !== t) origin.set(w, t);
-          if (!e.sure) unsure.add(w);
+          if (!e.sure) {
+            unsure ??= new Set();
+            unsure.add(w);
+          }
           words.push(w);
         }
         continue;
@@ -511,14 +676,14 @@ export function scanShell(command: string, depth = 0): ShellScan {
     const rest = words.slice(i);
     /** The words as typed, once each. */
     const typed = (ts: Token[]): string[] => [...new Set(ts.map((t) => origin.get(t) ?? t))].map((t) => t.raw);
-    if (unsure.size > 0) {
+    if (unsure !== undefined) {
       // A brace expansion cut short where it can decide what runs (the words up to the command, a gh call, a
       // script): fail closed. Elsewhere (echo {1..5000}) it changes nothing the hook reads.
       const b = base(rest[0]?.text ?? '');
-      const head = words.slice(0, i + 1).some((w) => unsure.has(w));
+      const head = words.slice(0, i + 1).some((w) => unsure?.has(w));
       if (head || b === 'gh' || b === 'eval' || SHELLS.has(b) || (wrappers.length > 0 && rest.length === 1)) {
         out.invocations.push({ argv: rest.map((t) => t.text), wrappers, typed: typed(words), uncertain: true });
-        return new Set();
+        return NONE;
       }
     }
     // One quoted argument left (watch 'gh pr checks 1', xargs sh -c '…'): rescan it as a script.
@@ -528,7 +693,7 @@ export function scanShell(command: string, depth = 0): ShellScan {
     }
     const argv = rest.map((t) => t.text);
     const head = argv[0];
-    if (head === undefined) return new Set();
+    if (head === undefined) return NONE;
     const b = base(head);
     if (b === 'sleep') out.sleep = true;
     if (b === 'timeout' || b === 'gtimeout') out.timeout = true;
@@ -540,19 +705,26 @@ export function scanShell(command: string, depth = 0): ShellScan {
     // `bash <<'EOF'` runs its heredoc; any other command (cat > x.sh <<'EOF') only reads it as data.
     if (SHELLS.has(b) && seg.heredocs.length > 0 && runsStdin(argv)) {
       for (const body of seg.heredocs) merge(scanShell(body, depth + 1));
-      return new Set();
+      return NONE;
     }
     if (b === 'eval') {
       merge(scanShell(argv.slice(1).join(' '), depth + 1));
       return new Set(rest);
     }
-    out.invocations.push(rest.some((t) => origin.has(t)) ? { argv, wrappers, typed: typed(rest) } : { argv, wrappers });
-    return new Set();
+    const inv: Invocation = { argv, wrappers };
+    if (origin.size > 0 && rest.some((t) => origin.has(t))) inv.typed = typed(rest);
+    const expanded = rest.filter((t) => !t.literal).map((t) => t.text);
+    if (expanded.length > 0) inv.expanded = expanded;
+    out.invocations.push(inv);
+    return NONE;
   };
   for (const seg of segs) {
-    const scripted = new Set([...scanSegment(seg)].map((t) => origin.get(t) ?? t));
+    const covered = scanSegment(seg);
+    const scripted = covered.size === 0 ? covered : new Set([...covered].map((t) => origin.get(t) ?? t));
     // "$(…)" inside double quotes: listed after the command whose word holds it, in source order.
     for (const t of seg.tokens) if (!scripted.has(t)) for (const sub of t.subs) merge(scanShell(sub, depth + 1));
+    // A heredoc body with an unquoted delimiter is expanded first: its $(…) and backquotes run.
+    for (const body of seg.expands) for (const sub of substitutions(body)) merge(scanShell(sub, depth + 1));
   }
   return out;
 }
