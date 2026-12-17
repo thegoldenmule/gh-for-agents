@@ -8,8 +8,9 @@ import { PrStatusErrorEntry, PrStatusOutput } from '../../src/pr/status/schema.t
 import { EXIT } from '../contract/exit-table.ts';
 import { FakeClock } from '../helpers/fake-clock.ts';
 import { FakeGh } from '../helpers/fake-gh.ts';
-import { isMergeable, isQ1, mergeableReply, q1Reply } from '../unit/pr/snapshot-fixture.ts';
-import { install, NOW, REF, run, SLUG, workedPr } from './pr-status-world.ts';
+import { checkRun, isMergeable, isQ1, mergeableReply, q1Reply } from '../unit/pr/snapshot-fixture.ts';
+import { okJson } from './ci-why-world.ts';
+import { at, install, NOW, PR_RUN, REF, run, SLUG, workedPr } from './pr-status-world.ts';
 
 const REF2 = `${SLUG}#3302`;
 const page = (nodes: unknown[]) => ({ pageInfo: { hasNextPage: false, endCursor: null }, nodes });
@@ -48,6 +49,38 @@ test('one selector failing is an error entry; the others are read and the exit i
   assert.equal(failed.ref, REF2);
   assert.equal(failed.error.code, 'PR_NOT_FOUND');
   assert.deepEqual(Object.keys(failed.error).sort(), ['code', 'details', 'hint', 'message']);
+});
+
+test('multi-PR --brief shows the environment only on the waiting PR', async () => {
+  const deploy = checkRun('deploy', null, { status: 'WAITING' });
+  const fake = second(install(undefined, { pr: workedPr({}, { contexts: [deploy] }) }));
+  fake.on(at(`/actions/runs/${PR_RUN}/pending_deployments`), okJson([{ environment: { name: 'staging' } }]));
+  const r = await run(['pr', 'status', REF2, REF, '--brief'], fake);
+  assert.equal(r.exitCode, EXIT.OK, r.stdout);
+  const [settled, waiting] = r.json.results;
+  assert.ok(!('pendingApprovals' in settled.ci));
+  assert.deepEqual(waiting.ci.pendingApprovals, [
+    {
+      environment: 'staging',
+      url: `https://github.com/${SLUG}/actions/runs/${PR_RUN}`,
+      currentUserCanApprove: null,
+      waitingSince: new Date(deploy.startedAt).toISOString(),
+      waitingSec: (NOW - Date.parse(deploy.startedAt)) / 1000,
+    },
+  ]);
+});
+
+test('a hung approval read warns within the PR deadline share and preserves both results', async () => {
+  const clock = new FakeClock(NOW);
+  const pr = workedPr({}, { contexts: [checkRun('deploy', null, { status: 'WAITING' })] });
+  const fake = second(install(new FakeGh({ clock }), { pr }));
+  fake.on(at(`/actions/runs/${PR_RUN}/pending_deployments`), { ...okJson([]), hang: true });
+  const r = await runTimed(['pr', 'status', REF, REF2, '--timeout', '12s', '--no-compare-main'], fake, clock);
+  assert.equal(r.exitCode, EXIT.OK, r.stdout);
+  const [waiting, settled] = r.json.results;
+  assert.ok(waiting.warnings.some((w: { code: string }) => w.code === 'APPROVAL_DETAILS_UNAVAILABLE'));
+  assert.ok(!settled.warnings.some((w: { code: string }) => w.code === 'APPROVAL_DETAILS_UNAVAILABLE'));
+  assert.ok(r.elapsed < 10_000, `${r.elapsed} ms`);
 });
 
 test('every selector failing keeps {results}; the exit is the first error’s own (5 for PR_NOT_FOUND)', async () => {

@@ -6,6 +6,7 @@
 // and runs GitHub rejected before any job ran (src/ci/invalid-runs.ts). Green jobs whose ci.keySteps step
 // was skipped go to suspicious.
 import { z } from 'zod';
+import { readSummaryApprovals, waitingGroups } from '../../ci/approvals.ts';
 import {
   compactDiagnosis,
   createDiagnoser,
@@ -135,6 +136,7 @@ export default defineCommand({
     "(job:<id>), or a branch head (branch:<name>: every workflow's newest run on the branch's head commit) in one " +
     'call. Logs come from the jobs API, so a finished job is diagnosed while the rest of its run is still going. ' +
     'Full logs are written to files (logPath). Green jobs whose ci.keySteps step was skipped are listed in suspicious. ' +
+    'When a job or the selected run is waiting on a deployment, ci.pendingApprovals lists its gates and next offers ci wait --through-approval. ' +
     'ci.ignore does not apply to a named run or job (run:<id>, --run, job:<id>): its ignored jobs are diagnosed too.',
   kind: 'read',
   input: Input,
@@ -147,6 +149,11 @@ export default defineCommand({
     'headSha',
     'ci.state',
     'ci.counts',
+    'ci.pendingApprovals.environment',
+    'ci.pendingApprovals.url',
+    'ci.pendingApprovals.currentUserCanApprove',
+    'ci.pendingApprovals.waitingSince',
+    'ci.pendingApprovals.waitingSec',
     'failing.job',
     'failing.step',
     'failing.firstError',
@@ -229,6 +236,14 @@ export default defineCommand({
 
     const next: string[] = invalidRunNext(red.filter(isInvalidRunCheck));
     if (s.summary.state === 'pending') next.push(`ghx ci wait ${s.arg}`);
+    const groups = waitingGroups(jobId === undefined ? s.checks : s.checks.filter((c) => c.jobId === jobId), {
+      runStatus: target.kind === 'run' && jobId === undefined ? s.runRows.get(target.runId) : undefined,
+    });
+    const approvals = await readSummaryApprovals({ ...ctx, repo, groups });
+    if (approvals.length) {
+      s.summary.pendingApprovals = approvals;
+      next.push(`ghx ci wait ${s.arg} --through-approval`);
+    }
     // A branch spans several runs, and ci rerun takes a PR or one run: one suggestion per run.
     const flakyRuns = [...new Set(d.jobs.filter((j) => j.flake.candidate).map((j) => j.runId))];
     if (target.kind === 'branch') {

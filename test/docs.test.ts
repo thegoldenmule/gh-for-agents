@@ -74,3 +74,20 @@ test('hooks.md: the settings block parses, denies only wrapped gh writes, and re
     [['Bash|Monitor', 'command', 'ghx hook claude-pretooluse']],
   );
 });
+
+test('the wait schema defines both approval shapes before using them', () => {
+  const plan = read('docs/plans/02-api.md');
+  const block = plan.split('```').find((s) => s.includes('const WaitSummary ='));
+  assert.ok(block);
+  for (const shape of ['PendingApproval', 'CompactApproval']) {
+    const definition = block.indexOf(`const ${shape} =`);
+    assert.ok(definition >= 0 && definition < block.indexOf('const TargetSummary ='), shape);
+  }
+});
+
+test('approval documentation explains job attribution for multiple environments in one run', () => {
+  for (const path of ['README.md', 'docs/plans/02-api.md', 'docs/agents/commands.md']) {
+    const doc = read(path);
+    assert.match(doc, /each (?:pending )?environment[^.]*considered waiting jobs/i, path);
+  }
+});

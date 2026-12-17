@@ -21,10 +21,11 @@ export const sha = (c: string): string => c.repeat(40);
 export interface SimJob {
   id: number;
   runId: number;
+  attempt?: number;
   name: string;
   workflow?: string;
   workflowId?: number;
-  status: 'queued' | 'in_progress' | 'completed';
+  status: 'queued' | 'in_progress' | 'waiting' | 'completed';
   conclusion?: string | null;
   /** Offsets in ms from the clock's start epoch. */
   createdAt?: number;
@@ -61,7 +62,7 @@ export interface SimPr {
 
 /** An explicit actions/runs/{id} row (by default derived from its jobs: completed once all are). */
 export interface SimRun {
-  status: 'queued' | 'in_progress' | 'completed';
+  status: 'queued' | 'in_progress' | 'waiting' | 'completed';
   conclusion?: string | null;
   attempt?: number;
   headBranch?: string;
@@ -77,7 +78,15 @@ export interface SimRejected {
   conclusion?: string;
 }
 
+export const reviewerDeployment = {
+  environment: { name: 'production', html_url: 'https://github.com/o/r/deployments/production' },
+  reviewers: [{ type: 'User', reviewer: { login: 'octocat' } }],
+  current_user_can_approve: false,
+  wait_timer: 0,
+};
+
 export interface SimState {
+  deployments?: Record<number, unknown[] | 'forbidden'>;
   /** PR number `o.number` (default 7). */
   pr: SimPr;
   /** Further PRs by number (multi-target tests). */
@@ -256,12 +265,12 @@ export class GitHubSim {
     return {
       id: j.id,
       run_id: j.runId,
-      run_attempt: 1,
+      run_attempt: j.attempt ?? 1,
       name: j.name,
       status,
       conclusion: status === 'completed' ? (j.conclusion ?? 'success') : null,
       created_at: this.iso(created),
-      started_at: this.iso(status === 'queued' ? created : (j.startedAt ?? created)),
+      started_at: status === 'waiting' && j.startedAt === undefined ? null : this.iso(j.startedAt ?? created),
       completed_at: status === 'completed' ? this.iso(j.completedAt ?? j.startedAt ?? created) : null,
       html_url: `https://github.com/${this.slug}/actions/runs/${j.runId}/job/${j.id}`,
       workflow_name: j.workflow ?? 'CI',
@@ -430,6 +439,11 @@ export class GitHubSim {
       ];
       return this.#conditional(argv, { total_count: rows.length, workflow_runs: rows });
     }
+    m = new RegExp(`^${repo}/actions/runs/(\\d+)/pending_deployments$`).exec(path);
+    if (m) {
+      const rows = st.deployments?.[Number(m[1])] ?? [];
+      return rows === 'forbidden' ? forbidden() : this.#ok(rows);
+    }
     m = new RegExp(`^${repo}/actions/runs/(\\d+)/jobs$`).exec(path);
     if (m) {
       const runId = Number(m[1]);
@@ -476,7 +490,8 @@ export class GitHubSim {
     if (!hit && !set) return undefined;
     const wf = hit?.job.workflowId ?? 5;
     const done = jobs.every((x) => x.job.status === 'completed');
-    const status = set?.status ?? (done ? 'completed' : 'in_progress');
+    const waiting = jobs.some((x) => x.job.status === 'waiting') && !jobs.some((x) => x.job.status === 'in_progress');
+    const status = set?.status ?? (done ? 'completed' : waiting ? 'waiting' : 'in_progress');
     const failed = jobs.some((x) => x.job.status === 'completed' && (x.job.conclusion ?? 'success') !== 'success');
     return {
       id: runId,

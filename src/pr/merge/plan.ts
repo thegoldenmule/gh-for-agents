@@ -15,7 +15,7 @@ import { MERGE_MERGEABLE_BUDGET_MS, type PrSnapshot } from '../snapshot/index.ts
 import { loadPrStatus } from '../status/compose.ts';
 import { prContext, rethrowNotFound } from '../status/target.ts';
 import { readMergePull } from './pull.ts';
-import type { QueueEntry, QueueTarget, QueueWait } from './queue.ts';
+import type { QueueWait, QueueWaitOptions } from './queue.ts';
 
 /** Time kept back from the deadline before the PUT, so the merge and its verification never hit it. */
 export const PUT_MARGIN_MS = 30_000;
@@ -35,13 +35,14 @@ export interface MergeFlags {
    * pr land: wait for the merge queue once the PR is in it (src/pr/merge/queue.ts waitForQueue), so the
    * merge ends merged, not queued. Not a CLI flag: pr merge itself returns as soon as the PR is queued.
    */
-  awaitQueue?: ((o: QueueTarget & { entry: QueueEntry | null }) => Promise<QueueWait>) | undefined;
+  awaitQueue?: ((o: Omit<QueueWaitOptions, 'returnAt' | 'approvals'>) => Promise<QueueWait>) | undefined;
 }
 
 interface Planned {
   repo: RepoRef;
   snapshot: PrSnapshot;
   evaluation: MergeEvaluation;
+  requiredContexts: string[];
   plan: MergePlan;
   /** The pinned head (02 §8.1 step 3). */
   head: string;
@@ -109,7 +110,15 @@ export async function planMerge(ctx: Context, flags: MergeFlags): Promise<MergeD
   for (const w of evaluation.warnings) ctx.warn({ code: w.code, message: w.message });
   const plan = evaluation.plan;
   const head = snapshot.head.sha;
-  const base: Planned = { repo: resolved.repo, snapshot, evaluation, plan, head, config };
+  const base: Planned = {
+    repo: resolved.repo,
+    snapshot,
+    evaluation,
+    plan,
+    head,
+    config,
+    requiredContexts: state.requiredContexts,
+  };
 
   // Step 3: a stale --expect-head is HEAD_MOVED, whatever else holds (the evaluation is about another commit).
   if (flags.expectHead && !head.startsWith(flags.expectHead.toLowerCase())) {

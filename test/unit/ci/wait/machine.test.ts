@@ -52,10 +52,37 @@ function tick(
 }
 
 test('registering → no-checks exactly at the default grace (120 s), never green', () => {
-  assert.equal(tick(fresh(), [], 119).decision, null);
-  const d = tick(fresh(), [], 120).decision;
+  const empty = tick(fresh(), [], 0).state;
+  assert.equal(tick(empty, [], 119).decision, null);
+  const d = tick(empty, [], 120).decision;
   assert.equal(d?.outcome, 'no-checks');
   assert.equal(d?.reason, 'grace');
+});
+
+test('a resumed binding gets a full grace period each time its checks disappear', () => {
+  const first = tick(fresh(), [], 0).state;
+  const red = tick(first, [failed('unit', 11)], 60).state;
+  const resumed = tick(red, [], 900);
+  assert.equal(resumed.decision, null);
+  const before = tick(resumed.state, [], 1019);
+  assert.equal(before.decision, null);
+  assert.equal(tick(before.state, [], 1020).decision?.outcome, 'no-checks');
+});
+
+test('an empty set held open (a deployment approval) starts its grace only when the hold ends', () => {
+  const c = cfg();
+  const at = (prev: MachineState, sec: number, open: boolean) => {
+    const now = T0 + sec * SEC;
+    const o = observe(prev, { checks: [], ignored: [], eta: null, now, open }, c);
+    const d = decide(o.state, { checks: [], ignored: [], now, open }, { cfg: c, diagnosis: noDiag, stalled: [] });
+    return { state: o.state, decision: d };
+  };
+  const held = at(at(fresh(), 0, true).state, 600, true);
+  assert.equal(held.decision, null);
+  const released = at(held.state, 601, false);
+  assert.equal(released.decision, null);
+  assert.equal(at(released.state, 720, false).decision, null);
+  assert.equal(at(released.state, 721, false).decision?.outcome, 'no-checks');
 });
 
 test('checks registering inside the grace never end no-checks', () => {
@@ -229,7 +256,7 @@ test('an open source (a run still going) never settles, waits with no checks, an
   assert.equal(decide(ob.state, { checks: [passed('build')], ignored: [], now, open: true }, opts), null);
   assert.equal(decide(ob.state, { checks: [passed('build')], ignored: [], now }, opts)?.outcome, 'green');
   // No jobs yet, well past the grace: still waiting, not no-checks.
-  const empty = observe(fresh(), { checks: [], ignored: [], eta: null, now, open: true }, cfg());
+  const empty = observe(fresh(), { checks: [], ignored: [], eta: null, now: T0, open: true }, cfg());
   assert.equal(empty.phase, 'registering');
   assert.equal(decide(empty.state, { checks: [], ignored: [], now, open: true }, opts), null);
   assert.equal(decide(empty.state, { checks: [], ignored: [], now }, opts)?.outcome, 'no-checks');
@@ -270,4 +297,31 @@ test('a rejected workflow run (an Actions check with a run and no job) is red at
     );
     assert.equal(again?.reason, 'workflow-invalid');
   }
+});
+
+test('deployment gates follow first-failure and settled, and precede stalls and no-checks', () => {
+  const obs = { now: T0 + 3600 * SEC, ignored: [], checks: [check('deploy', { status: 'waiting' })] };
+  const gate = {
+    environment: 'prod',
+    runId: 1,
+    workflow: 'CI',
+    jobs: ['deploy'],
+    required: false,
+    gate: 'reviewers' as const,
+    url: 'https://github.com/o/r/actions/runs/1',
+    environmentUrl: null,
+    reviewers: [],
+    currentUserCanApprove: false,
+    waitTimerMinutes: null,
+    waitingSince: null,
+    waitingSec: null,
+  };
+  const options = { cfg: cfg(), diagnosis: noDiag, stalled: [], approvals: [gate] };
+  const stalled = [{ name: 'build', state: 'running' as const, forSec: 100, thresholdSec: 60, basis: 'baseline' }];
+  assert.equal(decide(fresh(), obs, { ...options, stalled })?.outcome, 'awaiting-approval');
+  assert.equal(decide(fresh(), { ...obs, checks: [] }, options)?.outcome, 'awaiting-approval');
+  assert.equal(decide(fresh(), { ...obs, checks: [passed('selected')] }, options)?.outcome, 'green');
+  assert.equal(decide(fresh(), { ...obs, checks: [...obs.checks, failed('build', 2)] }, options)?.outcome, 'red');
+  assert.equal(decide(fresh(), obs, { ...options, cfg: { ...cfg(), throughApproval: true } }), null);
+  assert.equal(decide(fresh(), obs, { ...options, approvals: [{ ...gate, gate: 'wait-timer' }] }), null);
 });
