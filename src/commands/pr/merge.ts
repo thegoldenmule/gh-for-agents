@@ -195,7 +195,12 @@ export async function mergePr(
     alreadyQueued = r.alreadyQueued;
   }
   if (input.awaitQueue) {
-    const w = await input.awaitQueue({ ...target, entry });
+    const w = await input.awaitQueue({
+      ...target,
+      entry,
+      requiredContexts: d.requiredContexts,
+      ignore: d.config.ci.ignore,
+    });
     if (w.kind === 'merged') return mergedByQueue(w, { alreadyMerged: false, alreadyQueued, entry });
     entry = w.entry ?? entry;
   }

@@ -16,7 +16,7 @@ import type { ApiRequest } from '../../gh/api.ts';
 import { type Gh, GhFailure } from '../../gh/index.ts';
 import type { RateBudget } from '../../gh/ratelimit.ts';
 import type { RepoRef } from '../../gh/types.ts';
-import type { RollupContext } from '../checks.ts';
+import { globOrEqual, type IgnoreRule, ignoreRuleFor, type RollupContext } from '../checks.ts';
 import { invalidFromRun, invalidRunNode, isInvalidRun } from '../invalid-runs.ts';
 import { CI_COMMIT_FIELDS, CI_SNAPSHOT_QUERY, CiCommit, completeRollup } from '../snapshot.ts';
 import { branchPath } from './fetch.ts';
@@ -82,7 +82,9 @@ const RunRest = z.object({
 const RunsRest = z.object({ total_count: z.number().int(), workflow_runs: z.array(RunRest) });
 
 const RunJobRest = z.object({
+  created_at: z.string().nullish(),
   id: z.number().int(),
+  run_attempt: z.number().int().nullish(),
   name: z.string(),
   status: z.string(),
   conclusion: z.string().nullable(),
@@ -266,6 +268,8 @@ export interface TickResult {
   sha: string;
   /** Rollup nodes for `sha`. */
   nodes: RollupContext[];
+  /** Run-level signal when the waiting job has not appeared in check-runs yet. */
+  waitingRuns?: number[];
   source: 'rest' | 'graphql';
   /** Every REST read was a 304. */
   notModified: boolean;
@@ -326,10 +330,11 @@ export function runJobNode(j: z.infer<typeof RunJobRest>, run: z.infer<typeof Ru
   return {
     __typename: 'CheckRun',
     databaseId: j.id,
+    attempt: j.run_attempt,
     name: j.name,
     status: j.status.toUpperCase(),
     conclusion: j.conclusion === null ? null : j.conclusion.toUpperCase(),
-    startedAt: j.started_at ?? null,
+    startedAt: j.started_at ?? j.created_at ?? null,
     completedAt: j.completed_at ?? null,
     detailsUrl: j.html_url ?? null,
     isRequired: false,
@@ -398,6 +403,7 @@ export interface PollerOptions {
   now: () => number;
   /** Restored state (ETags, suite map) from a previous process. */
   initial?: PollerState;
+  ignore?: readonly IgnoreRule[];
 }
 
 export function createPoller(o: PollerOptions): Poller {
@@ -588,7 +594,7 @@ export function createPoller(o: PollerOptions): Poller {
       counter,
     );
     const suiteIds = [...new Set(runs.flatMap((r) => (r.check_suite ? [r.check_suite.id] : [])))];
-    const workflowRuns = await conditional(
+    const { workflow_runs: workflowRuns } = await conditional(
       { path: 'repos/{owner}/{repo}/actions/runs', repo, fields: { head_sha: target, per_page: 100 } },
       RunsRest,
       counter,
@@ -600,12 +606,40 @@ export function createPoller(o: PollerOptions): Poller {
         .map((r) => checkRunNode(r, st.suites, required)),
       ...status.statuses.map((s) => statusNode(s, required)),
       // Only a complete check-run listing proves a suite has none.
-      ...(runs.length < first.total_count ? [] : rejectedRuns(workflowRuns.workflow_runs, new Set(suiteIds))),
+      ...(runs.length < first.total_count ? [] : rejectedRuns(workflowRuns, new Set(suiteIds))),
     ];
     return {
       pull,
       headSha,
       sha: target,
+      // A listed waiting check goes through the normal rollup, ignore and --check filters.
+      // Only use the run-level fallback when no such job is visible for its suite.
+      waitingRuns: workflowRuns
+        .filter((r) => {
+          if (r.status !== 'waiting' || (r.check_suite_id != null && outside(r.check_suite_id))) return false;
+          const ignore = o.ignore ?? [];
+          const workflow = r.name ?? null;
+          const visible = runs.filter(
+            (j) =>
+              j.check_suite &&
+              (j.check_suite.id === r.check_suite_id || st.suites[j.check_suite.id]?.databaseId === r.id),
+          );
+          if (visible.length > 0) {
+            return (
+              !visible.some((j) => j.status === 'waiting') &&
+              visible.some((j) => !ignoreRuleFor({ name: j.name, workflow }, ignore))
+            );
+          }
+          return !ignore.some(
+            (rule) =>
+              typeof rule !== 'string' &&
+              /^\*+$/.test(rule.name) &&
+              rule.workflow !== undefined &&
+              workflow !== null &&
+              globOrEqual(workflow, rule.workflow),
+          );
+        })
+        .map((r) => r.id),
       nodes,
       source: 'rest',
       notModified: !counter.changed,

@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { FOREGROUND_RETURN_MS } from '../../src/ci/wait/driver.ts';
 import { EXIT } from '../contract/exit-table.ts';
 import { FakeClock } from '../helpers/fake-clock.ts';
-import { GitHubSim, type SimJob, sha, startWait, wait } from './ci-wait-world.ts';
+import { GitHubSim, reviewerDeployment, type SimJob, sha, startWait, wait } from './ci-wait-world.ts';
 
 const H = sha('a');
 const MIN = 60_000;
@@ -68,4 +68,18 @@ test('a foreground wait that settles first returns its outcome, not pending', as
   const r = await wait(sim, ['o/r#7', '--foreground']);
   assert.equal(r.exitCode, EXIT.OK, r.stdout);
   assert.equal(r.json.outcome, 'green');
+});
+
+test('pending self-return keeps the deployment and through-approval continuation', async () => {
+  const { sim, t } = world();
+  sim.at(0, (s) => ({
+    ...s,
+    checks: { [H]: [{ ...t, status: 'waiting' }] },
+    deployments: { 600: [reviewerDeployment] },
+  }));
+  const r = await wait(sim, ['o/r#7', '--through-approval', '--foreground'], {});
+  assert.equal(r.exitCode, EXIT.CI_PENDING_RESUME, r.stdout);
+  assert.equal(r.json.results[0].approvals[0].environment, 'production');
+  assert.match(r.json.results[0].next[0], /--through-approval/);
+  assert.equal(sim.callsTo(/pending_deployments$/).length, 1);
 });

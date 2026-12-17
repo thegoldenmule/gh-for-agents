@@ -5,9 +5,12 @@ import { EXIT } from '../contract/exit-table.ts';
 import { FakeGh } from '../helpers/fake-gh.ts';
 import {
   install,
+  jobRow,
   notFoundJson,
   okJson,
+  prRun,
   rejectedRun,
+  serverError,
   sha,
   vitestLog,
   type WJob,
@@ -113,6 +116,80 @@ test('run:<id> is the positional form of --run; a pending run suggests ci wait r
   assert.equal(r.exitCode, EXIT.OK, r.stdout);
   assert.equal(r.json.target, `run:${RUN}`);
   assert.deepEqual(r.json.next, [`ghx ci wait run:${RUN} -R o/run`]);
+  assert.ok(!('pendingApprovals' in r.json.ci));
+  r.fake.expectNoCall((argv) => argv.some((a) => a.endsWith('/pending_deployments')));
+});
+
+test('a waiting run reports its environment and wait command before any job is waiting', async () => {
+  const w = world([{ id: 3, runId: RUN, name: 'deploy', status: 'queued', conclusion: null }]);
+  const fake = install(new FakeGh(), w);
+  const path = `repos/o/run/actions/runs/${RUN}`;
+  fake.on((a) => a.includes(path), okJson({ ...prRun(w, RUN), status: 'waiting' }));
+  fake.on((a) => a.includes(`${path}/pending_deployments`), okJson([{ environment: { name: 'prod' }, wait_timer: 5 }]));
+  const r = await why(w, ['--run', String(RUN), '-R', 'o/run'], { ...noPr, fake });
+  assert.equal(r.exitCode, EXIT.OK, r.stdout);
+  const [approval] = r.json.ci.pendingApprovals;
+  assert.equal(approval.environment, 'prod');
+  assert.equal(approval.gate, 'wait-timer');
+  assert.equal(approval.url, `https://github.com/o/run/actions/runs/${RUN}`);
+  assert.deepEqual(approval.jobs, []);
+  assert.equal(approval.waitingSec, 0);
+  assert.deepEqual(r.json.next, [
+    `ghx ci wait run:${RUN} -R o/run`,
+    `ghx ci wait run:${RUN} -R o/run --through-approval`,
+  ]);
+});
+
+test('a waiting job on an in-progress run uses its creation time when it has no start time', async () => {
+  const job: WJob = { id: 3, runId: RUN, name: 'deploy', status: 'waiting', conclusion: null };
+  const w = world([job]);
+  job.row = { ...jobRow(w, job), started_at: null };
+  const fake = install(new FakeGh(), w);
+  fake.on(
+    (a) => a.includes(`repos/o/run/actions/runs/${RUN}/pending_deployments`),
+    okJson([{ environment: { name: 'prod' } }]),
+  );
+  const r = await why(w, [`run:${RUN}`, '-R', 'o/run', '--brief'], { ...noPr, fake });
+  assert.equal(r.exitCode, EXIT.OK, r.stdout);
+  assert.equal(r.json.ci.pendingApprovals[0].waitingSince, '2026-10-22T10:59:00.000Z');
+  assert.ok(r.json.next.includes(`ghx ci wait run:${RUN} -R o/run --through-approval`));
+});
+
+test('ci why on a PR reads at most five waiting runs once and warns about a failed read', async () => {
+  const w = world(
+    Array.from({ length: 6 }, (_, i) => ({
+      id: i + 1,
+      runId: RUN + i,
+      name: `deploy-${i}`,
+      status: 'waiting',
+      conclusion: null,
+    })),
+  );
+  const fake = install(new FakeGh(), w);
+  const endpoint = (argv: string[]) => argv.some((a) => a.endsWith('/pending_deployments'));
+  fake.on(endpoint, okJson([{ environment: { name: 'prod' } }, { environment: { name: 'staging' } }]));
+  fake.on((a) => a.includes(`repos/o/run/actions/runs/${RUN}/pending_deployments`), serverError());
+  const r = await why(w, [], { fake });
+  assert.equal(r.exitCode, EXIT.OK, r.stdout);
+  assert.equal(fake.calls.filter((c) => endpoint(c.argv)).length, 5);
+  assert.equal(r.json.ci.pendingApprovals.length, 5);
+  assert.ok(r.json.warnings.some((w: { code: string }) => w.code === 'APPROVAL_DETAILS_UNAVAILABLE'));
+  assert.ok(r.json.next.includes('ghx ci wait o/run#1 --through-approval'));
+});
+
+test('a waiting job whose deployment read fails (5xx) still shows as an unknown gate', async () => {
+  const w = world([{ id: 3, runId: RUN, name: 'deploy', status: 'waiting', conclusion: null }]);
+  const fake = install(new FakeGh(), w);
+  fake.on((a) => a.some((x) => x.endsWith('/pending_deployments')), serverError());
+  const r = await why(w, [`run:${RUN}`, '-R', 'o/run'], { ...noPr, fake });
+  assert.equal(r.exitCode, EXIT.OK, r.stdout);
+  const [approval] = r.json.ci.pendingApprovals;
+  assert.equal(approval.gate, 'unknown');
+  assert.equal(approval.environment, null);
+  assert.equal(approval.reviewers, null);
+  assert.deepEqual(approval.jobs, ['deploy']);
+  assert.ok(r.json.warnings.some((x: { code: string }) => x.code === 'APPROVAL_DETAILS_UNAVAILABLE'));
+  assert.ok(r.json.next.includes(`ghx ci wait run:${RUN} -R o/run --through-approval`));
 });
 
 test('a bare branch name is USAGE_BAD_SELECTOR whose hint names branch:<name>', async () => {

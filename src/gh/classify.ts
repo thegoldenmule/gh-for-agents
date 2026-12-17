@@ -23,6 +23,7 @@ export interface GhFailureInfo {
   code: GhFailureCode;
   transient: boolean;
   retryAfterMs?: number;
+  resource?: string;
   status?: number;
 }
 
