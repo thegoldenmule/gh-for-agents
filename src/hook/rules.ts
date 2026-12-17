@@ -278,6 +278,24 @@ function isWrappedWrite(inv: Invocation): boolean {
   return d.kind === 'refuse' && d.wrapped !== undefined && WRAPPED_WRITES.has(d.wrapped);
 }
 
+/** A command for a reason line, shortened. */
+const clip = (words: readonly string[]): string => {
+  const s = words.join(' ');
+  return s.length > 300 ? `${s.slice(0, 299)}…` : s;
+};
+
+/** For a gh call whose braces bash expands (`gh {pr,merge,1}`): what was typed and what runs. */
+function bracesNote(inv: Invocation): string {
+  return inv.typed === undefined
+    ? ''
+    : `Bash brace expansion turns \`${clip(inv.typed)}\` into \`${clip(inv.argv)}\`. `;
+}
+
+/** Why a command whose brace expansion the scanner could not follow (Invocation.uncertain) is denied. */
+function uncertainReason(inv: Invocation): string {
+  return `\`${clip(inv.typed ?? inv.argv)}\` has a brace expansion the hook can't follow (over 1024 words, or a form it does not model), so it can't tell whether bash runs a raw gh write that ghx wraps; it is denied in every mode. Write the words out without braces.`;
+}
+
 const WRITE_DENIED =
   ' Raw gh writes that ghx wraps are always denied: the ghx command checks policy, validates input and pins the head SHA (or the run, for run:<id>).';
 
@@ -390,9 +408,13 @@ export function decideHookRule(event: unknown, mode: HookMode, enforce = true, o
   const write = gh.find(isWrappedWrite);
   if (write)
     return {
-      out: nudge('deny', `${compound ?? replacementReason(write) ?? ''}${WRITE_DENIED}`.trim()),
+      out: nudge('deny', `${bracesNote(write)}${compound ?? replacementReason(write) ?? ''}${WRITE_DENIED}`.trim()),
       rule: 'wrapped-write',
     };
+  // A brace expansion too large or too odd to follow, where it decides what runs (src/hook/shell.ts): it may
+  // be a wrapped write, so it is denied the same way, whichever repo it names.
+  const unsure = scan.invocations.find((inv) => inv.uncertain);
+  if (unsure) return { out: nudge('deny', uncertainReason(unsure)), rule: 'wrapped-write' };
   // Raw terminal escape sequences, in every mode too. After wrapped writes, so a wrapped write that also
   // carries the flag still reports wrapped-write; its own rule, since it is not a write (GHX_HOOK_LOG). Any
   // repo's gh call, foreign ones included: the risk is to this transcript, and hostile content is likelier

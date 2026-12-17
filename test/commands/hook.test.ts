@@ -425,6 +425,121 @@ test('a wrapped gh write that carries the flag still reports wrapped-write', () 
   }
 });
 
+// --- bash brace expansion (src/hook/braces.ts) ---
+
+// The scanner took `{pr,merge,1}` as one word, but bash passes gh the words it expands to, so
+// `gh {pr,merge,1} --squash` merged with no reply in any mode, GHX_HOOK_MODE=deny included.
+const BRACED_WRITES = [
+  'gh {pr,merge,1} --squash',
+  'gh pr {merge,1} --squash',
+  'gh api -X PUT repos/o/r/pulls/1/{merge,}',
+  'gh pr merge {1..1}',
+  'gh pr merg{e,} 1',
+  'gh {pr,merge} 1',
+  '{gh,pr,merge,1}',
+  '{gh,} pr merge 1',
+  'gh -R o/r {pr,merge,1}',
+  'gh {-R,o/r,pr,merge,1}',
+  'gh {pr,{merge,1}}',
+  'gh pr {merge,}{,} 1',
+  'gh api -X PUT repos/o/r/pulls/{1..1}/merge',
+  'gh api -X {PUT,} repos/o/r/pulls/1/merge',
+  'gh api {-X,PUT} repos/o/r/pulls/1/merge',
+  'gh api -X PUT repos/o/r/pulls/1/m{e,}rge',
+  'gh {run,rerun,5}',
+  'gh pr {comment,1} --body x',
+  'gh pr {close,1}',
+  'echo ok && gh {pr,merge,1}',
+  'timeout 60 gh {pr,merge,1}',
+  'env X={a,b} gh {pr,merge,1}',
+  `bash -c 'gh {pr,merge,1}'`,
+  'eval gh {pr,merge,1}',
+  'echo "$(gh {pr,merge,1})"',
+];
+
+test('a wrapped write spelled with brace expansion is denied in every mode', () => {
+  for (const c of BRACED_WRITES) {
+    for (const mode of MODES) {
+      const d = rule(c, mode);
+      assert.equal(d.rule, 'wrapped-write', `${mode}: ${c}`);
+      assert.equal(d.out?.hookSpecificOutput.permissionDecision, 'deny', `${mode}: ${c}`);
+    }
+  }
+  assert.equal(
+    reason(rule('gh {pr,merge,1} --squash', 'off').out),
+    'Bash brace expansion turns `gh {pr,merge,1} --squash` into `gh pr merge 1 --squash`. ghx replaces `gh pr merge 1 --squash`. Use: ghx pr merge 1 (policy-checked, pinned to the head SHA).' +
+      ' Raw gh writes that ghx wraps are always denied: the ghx command checks policy, validates input and pins the head SHA (or the run, for run:<id>).',
+  );
+  assert.match(reason(rule('gh api -X PUT repos/o/r/pulls/1/{merge,}', 'deny').out), /use `ghx pr merge`/);
+});
+
+test('the hook binary denies a brace-expanded merge under GHX_HOOK_MODE=off', async () => {
+  for (const c of ['gh {pr,merge,1} --squash', 'gh api -X PUT repos/o/r/pulls/1/{merge,}']) {
+    const { out } = await hook(JSON.stringify(bash(c)), { GHX_HOOK_MODE: 'off' });
+    assert.equal(out?.hookSpecificOutput.permissionDecision, 'deny', c);
+    assert.match(reason(out), /^Bash brace expansion turns `gh /, c);
+  }
+});
+
+test('a brace-expanded gh call is judged as the words bash passes, in every mode', () => {
+  // Each pair: the same decision, rule and all. (gh issue delete is not a write ghx wraps.)
+  for (const [braced, plain] of [
+    ['gh {issue,delete,1} --yes', 'gh issue delete 1 --yes'],
+    ['gh pr {view,1}', 'gh pr view 1'],
+    ['gh {run,view,5} --log', 'gh run view 5 --log'],
+    ['gh pr view {1..1} -R o/r', 'gh pr view 1 -R o/r'],
+    ['gh pr list --state {open,}', 'gh pr list --state open'],
+    ['gh pr merge {1..1} -R nodejs/node', 'gh pr merge 1 -R nodejs/node'],
+  ] as const) {
+    for (const mode of MODES) {
+      const sameRepo = (slug: string) => slug === 'o/r';
+      const a = decideHookRule(bash(braced), mode, true, { sameRepo });
+      const b = decideHookRule(bash(plain), mode, true, { sameRepo });
+      assert.equal(a.rule, b.rule, `${mode}: ${braced}`);
+      assert.equal(a.out?.hookSpecificOutput.permissionDecision, b.out?.hookSpecificOutput.permissionDecision);
+    }
+  }
+});
+
+test('a brace expansion too large to follow, where it decides what runs, is denied in every mode', async () => {
+  const doubling = '{,}'.repeat(11);
+  for (const c of [
+    `gh pr${doubling} {view,merge} 1`,
+    `{gh,pr}${doubling} merge 1`,
+    `gh {pr,merge,1}{,}{,}{,} -R nodejs/node {1..5000}`,
+    'gh {Z..a} pr merge 1',
+  ]) {
+    for (const mode of MODES) {
+      const d = decideHookRule(bash(c), mode, true, { sameRepo: (slug) => slug === 'o/r' });
+      assert.equal(d.rule, 'wrapped-write', `${mode}: ${c}`);
+      assert.match(reason(d.out), /has a brace expansion the hook can't follow/, `${mode}: ${c}`);
+    }
+  }
+  // Not where it can't decide what runs: a long expansion in another command's arguments.
+  assert.equal(rule('echo {1..5000}', 'deny').rule, null);
+  // Without .github/ghx.json, still nothing.
+  assert.equal(decideHookRule(bash(`gh pr${doubling} merge 1`), 'deny', false).rule, null);
+});
+
+test('braces that bash does not expand leave ordinary commands as they were', () => {
+  for (const [c, expected] of [
+    [`gh pr view 1 --jq '{a: .b}'`, 'replaces'],
+    [`gh pr view 1 --json title --jq "{t: .title}"`, 'replaces'],
+    [`gh api graphql -f query='{ viewer { login } }'`, null],
+    [`gh api repos/o/r/pulls/1 --jq '{title: .title, n: .number}'`, null],
+    ['gh pr list --json number --jq .[]', null],
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: a shell parameter expansion
+    ['echo ${HOME} "${PATH}"', null],
+    ['find . -name "*.ts" -exec grep -l x {} \\;', null],
+    ['echo {a,b}', null],
+    ['mkdir -p x/{a,b}', null],
+    ['X={a,b} gh pr list', null],
+  ] as const) {
+    assert.equal(rule(c, 'deny').rule, expected, c);
+    assert.equal(rule(c, 'off').rule, null, c);
+  }
+});
+
 // --- gh api writes to wrapped endpoints, in every spelling (predates #21) ---
 
 // The hook matched the replaces pattern `gh api -X PUT repos/{owner}/{repo}/pulls/{n}/merge` literally, so
