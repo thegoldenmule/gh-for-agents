@@ -21,6 +21,7 @@
 // end; the result then carries the warning LOG_TRUNCATED.
 import { rmSync, statSync } from 'node:fs';
 import type { ArtifactStore } from '../../core/artifacts.ts';
+import { type Clock, holdIo } from '../../core/clock.ts';
 import { rethrowControlFlow } from '../../core/control-flow.ts';
 import { type Gh, GhFailure } from '../../gh/index.ts';
 import type { RepoRef } from '../../gh/types.ts';
@@ -58,6 +59,8 @@ export interface FetchJobLogOptions {
   jobId: number;
   /** Per-attempt gh timeout (ci wait's diagnosis budget passes 20 s). */
   timeoutMs?: number;
+  /** Its hold() brackets the local strip (real I/O), so a test's fake clock cannot run a budget past it. */
+  clock?: Clock;
   /** The per-log cap; default LOG_CAP_BYTES. */
   maxBytes?: number;
 }
@@ -110,7 +113,10 @@ export async function fetchJobLog(o: FetchJobLogOptions): Promise<JobLogResult> 
     const cap = o.maxBytes ?? LOG_CAP_BYTES;
     const size = statSync(raw).size;
     const start = size > cap ? size - cap : 0;
-    const r = await stripLogFile(raw, path, (text, i, ts) => seg.push(text, i, ts), { start });
+    const r = await holdIo(
+      o.clock,
+      stripLogFile(raw, path, (text, i, ts) => seg.push(text, i, ts), { start }),
+    );
     const warning: LogWarning | null =
       start > 0
         ? {
