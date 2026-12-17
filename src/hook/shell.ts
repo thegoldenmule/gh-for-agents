@@ -605,27 +605,55 @@ const FIND_EXEC = new Set(['-exec', '-execdir', '-ok', '-okdir']);
 const MAX_INNER = 8;
 
 /**
- * The index of a shell's command string: `bash -c 'cmd'`, `bash -lc 'cmd'`, `sh -ec 'cmd'`, `bash -o pipefail
- * -c 'cmd'`, the first operand after flags that include `c`. Undefined when the shell runs a file or stdin.
+ * The indexes of a shell's command string: `bash -c 'cmd'`, `bash -lc 'cmd'`, `bash -euo pipefail -c 'cmd'`,
+ * `bash -co pipefail 'cmd'`, `bash -c - 'cmd'`: the first operand after options that include `c`, where each
+ * `o`/`O` in a cluster takes the next word. Empty when the shell runs a file or stdin. When a `c` is there but
+ * the string can't be placed for certain (`bash script.sh -c x`, a `-c` after the operand), every operand is
+ * returned, to be read as a script: over-reading is the safe side.
  */
-function shellCommandIndex(argv: readonly string[]): number | undefined {
+function shellCommandIndexes(argv: readonly string[]): number[] {
   let c = false;
-  for (let k = 1; k < argv.length; k++) {
+  let k = 1;
+  for (; k < argv.length; k++) {
     const w = argv[k] as string;
-    if (w === '--') return c && k + 1 < argv.length ? k + 1 : undefined;
-    if (['-o', '+o', '-O', '+O', '--rcfile', '--init-file'].includes(w)) k++;
-    else if (/^-[A-Za-z]+$/.test(w)) c ||= w.includes('c');
-    else if (!/^\+[A-Za-z]+$/.test(w) && !w.startsWith('--')) return c ? k : undefined;
+    if (w === '--' || w === '-') {
+      k++;
+      break;
+    }
+    if (w === '--rcfile' || w === '--init-file') k++;
+    else if (/^[-+][A-Za-z]+$/.test(w)) {
+      if (w.startsWith('-') && w.includes('c')) c = true;
+      for (const ch of w.slice(1)) if (ch === 'o' || ch === 'O') k++;
+    } else if (!w.startsWith('--')) break;
   }
-  return undefined;
+  if (c) return k < argv.length ? [k] : [];
+  // No `c` among the options: a `-c` (or a cluster with one) later on still may be the shell's.
+  if (!argv.some((w, j) => j > 0 && /^-[A-Za-z]*c[A-Za-z]*$/.test(w))) return [];
+  const all: number[] = [];
+  for (let j = 1; j < argv.length; j++) if (!/^[-+]/.test(argv[j] as string)) all.push(j);
+  return all;
 }
 
 /** Package runners: some of their forms run a command (npx x, npm exec, pnpm dlx, bun x), others a script. */
 const RUNNERS = new Set(['npx', 'bunx', 'pnpx', 'npm', 'pnpm', 'yarn', 'bun']);
-/** Their flags that take a separate value, before and after the subcommand. */
-const RUNNER_VALUE_FLAGS = new Set(['-p', '--package', '-w', '--workspace', '--prefix', '--userconfig', '--cache']);
-for (const f of ['--registry', '--loglevel', '--filter', '-F', '--filter-prod', '-C', '--dir', '--cwd', '--config'])
-  RUNNER_VALUE_FLAGS.add(f);
+/** Their flags that take a separate value, before and after the subcommand, per runner. */
+const NPM_VALUE_FLAGS = new Set(['-p', '--package', '-w', '--workspace', '--prefix', '-C', '--userconfig']);
+for (const f of ['--globalconfig', '--cache', '--registry', '--loglevel', '--omit', '--include', '--node-options'])
+  NPM_VALUE_FLAGS.add(f);
+for (const f of ['--script-shell', '--shell', '--before', '--tag']) NPM_VALUE_FLAGS.add(f);
+const PNPM_VALUE_FLAGS = new Set(['--filter', '-F', '--filter-prod', '-C', '--dir', '--reporter', '--loglevel']);
+for (const f of ['--workspace-concurrency', '--test-pattern', '--changed-files-ignore-pattern', '--store-dir'])
+  PNPM_VALUE_FLAGS.add(f);
+for (const f of ['--virtual-store-dir', '--package', '--resume-from']) PNPM_VALUE_FLAGS.add(f);
+const RUNNER_VALUE_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
+  npm: NPM_VALUE_FLAGS,
+  npx: NPM_VALUE_FLAGS,
+  pnpm: PNPM_VALUE_FLAGS,
+  pnpx: PNPM_VALUE_FLAGS,
+  yarn: new Set(['--cwd', '-p', '--package']),
+  bun: new Set(['--cwd', '-c', '--config', '--env-file', '--preload', '-r', '--tsconfig-override']),
+  bunx: new Set(['-p', '--package']),
+};
 /** The subcommands that run a command, per runner; the bare runners (npx, bunx, pnpx) run one directly. */
 const RUNNER_EXEC: Readonly<Record<string, ReadonlySet<string>>> = {
   npm: new Set(['exec', 'x']),
@@ -647,6 +675,7 @@ function runnerCommand(words: Token[], i: number, b: string): { next: number } |
   // pnpm and pnpx take -c for --shell-mode; npm and npx take it for --call. bun's -c is its config file.
   const shellFlag = b === 'pnpm' || b === 'pnpx' ? '-c' : '--shell-mode';
   const callFlag = b === 'npm' || b === 'npx' ? '-c' : '--call';
+  const valueFlags = RUNNER_VALUE_FLAGS[b] ?? new Set();
   const flags = (): void => {
     while (k < words.length) {
       const t = (words[k] as Token).text;
@@ -664,19 +693,27 @@ function runnerCommand(words: Token[], i: number, b: string): { next: number } |
       } else if (t === shellFlag || t === '--shell-mode') {
         shell = true;
         k++;
-      } else k += RUNNER_VALUE_FLAGS.has(t) && !(b === 'bun' && t === '-p') ? 2 : 1;
+      } else k += valueFlags.has(t) ? 2 : 1;
     }
   };
   flags();
   const subs = RUNNER_EXEC[b];
   if (subs !== undefined && call === undefined) {
-    const sub = words[k]?.text;
-    if (sub === undefined || !subs.has(sub)) return undefined;
+    // A flag it doesn't know, or a form like `yarn workspace x exec` or `yarn workspaces foreach -A exec`:
+    // run from the first exec or dlx (up to a `--`). Over-reading only affects runner command lines.
+    let j = k;
+    while (j < words.length && !subs.has((words[j] as Token).text) && (words[j] as Token).text !== '--') j++;
+    const sub = words[j]?.text;
+    if (sub === undefined || !subs.has(sub) || (j > k && sub !== 'exec' && sub !== 'dlx')) return undefined;
     if (b === 'bun' && sub === 'exec') shell = true;
-    k++;
+    k = j + 1;
     flags();
   }
-  if (call !== undefined) return { script: call };
+  // npm exec -c 'cmd' still reads any command after it, so both are scanned.
+  if (call !== undefined) {
+    const after = words.slice(k).map((t) => t.raw);
+    return { script: after.length === 0 ? call : `${call} ; ${after.join(' ')}` };
+  }
   // In shell mode the words are joined into one command line, as the runner does.
   const line = words.slice(k).map((t) => t.text);
   if (shell) return { script: line.join(' ') };
@@ -970,11 +1007,11 @@ export function scanShell(command: string, depth = 0): ShellScan {
     const b = base(head);
     if (b === 'sleep') out.sleep = true;
     if (b === 'timeout' || b === 'gtimeout') out.timeout = true;
-    const command = SHELLS.has(b) ? shellCommandIndex(argv) : undefined;
-    if (command !== undefined) {
-      const script = rest[command] as Token;
-      merge(scanShell(script.text, depth + 1));
-      return new Set([script]);
+    const commands = SHELLS.has(b) ? shellCommandIndexes(argv) : [];
+    if (commands.length > 0) {
+      const scripts = commands.map((k) => rest[k] as Token);
+      for (const script of scripts) merge(scanShell(script.text, depth + 1));
+      return new Set(scripts);
     }
     // `bash <<'EOF'` runs its heredoc; any other command (cat > x.sh <<'EOF') only reads it as data.
     if (SHELLS.has(b) && seg.heredocs.length > 0 && runsStdin(argv)) {

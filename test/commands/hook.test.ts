@@ -945,6 +945,86 @@ test('package runners that run a command are wrappers, in every mode', async () 
   }
 });
 
+// A shell's options may hold values (`-euo pipefail`: the `o` takes `pipefail`) before the `c` that marks the
+// command string. Reading `pipefail` as the operand dropped the script, so computed and fed gh calls ran.
+const SHELL_OPTION_WRITES = [
+  'bash -euo pipefail -c "g\\$\'h\' pr merge 1"',
+  "bash -euo pipefail -c '$GH pr merge 1'",
+  "bash -euo pipefail -c 'gh $G merge 1'",
+  // biome-ignore lint/suspicious/noTemplateCurlyInString: the shell's ${u}, not a template placeholder
+  "bash -euxo pipefail -c 'g${u}h pr merge 1'",
+  "bash -eo pipefail -c 'g`:`h pr merge 1'",
+  'sh -eo pipefail -c "g\\$\'h\' pr merge 1"',
+  "bash -Eeuo pipefail -c 'gh {pr,merge,1}'",
+  'bash -euo pipefail -c \'f() { gh "$@"; }; f pr merge 1\'',
+  "bash -euo pipefail -c 'echo merge 1 | xargs gh pr'",
+  'bash -euo pipefail -c "bash -c \'gh pr merge 1\'"',
+  'bash -co pipefail "$GH pr merge 1"',
+  'bash -oc pipefail "$GH pr merge 1"',
+  'bash -o errexit -o nounset -c "$GH pr merge 1"',
+  'bash -c -O extglob "$GH pr merge 1"',
+  'bash -c - "$GH pr merge 1"',
+  "bash -c - 'gh pr merge 1'",
+  'bash -c -- "$GH pr merge 1"',
+];
+
+test('a shell command string after option values is still read as a script', async () => {
+  for (const c of SHELL_OPTION_WRITES) {
+    for (const mode of MODES) assert.equal(rule(c, mode).rule, 'wrapped-write', `${mode}: ${c}`);
+    const { out } = await hook(JSON.stringify(bash(c)), { GHX_HOOK_MODE: 'off' });
+    assert.equal(out?.hookSpecificOutput.permissionDecision, 'deny', c);
+  }
+  assert.equal(rule("bash -euo pipefail -c 'gh pr view 1'", 'deny').rule, 'replaces');
+  assert.equal(rule("bash -euo pipefail -c 'while true; do gh pr checks 1; sleep 5; done'", 'deny').rule, 'poll-loop');
+  for (const c of [
+    "bash -euo pipefail -c 'npm ci && npm test'",
+    'bash -o pipefail script.sh',
+    'bash -eux ci.sh',
+    'bash scripts/check.sh -c config.yml',
+    'dash script.sh -c',
+    'bash -s -- arg < x.sh',
+    'sh -c \'echo "$1"\' sh arg',
+  ]) {
+    for (const mode of MODES) assert.equal(rule(c, mode).rule, null, `${mode}: ${c}`);
+  }
+});
+
+// A runner flag the stripper didn't know (pnpm's boolean -w, --reporter silent, npm --omit dev) or a form
+// like `yarn workspace x exec` hid the subcommand, so the command after it was never read.
+const RUNNER_FLAG_WRITES = [
+  "pnpm -w exec sh -ec '$GH pr merge 1'",
+  "pnpm --workspace-root exec sh -ec '$GH pr merge 1'",
+  "pnpm --reporter silent exec sh -ec '$GH pr merge 1'",
+  "pnpm --workspace-concurrency 1 -r exec sh -ec '$GH pr merge 1'",
+  "pnpm --test-pattern x exec sh -ec '$GH pr merge 1'",
+  "npm --omit dev exec -- bash -lc '$GH pr merge 1'",
+  "npm --globalconfig x exec -- sh -ec '$GH pr merge 1'",
+  "yarn workspace x exec sh -ec '$GH pr merge 1'",
+  "yarn workspaces foreach -A exec sh -ec '$GH pr merge 1'",
+  "bun --env-file .env x sh -ec '$GH pr merge 1'",
+  "npx --shell bash -c '$GH pr merge 1'",
+  "npm exec -c 'echo hi' -- sh -ec '$GH pr merge 1'",
+];
+
+test('runner flags the stripper does not know still reach the command', async () => {
+  for (const c of RUNNER_FLAG_WRITES) {
+    for (const mode of MODES) assert.equal(rule(c, mode).rule, 'wrapped-write', `${mode}: ${c}`);
+    const { out } = await hook(JSON.stringify(bash(c)), { GHX_HOOK_MODE: 'off' });
+    assert.equal(out?.hookSpecificOutput.permissionDecision, 'deny', c);
+  }
+  for (const c of [
+    'pnpm -r exec tsc --noEmit',
+    'pnpm --filter app exec vitest -t "gh pr merge"',
+    'yarn workspace app add lodash',
+    'npm -w pkg run build',
+    'pnpm -r --parallel run dev',
+    'npm run test -- --grep exec',
+    'bun x vitest run -t "gh pr merge"',
+  ]) {
+    for (const mode of MODES) assert.equal(rule(c, mode).rule, null, `${mode}: ${c}`);
+  }
+});
+
 // Commands an agent runs, from the security review of #41's corpus: each decides as on main. The
 // intended changes are elsewhere in this file (`echo gh pr merge 1`, `ssh host gh pr merge 1`).
 const CORPUS_STEERED: ReadonlyArray<readonly [string, string]> = [
