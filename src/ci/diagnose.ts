@@ -189,6 +189,7 @@ export function createDiagnoser(o: DiagnoserOptions): Diagnoser {
         ...(o.config?.logPatterns ? { logPatterns: o.config.logPatterns } : {}),
         ...(o.excerptLines !== undefined ? { excerptLines: o.excerptLines } : {}),
         timeoutMs: o.logTimeoutMs ?? DIAGNOSIS_LOG_TIMEOUT_MS,
+        clock: o.clock,
       });
     } catch (e) {
       rethrowControlFlow(e);

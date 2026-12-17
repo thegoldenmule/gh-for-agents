@@ -5,6 +5,7 @@
 // log to fetch: it is returned as is, `noRunner: true`, with no warning.
 import { readFileSync } from 'node:fs';
 import type { ArtifactStore } from '../../core/artifacts.ts';
+import type { Clock } from '../../core/clock.ts';
 import type { Gh } from '../../gh/index.ts';
 import type { RepoRef } from '../../gh/types.ts';
 import { type ActionsJob, failingStep, fetchJob, isNoRunner } from '../github.ts';
@@ -42,6 +43,8 @@ export interface AnalyzeJobOptions {
   logPatterns?: readonly string[];
   excerptLines?: number;
   timeoutMs?: number;
+  /** Passed to fetchJobLog, which holds the log strip on it. */
+  clock?: Clock;
 }
 
 export async function analyzeJob(o: AnalyzeJobOptions): Promise<JobAnalysis> {
@@ -70,6 +73,7 @@ export async function analyzeJob(o: AnalyzeJobOptions): Promise<JobAnalysis> {
     repo: o.repo,
     jobId: o.jobId,
     ...(o.timeoutMs !== undefined ? { timeoutMs: o.timeoutMs } : {}),
+    ...(o.clock ? { clock: o.clock } : {}),
   });
   if (!fetched.ok) return { ...none, warnings: [fetched.warning] };
   const all = readFileSync(fetched.log.path, 'utf8').split('\n');
