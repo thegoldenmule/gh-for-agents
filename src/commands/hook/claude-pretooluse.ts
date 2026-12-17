@@ -28,7 +28,7 @@ export default defineCommand({
     "event's cwd is in a checkout with .github/ghx.json (found by walking up to .git; no gh or git spawn): " +
     'a raw gh write ghx wraps (gh pr merge, gh -R o/r pr create, its gh api REST or GraphQL form, …) gets ' +
     'permissionDecision deny in every mode; any other raw GitHub write (a gh api write, a GraphQL request not ' +
-    'provably a query, gh pr update-branch, gh run cancel, …) not listed in hook.allowWrites, a gh CI polling ' +
+    'provably a query, any other gh pr/issue/run/workflow command that does not only read, …) not listed in hook.allowWrites, a gh CI polling ' +
     'loop (Bash or Monitor) and a gh read ghx wraps get permissionDecision deny (GHX_HOOK_MODE=deny|ask|off; ' +
     'default deny), each naming the ghx replacement or the allowWrites entry. Elsewhere gh calls get no ' +
     'output. Fails open: any error, unparseable stdin or a missing cwd exits 0 with no output. No gh calls. ' +

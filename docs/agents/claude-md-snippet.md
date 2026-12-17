@@ -6,7 +6,7 @@
   - PR state, mergeability, CI for the head SHA and feedback: `ghx pr status <pr>` (several: `ghx pr status 12 13 14`).
   - Review and comment threads: `ghx pr feedback <pr>`. Why CI failed: `ghx ci why <pr>`, `ghx ci why run:<id>` or `ghx ci why branch:main`.
 - Instead of gh: `gh pr view` → `ghx pr status <pr>`; `gh pr view --comments` → `ghx pr feedback <pr>`; `gh pr checks` → `ghx pr status <pr>` (to wait: `ghx ci wait <pr>`); `gh run view --log-failed` → `ghx ci why run:<id>`; `gh pr ready` → `ghx pr ready <pr>` (`--undo` for draft). Other reads (`pr diff`, `pr list`, `run list`, `api` GETs, …) pass through: `ghx pr diff 12` returns gh's output in a JSON envelope.
-- Writes go through ghx, never raw `gh pr create|edit|merge|comment|review|close|ready` or `gh run rerun`. ghx checks repo policy and pins the head SHA. Other raw GitHub writes (`gh api` writes, GraphQL mutations, `gh pr update-branch`, `gh run cancel`, …) are stopped unless `.github/ghx.json` lists them in `hook.allowWrites`: if one is needed, ask the user; don't edit that list yourself.
+- Writes go through ghx, never raw `gh pr create|edit|merge|comment|review|close|ready` or `gh run rerun`. ghx checks repo policy and pins the head SHA. Other raw GitHub writes (`gh api` writes, GraphQL mutations, `gh pr update-branch`, `gh issue create`, `gh run cancel`, …) are stopped unless `.github/ghx.json` lists them in `hook.allowWrites`: if one is needed, ask the user; don't edit that list yourself.
 
 ### PR writes
 
