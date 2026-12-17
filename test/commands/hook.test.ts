@@ -269,7 +269,7 @@ test('bash-gh-pr-view.json: deny, quoting the exact replacement', async () => {
 });
 
 /** The wrapped gh writes (hooks.md deny list) and gh api writes to a wrapped endpoint. */
-const WRITE = /gh (pr (create|edit|ready|merge|comment|review|close)|run rerun|api -X PUT)\b/;
+const WRITE = /gh (pr (create|edit|ready|merge|comment|review|close)|run rerun|api -X (PUT|POST|PATCH))\b/;
 
 test('wrapped gh commands, including piped and chained ones, name their replacement', () => {
   const cases: [string, RegExp][] = [
@@ -500,7 +500,9 @@ test('reads of those endpoints stay reads; another endpoint or a foreign repo is
   }
   // GET comments is still the pr feedback suggestion, by mode.
   assert.equal(rule('gh api --method GET /repos/o/r/issues/12/comments', 'ask').rule, 'replaces');
-  assert.equal(rule('gh api -X PUT repos/o/r/pulls/1/merged', 'deny').rule, null);
+  // Another endpoint is not a wrapped write, but every gh api write is stopped by mode (unwrapped-write).
+  assert.equal(rule('gh api -X PUT repos/o/r/pulls/1/merged', 'deny').rule, 'unwrapped-write');
+  assert.equal(rule('gh api -X PUT repos/o/r/pulls/1/merged', 'off').rule, null);
   const other = (slug: string) => slug === 'o/r';
   for (const c of [
     'gh api --method PUT repos/nodejs/node/pulls/1/merge',

@@ -116,7 +116,14 @@ export default defineCommand({
     'skipped.message',
     'next',
   ],
-  replaces: ['gh run rerun <run-id>', 'gh run rerun <run-id> --failed', 'gh run rerun <run-id> --job'],
+  replaces: [
+    'gh run rerun <run-id>',
+    'gh run rerun <run-id> --failed',
+    'gh run rerun <run-id> --job',
+    'gh api -X POST repos/{o}/{r}/actions/runs/{id}/rerun',
+    'gh api -X POST repos/{o}/{r}/actions/runs/{id}/rerun-failed-jobs',
+    'gh api -X POST repos/{o}/{r}/actions/jobs/{id}/rerun',
+  ],
   examples: [
     { argv: 'ghx ci rerun powerhouse-inc/powerhouse#3301 --flaky', note: 'Rerun only the jobs that look flaky' },
     { argv: 'ghx ci rerun 3301', note: 'Rerun every failed job of the completed runs on the head' },

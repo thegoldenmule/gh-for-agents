@@ -86,7 +86,7 @@ export default defineCommand({
   positionals: ['pr'],
   needs: { repo: 'inferred', config: 'none' },
   jsonInput: 'required',
-  replaces: ['gh pr comment', 'gh pr close --comment'],
+  replaces: ['gh pr comment', 'gh pr close --comment', 'gh api -X POST repos/{o}/{r}/issues/{n}/comments'],
   examples: [
     {
       argv: 'ghx pr comment octo/demo#7 --input -',

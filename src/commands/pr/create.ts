@@ -63,7 +63,7 @@ export default defineCommand({
   jsonInput: 'optional',
   timeout: { defaultMs: 120_000, maxMs: 600_000 },
   brief: ['ref', 'number', 'url', 'draft', 'head.sha', 'next'],
-  replaces: ['gh pr create'],
+  replaces: ['gh pr create', 'gh api -X POST repos/{o}/{r}/pulls'],
   schemaView: createSchemaView,
   examples: [
     { argv: 'ghx pr create -R octo/demo --input -', note: 'or --input pr.json', input: EXAMPLE },

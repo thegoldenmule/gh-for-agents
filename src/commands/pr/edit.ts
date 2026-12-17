@@ -75,7 +75,7 @@ export default defineCommand({
   jsonInput: 'optional',
   timeout: { defaultMs: 120_000, maxMs: 600_000 },
   brief: ['ref', 'url', 'rev', 'changed', 'draft', 'next'],
-  replaces: ['gh pr edit'],
+  replaces: ['gh pr edit', 'gh api -X PATCH repos/{o}/{r}/pulls/{n}'],
   examples: [
     { argv: 'ghx pr edit octo/demo#12 --input -', note: 'or --input patch.json', input: EXAMPLE },
     { argv: 'ghx pr edit --example', note: 'an example patch and the rules for this repo' },

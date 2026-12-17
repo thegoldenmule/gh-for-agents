@@ -12,7 +12,8 @@ import type { HookDecision, HookMode, HookRule } from './rules.ts';
  *
  * `decision` is what Claude Code does with the reply: `allow` (no output), `rewrite` (updatedInput
  * only), `ask` or `deny` (permissionDecision). `rule` names the branch: `wrapped-write` is the
- * always-denied raw gh write (and the only write rule); `escape-sequences` is the always-denied gh call
+ * always-denied raw gh write ghx wraps; `unwrapped-write` is any other raw GitHub write hook.allowWrites
+ * does not list, delivered as `ask` or `deny` by `mode`; `escape-sequences` is the always-denied gh call
  * with --allow-escape-sequences, which is not a write; `ci-wait-background` and `ci-wait-foreground` (a subagent's, or
  * an explicit --foreground) are the rewrites; `monitor-ci-wait`, `poll-loop`,
  * `compound-replaces` and `replaces` are the nudges toward ghx, delivered as `ask` or `deny` by `mode`.

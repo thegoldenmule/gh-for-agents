@@ -1,0 +1,683 @@
+// The hook's write rule beyond the wrapped writes (src/hook/writes.ts): in a configured repo, every raw
+// gh api write, every GraphQL request not provably a query, and the gh PR, CI and issue writes ghx does
+// not wrap follow GHX_HOOK_MODE (deny, ask, off) unless hook.allowWrites in .github/ghx.json lists them.
+// REST and GraphQL forms of the writes ghx wraps are wrapped writes, denied in every mode.
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, test } from 'node:test';
+import { allowlistFrom } from '../../src/hook/allow.ts';
+import { decideHookRule, type HookOutput, runHook } from '../../src/hook/rules.ts';
+import { scanShell } from '../../src/hook/shell.ts';
+import { FakeClock } from '../helpers/fake-clock.ts';
+import { runInProcess } from '../helpers/harness.ts';
+
+const MODES = ['deny', 'ask', 'off'] as const;
+type Mode = (typeof MODES)[number];
+
+const bash = (command: string) => ({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command } });
+const monitor = (command: string) => ({
+  hook_event_name: 'PreToolUse',
+  tool_name: 'Monitor',
+  tool_input: { command, description: 'watch', timeout_ms: 60_000 },
+});
+const reason = (o: HookOutput | null | undefined): string => o?.hookSpecificOutput.permissionDecisionReason ?? '';
+
+interface Opts {
+  allow?: readonly unknown[];
+  sameRepo?: (slug: string) => boolean;
+}
+const rule = (c: string, mode: Mode, o: Opts = {}) =>
+  decideHookRule(bash(c), mode, true, {
+    allow: () => allowlistFrom(o.allow ?? []),
+    ...(o.sameRepo ? { sameRepo: o.sameRepo } : {}),
+  });
+
+/** deny → deny, ask → ask, off → nothing: the unwrapped-write rule. */
+function assertStopped(c: string, o: Opts = {}, re?: RegExp): void {
+  for (const mode of MODES) {
+    const d = rule(c, mode, o);
+    if (mode === 'off') {
+      assert.deepEqual(d, { out: null, rule: null }, `${mode}: ${c}`);
+      continue;
+    }
+    assert.equal(d.rule, 'unwrapped-write', `${mode}: ${c}`);
+    assert.equal(d.out?.hookSpecificOutput.permissionDecision, mode, `${mode}: ${c}`);
+    assert.match(reason(d.out), /hook\.allowWrites/, `${mode}: ${c}`);
+    if (re) assert.match(reason(d.out), re, `${mode}: ${c}`);
+  }
+}
+
+/** Denied in every mode, as a wrapped write. */
+function assertWrapped(c: string, o: Opts = {}, re?: RegExp): void {
+  for (const mode of MODES) {
+    for (const make of [bash, monitor]) {
+      const d = decideHookRule(make(c), mode, true, { allow: () => allowlistFrom(o.allow ?? []) });
+      assert.equal(d.rule, 'wrapped-write', `${mode}: ${c}`);
+      assert.equal(d.out?.hookSpecificOutput.permissionDecision, 'deny', `${mode}: ${c}`);
+      assert.match(reason(d.out), /always denied/, `${mode}: ${c}`);
+      if (re) assert.match(reason(d.out), re, `${mode}: ${c}`);
+    }
+  }
+}
+
+function assertSilent(c: string, o: Opts = {}): void {
+  for (const mode of MODES) assert.deepEqual(rule(c, mode, o), { out: null, rule: null }, `${mode}: ${c}`);
+}
+
+/** A shell-quoted `-f query=…` (single quotes; the documents below hold none). */
+const q = (doc: string, flag = '-f'): string => `gh api graphql ${flag} query='${doc}'`;
+
+// --- GraphQL ---
+
+const QUERIES = [
+  'query { viewer { login } }',
+  '{ viewer { login } }',
+  'query($o: String!, $r: String!) { repository(owner: $o, name: $r) { pullRequests(first: 5) { nodes { number } } } }',
+  'query { a: viewer { login } b: viewer { name } }',
+  'query { viewer { ...F } } fragment F on User { login }',
+  'query A { viewer { login } } query B { viewer { name } }',
+  '# mutation { mergePullRequest(input: {}) { x } }\nquery { viewer { login } }',
+  'query { search(query: "mutation { addComment }", type: ISSUE, first: 1) { issueCount } }',
+  'query { search(query: """mutation""", type: ISSUE, first: 1) { issueCount } }',
+];
+
+test('GraphQL queries stay reads in every mode, however the request is spelled', () => {
+  for (const doc of QUERIES) {
+    for (const c of [
+      q(doc),
+      q(doc, '-F'),
+      q(doc, '--raw-field'),
+      q(doc, '--field'),
+      `${q(doc)} -F o=octo -f r=demo`,
+      `${q(doc)} -f operationName=B`,
+      `${q(doc)} --paginate --slurp`,
+      `gh api /graphql -f query='${doc}'`,
+      `gh api https://api.github.com/graphql -f query='${doc}'`,
+      `gh api https://ghe.example.com/api/graphql -f query='${doc}'`,
+      `gh api -X POST graphql -f query='${doc}' -H 'Accept: application/json'`,
+      `gh api graphql -f query='${doc}' --jq .data`,
+    ]) {
+      assertSilent(c);
+    }
+  }
+});
+
+const UNWRAPPED_MUTATIONS: [string, string][] = [
+  ['mutation { addStar(input: {starrableId: "x"}) { clientMutationId } }', 'addStar'],
+  [
+    'mutation { addLabelsToLabelable(input: {labelableId: "x", labelIds: ["y"]}) { clientMutationId } }',
+    'addLabelsToLabelable',
+  ],
+  [
+    'mutation { disablePullRequestAutoMerge(input: {pullRequestId: "x"}) { clientMutationId } }',
+    'disablePullRequestAutoMerge',
+  ],
+  ['mutation { updatePullRequestBranch(input: {pullRequestId: "x"}) { clientMutationId } }', 'updatePullRequestBranch'],
+  ['mutation M { s: addStar(input: {}) { clientMutationId } }', 'addStar'],
+  ['query { viewer { login } } mutation { addStar(input: {}) { clientMutationId } }', 'addStar'],
+  ['# a comment\nmutation # another\n{ addStar(input: {}) { x } }', 'addStar'],
+  ['mutation{addStar(input:{starrableId:"mutation"}){clientMutationId}}', 'addStar'],
+  ['mutation { constructor { x } }', 'constructor'],
+  ['mutation { __proto__ { x } }', '__proto__'],
+];
+
+test('a GraphQL mutation ghx does not wrap follows GHX_HOOK_MODE and names its allowWrites entry', () => {
+  for (const [doc, name] of UNWRAPPED_MUTATIONS) {
+    for (const c of [
+      q(doc),
+      q(doc, '-F'),
+      `${q(doc)} -f operationName=M`,
+      `gh api /graphql -f query='${doc}'`,
+      `gh api %67raphql -f query='${doc}'`,
+      `gh api GRAPHQL -f query='${doc}'`,
+      `gh api https://api.github.com/graphql -f query='${doc}'`,
+      `gh api -X GET graphql -f query='${doc}'`,
+      `gh api --method=put graphql -f query='${doc}'`,
+    ]) {
+      assertStopped(c, {}, new RegExp(`"mutation ${name}"`));
+      for (const mode of MODES) assertMonitorSame(c, mode);
+    }
+  }
+});
+
+function assertMonitorSame(c: string, mode: Mode): void {
+  const b = decideHookRule(bash(c), mode, true);
+  const m = decideHookRule(monitor(c), mode, true);
+  assert.equal(m.rule, b.rule, `Monitor ${mode}: ${c}`);
+}
+
+test('hook.allowWrites lets listed mutations through, and only when every root field is listed', () => {
+  const two = 'mutation { addStar(input: {}) { x } removeStar(input: {}) { x } }';
+  assertSilent(q(UNWRAPPED_MUTATIONS[0]?.[0] as string), { allow: ['mutation addStar'] });
+  assertSilent(q(two), { allow: ['mutation addStar', 'mutation removeStar'] });
+  assertSilent(q('mutation A { addStar(input: {}) { x } } mutation B { removeStar(input: {}) { x } }'), {
+    allow: ['mutation addStar', { write: 'mutation removeStar', reason: 'r' }],
+  });
+  assertStopped(q(two), { allow: ['mutation addStar'] }, /GraphQL mutation removeStar\)/);
+  assertStopped(q(two), { allow: ['mutation AddStar', 'mutation removeStar'] }, /"mutation addStar"/);
+  assertStopped(q(two), { allow: ['gh run cancel', 'POST graphql'] }, /"mutation addStar" and "mutation removeStar"/);
+});
+
+const WRAPPED_MUTATIONS: [string, RegExp][] = [
+  ['mutation { mergePullRequest(input: {pullRequestId: "x"}) { clientMutationId } }', /ghx pr merge/],
+  ['mutation { enablePullRequestAutoMerge(input: {pullRequestId: "x"}) { clientMutationId } }', /ghx pr merge/],
+  ['mutation { enqueuePullRequest(input: {pullRequestId: "x"}) { clientMutationId } }', /ghx pr merge/],
+  ['mutation { addComment(input: {subjectId: "x", body: "hi"}) { clientMutationId } }', /ghx pr comment/],
+  ['mutation { closePullRequest(input: {pullRequestId: "x"}) { clientMutationId } }', /ghx pr comment/],
+  ['mutation { createPullRequest(input: {}) { clientMutationId } }', /ghx pr create/],
+  ['mutation { updatePullRequest(input: {}) { clientMutationId } }', /ghx pr edit/],
+  ['mutation { markPullRequestReadyForReview(input: {}) { clientMutationId } }', /ghx pr ready/],
+  ['mutation { convertPullRequestToDraft(input: {}) { clientMutationId } }', /ghx pr ready/],
+  ['mutation { addPullRequestReview(input: {}) { clientMutationId } }', /ghx pr review/],
+  ['mutation { resolveReviewThread(input: {threadId: "x"}) { clientMutationId } }', /ghx pr resolve/],
+  ['mutation { m: mergePullRequest(input: {}) { x } }', /ghx pr merge/],
+  ['mutation { addStar(input: {}) { x } mergePullRequest(input: {}) { x } }', /ghx pr merge/],
+  ['query { viewer { login } } mutation Merge { mergePullRequest(input: {}) { x } }', /ghx pr merge/],
+  ['# merge it\nmutation { mergePullRequest(input: {body: "query { x }"}) { x } }', /ghx pr merge/],
+];
+
+test('a GraphQL mutation ghx wraps (mergePullRequest, addComment, …) is denied in every mode, allowlisted or not', () => {
+  for (const [doc, re] of WRAPPED_MUTATIONS) {
+    for (const c of [
+      q(doc),
+      q(doc, '-F'),
+      `${q(doc)} -f operationName=Merge`,
+      `gh api https://api.github.com/graphql -f query='${doc}'`,
+      `gh api graphql --allow-escape-sequences=false -f query='${doc}'`,
+      `ghx ci wait 1 && ${q(doc)}`,
+    ]) {
+      assertWrapped(c, { allow: ['mutation mergePullRequest', 'mutation addComment', 'mutation addStar'] }, re);
+    }
+  }
+});
+
+test('a GraphQL request the hook cannot prove is a query follows the mode, and no entry can allow it', () => {
+  const allow = ['mutation addStar', 'mutation mergePullRequest'];
+  for (const c of [
+    'gh api graphql -F query=@q.graphql',
+    'gh api graphql -F query=@-',
+    'gh api graphql --field query=@/tmp/q.graphql -f owner=o',
+    'gh api graphql --input body.json',
+    'gh api graphql --input - -f query="query { viewer { login } }"',
+    `gh api graphql -f query='query { viewer { login } }' -f query='mutation { addStar(input: {}) { x } }'`,
+    `gh api graphql -f 'query[]=query { viewer { login } }'`,
+    'gh api graphql -f owner=o',
+    `gh api 'graphql?query=mutation{addStar(input:{}){x}}' -f query='query { viewer { login } }'`,
+    `gh api graphql -f query='subscription { x }'`,
+    `gh api graphql -f query='mutation { ...F } fragment F on Mutation { addStar(input: {}) { x } }'`,
+    `gh api graphql -f query='mutation { ... on Mutation { addStar(input: {}) { x } } }'`,
+    `gh api graphql -f query='query { viewer { login }'`,
+    `gh api graphql -f query='query { mutation: viewer { login } }'`,
+    'gh api graphql -f query=@q.graphql',
+  ]) {
+    assertStopped(c, { allow }, /No hook\.allowWrites entry can allow it/);
+  }
+});
+
+// --- REST writes ghx does not wrap ---
+
+const METHOD_SPELLINGS = (m: string): string[] => [
+  `-X ${m}`,
+  `-X${m}`,
+  `-X=${m}`,
+  `-iX${m}`,
+  `--method ${m.toLowerCase()}`,
+  `--method=${m}`,
+  `-X GET --method ${m}`,
+];
+const ENDPOINT_SPELLINGS = (path: string): string[] => [
+  `repos/o/r/${path}`,
+  `repos/{owner}/{repo}/${path}`,
+  `/repos/o/r/${path}`,
+  `https://api.github.com/repos/o/r/${path}`,
+  `https://ghe.example.com/api/v3/repos/o/r/${path}`,
+  `https://ghe.example.com/api/./v3/repos/o/r/${path}`,
+  `'repos/o/r/${path}?x=1'`,
+  `repos/o/r/${path}/`,
+  `REPOS/O/R/${path.toUpperCase()}`,
+  `repos/o/r/./${path}`,
+  `repos/o/r/x/../${path}`,
+  `repos/o/r/${path.replace(/\//g, '%2F')}`,
+  `repositories/123/${path}`,
+];
+
+/** Every spelling of `method endpoint`, and the implicit POST of fields and --input when the method is POST. */
+function apiWrites(method: string, path: string): string[] {
+  const out: string[] = [];
+  for (const e of ENDPOINT_SPELLINGS(path)) for (const m of METHOD_SPELLINGS(method)) out.push(`gh api ${m} ${e}`);
+  if (method === 'POST') {
+    for (const f of ['-f x=1', '-F x=1', '--field x=1', '--raw-field=x=1', '--input b.json', '-fx=1']) {
+      out.push(`gh api repos/o/r/${path} ${f}`, `gh api ${f} /repos/{owner}/{repo}/${path}`);
+    }
+  }
+  return out;
+}
+
+const UNWRAPPED_REST: [string, string, string][] = [
+  ['PUT', 'pulls/1/update-branch', 'PUT repos/{owner}/{repo}/pulls/{number}/update-branch'],
+  ['POST', 'merges', 'POST repos/{owner}/{repo}/merges'],
+  ['PATCH', 'git/refs/heads/main', 'PATCH repos/{owner}/{repo}/git/refs/heads/main'],
+  ['DELETE', 'git/refs/heads/topic', 'DELETE repos/{owner}/{repo}/git/refs/heads/topic'],
+  ['POST', 'issues/1/labels', 'POST repos/{owner}/{repo}/issues/{number}/labels'],
+  ['POST', 'actions/workflows/ci.yml/dispatches', 'POST repos/{owner}/{repo}/actions/workflows/ci.yml/dispatches'],
+  ['POST', 'actions/runs/5/cancel', 'POST repos/{owner}/{repo}/actions/runs/{id}/cancel'],
+  ['POST', 'pulls/1/requested_reviewers', 'POST repos/{owner}/{repo}/pulls/{number}/requested_reviewers'],
+  ['PUT', 'pulls/1/merged', 'PUT repos/{owner}/{repo}/pulls/{number}/merged'],
+];
+
+test('a REST write ghx does not wrap follows GHX_HOOK_MODE in every spelling, with its allowWrites entry', () => {
+  for (const [method, path, entry] of UNWRAPPED_REST) {
+    for (const c of apiWrites(method, path)) assertStopped(c);
+    // The suggested entry is this repo's owner and name as placeholders, numbers as {number} or {id}.
+    assert.ok(reason(rule(`gh api -X ${method} repos/o/r/${path}`, 'deny').out).includes(`"${entry}"`), entry);
+  }
+  // Writes outside a repo are this repo's too: gh api names no other repo.
+  for (const c of ['gh api -X PUT user/starred/o/r', 'gh api -X PATCH user -f bio=x', 'gh api gists -f x=1']) {
+    assertStopped(c);
+  }
+  // `-f force=true` on a ref update, and the U+2215 junk suffix: no entry is offered for a path GitHub may read otherwise.
+  assertStopped('gh api -X PATCH repos/o/r/git/refs/heads/main -F force=true -f sha=abc', {}, /"PATCH /);
+  assertStopped('gh api -X PUT repos/o/r/pulls/1∕x/update-branch', {}, /No hook\.allowWrites entry can allow it/);
+});
+
+test('hook.allowWrites lets a listed REST write through in every spelling, and nothing else', () => {
+  const allow = [
+    'PUT repos/{owner}/{repo}/pulls/{number}/update-branch',
+    { write: 'POST repos/{owner}/{repo}/issues/*/labels', reason: 'triage' },
+  ];
+  for (const c of [...apiWrites('PUT', 'pulls/1/update-branch'), ...apiWrites('POST', 'issues/7/labels')]) {
+    assertSilent(c, { allow });
+  }
+  for (const c of [
+    'gh api -X POST repos/o/r/pulls/1/update-branch',
+    'gh api -X PUT repos/o/r/pulls/1/update-branch/x',
+    'gh api -X PUT repos/o/r/issues/1/update-branch',
+    'gh api -X DELETE repos/o/r/issues/1/labels',
+    'gh api -X PUT repos/o/r/pulls/1∕x/update-branch',
+    'gh api -X PUT repos/o/r/pulls/1%E2%88%95x/update-branch',
+    'gh api -X PUT repos/o/r/pulls/1/update-branch --bogus',
+    'gh api -X PUT repos/o/r/pulls/1/update-branch extra',
+    'gh api -X PUT -- repos/o/r/pulls/1/update-branch',
+    "gh api -X GET repos/o/r/pulls/1/update-branch -H 'X-HTTP-Method-Override: PUT'",
+    'gh api repos/o/r/pulls/1/update-branch -f _method=PUT -X GET',
+    "gh api -X PUT 'repos/o/r/pulls/1/update-branch?_method=DELETE'",
+  ]) {
+    assertStopped(c, { allow });
+  }
+  // A path nothing can place matches no entry; it counts as every wrapped endpoint, so it is denied outright.
+  for (const c of [
+    'gh api -X PUT ../repos/o/r/pulls/1/update-branch',
+    'gh api -X PUT repos/../../o/r/pulls/1/update-branch',
+  ]) {
+    assertWrapped(c, { allow });
+  }
+});
+
+// --- REST forms of wrapped writes: denied in every mode ---
+
+test('REST forms of the writes ghx wraps are wrapped writes, denied in every mode in every spelling', () => {
+  const cases: [string, string, RegExp][] = [
+    ['PATCH', 'pulls/1', /ghx pr edit/],
+    ['POST', 'pulls', /ghx pr create/],
+    ['POST', 'pulls/1/reviews', /ghx pr review/],
+    ['POST', 'pulls/1/comments', /ghx pr review/],
+    ['POST', 'issues/1/comments', /ghx pr comment/],
+    ['POST', 'actions/runs/5/rerun', /ghx ci rerun/],
+    ['POST', 'actions/runs/5/rerun-failed-jobs', /ghx ci rerun/],
+    ['POST', 'actions/jobs/9/rerun', /ghx ci rerun/],
+  ];
+  for (const [method, path, re] of cases) {
+    for (const c of apiWrites(method, path)) assertWrapped(c, { allow: [`${method} repos/{owner}/{repo}/${path}`] });
+    assertWrapped(`gh api -X ${method} repos/o/r/${path}`, {}, re);
+  }
+  // Any write method to such an endpoint, and the U+2215 junk suffix GitHub routes to the PR itself.
+  assertWrapped('gh api -X PATCH repos/o/r/pulls/1 -f state=closed');
+  assertWrapped('gh api -X PUT repos/o/r/pulls/1');
+  assertWrapped('gh api -X PATCH repos/o/r/pulls/1∕merge -f state=closed');
+  assertWrapped('gh api -X DELETE repos/o/r/pulls');
+  // Their reads stay reads.
+  for (const c of [
+    'gh api repos/o/r/pulls/1',
+    'gh api repos/o/r/pulls',
+    'gh api repos/o/r/pulls/1/reviews',
+    'gh api repos/o/r/actions/runs/5',
+  ]) {
+    assertSilent(c);
+  }
+});
+
+// --- gh commands ghx does not wrap ---
+
+const STOPPED_GH = [
+  'gh pr update-branch 1',
+  'gh pr update-branch 1 --rebase',
+  'gh pr lock 1',
+  'gh pr unlock 1',
+  'gh pr revert 1',
+  'gh run cancel 5',
+  'gh run delete 5',
+  'gh run ls --limit 1 && gh run cancel 5',
+  'gh workflow run ci.yml',
+  'gh workflow enable ci.yml',
+  'gh workflow disable ci.yml',
+  'gh issue comment 1 -b hi',
+  'gh issue close 1',
+  'gh issue reopen 1',
+  'gh issue edit 1 --add-label bug',
+  'gh issue lock 1',
+  'gh issue unlock 1',
+  'gh -R o/r pr update-branch 1',
+  'gh pr update-branch 1 -R o/r',
+  'gh issue comment 1 -b --help',
+];
+
+test('gh PR, CI and issue writes ghx does not wrap follow GHX_HOOK_MODE; hook.allowWrites lists them by name', () => {
+  for (const c of STOPPED_GH) assertStopped(c, {}, /"gh (pr|run|workflow|issue) [a-z-]+"/);
+  assertSilent('gh run cancel 5', { allow: ['gh run cancel'] });
+  assertSilent('gh -R o/r pr update-branch 1', { allow: [{ write: 'gh pr update-branch', reason: 'r' }] });
+  assertStopped('gh run delete 5', { allow: ['gh run cancel'] });
+  // Help only prints help.
+  for (const c of ['gh pr update-branch --help', 'gh run cancel -h', 'gh issue comment 1 --help']) assertSilent(c);
+});
+
+test('the gh writes ghx wraps stay wrapped writes; reads and pr checkout are untouched', () => {
+  for (const c of [
+    'gh pr edit 1 --title x',
+    'gh pr close 1',
+    'gh pr review 1 --approve',
+    'gh pr ready 1',
+    'gh run rerun 5',
+  ]) {
+    assertWrapped(c, { allow: ['gh pr update-branch'] });
+  }
+  for (const c of [
+    'gh pr list',
+    'gh pr diff 1',
+    'gh pr checkout 1',
+    'gh run list',
+    'gh run view 5',
+    'gh run download 5 -D out',
+    'gh workflow list',
+    'gh workflow view ci.yml',
+    'gh issue view 1',
+    'gh issue list',
+    'gh release create v1',
+    'gh label create bug',
+  ]) {
+    assertSilent(c);
+  }
+});
+
+// --- reads, scope and order ---
+
+test('ordinary gh api reads are unchanged in every mode', () => {
+  for (const c of [
+    'gh api repos/o/r/pulls/1',
+    'gh api user',
+    'gh api /user --jq .login',
+    'gh api -X GET search/issues -f q=is:open',
+    'gh api --method get repos/o/r/pulls -F per_page=100',
+    'gh api --paginate repos/o/r/pulls',
+    'gh api -i repos/o/r',
+    'gh api --method HEAD repos/o/r',
+    'gh api https://ghe.example.com/api/v3/repos/o/r/pulls/1',
+    'gh api repos/o/r/pulls/1%20/merge',
+    'gh api ../x',
+    // -X GET sends fields as query parameters: a read, even of an endpoint ghx wraps.
+    'gh api -X GET repos/o/r/pulls/1/merge -f x=1',
+    'gh api --help',
+    'gh api',
+    "gh api -H 'Accept: application/vnd.github.raw' repos/o/r/contents/README.md",
+  ]) {
+    assertSilent(c);
+  }
+});
+
+test('a write to another repo is out of scope; a decoy or an unplain path is this repo', () => {
+  const sameRepo = (slug: string) => slug === 'o/r';
+  for (const c of [
+    'gh api -X POST repos/nodejs/node/issues/1/labels -f labels[]=bug',
+    'gh api -X PUT https://api.github.com/repos/nodejs/node/pulls/1/update-branch',
+    'gh run cancel 5 -R nodejs/node',
+    'gh -R nodejs/node issue comment 1 -b hi',
+    'gh issue comment https://github.com/nodejs/node/issues/1 -b hi',
+  ]) {
+    assertSilent(c, { sameRepo });
+  }
+  for (const c of [
+    'gh api -X PUT repos/nodejs/node/../../o/r/pulls/1/update-branch',
+    'gh api -X PUT repos/nodejs/node/./pulls/1/update-branch',
+    'gh api -iq repos/nodejs/node -X POST repos/o/r/merges',
+    'gh issue comment 1 -b -Rnodejs/node',
+    `gh api graphql -f query='mutation { addStar(input: {}) { x } }'`,
+  ]) {
+    assertStopped(c, { sameRepo });
+  }
+  // Only in a repo that opted in.
+  for (const mode of MODES) {
+    assert.deepEqual(decideHookRule(bash('gh api -X POST repos/o/r/merges'), mode, false), { out: null, rule: null });
+  }
+});
+
+test('order: wrapped writes and escape sequences first; the write rule before the ci wait rewrite', () => {
+  assert.equal(rule('gh api -X POST repos/o/r/merges --allow-escape-sequences', 'deny').rule, 'escape-sequences');
+  assert.equal(rule('gh api -X POST repos/o/r/merges && gh pr merge 1', 'ask').rule, 'wrapped-write');
+  const chained = rule('ghx ci wait 1 && gh api -X POST repos/o/r/merges -f base=main -f head=x', 'deny');
+  assert.equal(chained.rule, 'unwrapped-write');
+  assert.equal(chained.out?.hookSpecificOutput.updatedInput, undefined);
+  assert.equal(rule('ghx ci wait 1 && gh run cancel 5', 'off').rule, null, 'off: no rewrite, no write rule');
+});
+
+// --- the hook end to end, reading .github/ghx.json ---
+
+const tmp = mkdtempSync(join(tmpdir(), 'ghx-hook-writes-'));
+after(() => rmSync(tmp, { recursive: true, force: true }));
+
+function checkout(name: string, config: unknown): string {
+  const root = join(tmp, name);
+  mkdirSync(join(root, '.git'), { recursive: true });
+  writeFileSync(join(root, '.git', 'config'), '[remote "origin"]\n\turl = https://github.com/o/r.git\n');
+  mkdirSync(join(root, '.github'), { recursive: true });
+  writeFileSync(join(root, '.github', 'ghx.json'), typeof config === 'string' ? config : JSON.stringify(config));
+  return root;
+}
+
+const ALLOWING = checkout('allowing', {
+  version: 1,
+  hook: { allowWrites: ['mutation addStar', 'gh run cancel', 'PUT repos/{owner}/{repo}/pulls/{number}/update-branch'] },
+});
+const PLAIN = checkout('plain', '{}\n');
+const BROKEN = checkout('broken', '{ "hook": { "allowWrites": ["mutation addStar"] ');
+
+async function hook(cwd: string, command: string, mode: Mode) {
+  const stdin = JSON.stringify({ ...bash(command), cwd });
+  const r = await runInProcess(['hook', 'claude-pretooluse'], { stdin, env: { GHX_HOOK_MODE: mode } });
+  assert.equal(r.exitCode, 0);
+  assert.deepEqual(r.calls, [], 'no gh or git calls');
+  return r.stdout === '' ? null : (JSON.parse(r.stdout) as HookOutput);
+}
+
+test('the hook reads hook.allowWrites from the repo it runs in; a missing or broken key allows nothing', async () => {
+  const listed = [
+    `gh api graphql -f query='mutation { addStar(input: {}) { x } }'`,
+    'gh run cancel 5',
+    'gh api -X PUT repos/o/r/pulls/3/update-branch',
+  ];
+  for (const mode of MODES) {
+    for (const c of listed) {
+      assert.equal(await hook(ALLOWING, c, mode), null, `${mode}: ${c}`);
+      for (const cwd of [PLAIN, BROKEN]) {
+        const out = await hook(cwd, c, mode);
+        assert.equal(out?.hookSpecificOutput.permissionDecision, mode === 'off' ? undefined : mode, `${mode}: ${c}`);
+      }
+    }
+    const merge = await hook(
+      ALLOWING,
+      `gh api graphql -f query='mutation { mergePullRequest(input: {}) { x } }'`,
+      mode,
+    );
+    assert.equal(merge?.hookSpecificOutput.permissionDecision, 'deny', mode);
+    const other = await hook(ALLOWING, 'gh run delete 5', mode);
+    assert.equal(other?.hookSpecificOutput.permissionDecision, mode === 'off' ? undefined : mode, mode);
+  }
+});
+
+// --- hostile input ---
+
+test('fuzz: the write rule never throws, and runHook always answers null or JSON', () => {
+  const words = [
+    'gh',
+    'api',
+    'graphql',
+    '-X',
+    'POST',
+    '-XPUT',
+    '--method',
+    '--method=',
+    '-f',
+    '-F',
+    'query=',
+    'query=@x',
+    '-fquery=',
+    '--input',
+    '-',
+    '--',
+    '-H',
+    'X-HTTP-Method-Override:',
+    'repos/o/r/pulls/1',
+    'repositories/1',
+    '%2E%2E',
+    '..',
+    '%',
+    '%E2%88%95',
+    '∕',
+    '?',
+    '#',
+    'https://h/api/v3/',
+    'mutation{a(b:"c"){d}}',
+    '{',
+    '}',
+    '"',
+    '"""',
+    '\\',
+    '&&',
+    ';',
+    '|',
+    '$(',
+    ')',
+    '`',
+    "'",
+    'pr',
+    'run',
+    'issue',
+    'cancel',
+    'update-branch',
+    'comment',
+    '-R',
+    'o/r',
+    '-h',
+    '--help',
+    'mutation',
+    'query',
+    '...',
+    '@',
+    '\n',
+    '\0',
+    '\uFEFF',
+  ];
+  let seed = 11;
+  const rand = (n: number): number => {
+    seed = (seed * 1103515245 + 12345) % 2147483648;
+    return seed % n;
+  };
+  const allow = allowlistFrom(['mutation a', 'gh run cancel', 'POST repos/{o}/{r}/*', 'PUT *']);
+  const clock = new FakeClock();
+  for (let i = 0; i < 4000; i++) {
+    const n = 1 + rand(14);
+    const parts: string[] = [];
+    for (let k = 0; k < n; k++) parts.push(words[rand(words.length)] as string);
+    const command = parts.join(rand(3) === 0 ? '' : ' ');
+    for (const mode of MODES) {
+      const d = decideHookRule(bash(command), mode, true, { allow: () => allow, sameRepo: () => rand(2) === 0 });
+      assert.ok(d.rule === null || typeof d.rule === 'string');
+    }
+    const out = runHook(JSON.stringify({ ...bash(command), cwd: ALLOWING }), { GHX_HOOK_MODE: 'deny' }, clock);
+    if (out !== null) JSON.parse(out);
+  }
+});
+
+test('GHX_HOOK_LOG records the write rule as unwrapped-write', () => {
+  const log = join(tmp, 'hook.ndjson');
+  const clock = new FakeClock();
+  for (const mode of MODES) {
+    runHook(
+      JSON.stringify({ ...bash('gh run cancel 5'), cwd: PLAIN }),
+      { GHX_HOOK_MODE: mode, GHX_HOOK_LOG: log },
+      clock,
+    );
+  }
+  const lines = readFileSync(log, 'utf8')
+    .trim()
+    .split('\n')
+    .map((l) => JSON.parse(l));
+  assert.deepEqual(
+    lines.map((l) => [l.mode, l.decision, l.rule]),
+    [
+      ['deny', 'deny', 'unwrapped-write'],
+      ['ask', 'ask', 'unwrapped-write'],
+      ['off', 'allow', null],
+    ],
+  );
+});
+
+test('scanShell marks the words the shell would still rewrite', () => {
+  const cases: [string, string[] | undefined][] = [
+    [`gh api graphql -f query='query($n: Int!) { a(n: $n) }'`, undefined],
+    [`gh api graphql -f query="query(\\$n: Int!) { a }"`, undefined],
+    [`gh api graphql -f query="a \\"b\\" \\\\ c"`, undefined],
+    [`gh api graphql -f query="a $X b"`, ['query=a $X b']],
+    ['gh api graphql -f query="$(cat q.graphql)"', ['query=$(cat q.graphql)']],
+    ['gh api graphql -f query="a `id` b"', ['query=a `id` b']],
+    [`gh api graphql -f query="a \\n b"`, ['query=a n b']],
+    ['gh api graphql -f query=$Q', ['query=$Q']],
+    ['gh api graphql -f query=${Q}', ['query=${Q}']],
+    ['gh api repos/{owner}/{repo}/pulls -f x=*', ['repos/{owner}/{repo}/pulls', 'x=*']],
+    ['gh api ~/x', ['~/x']],
+    ["gh api graphql -f query=$'mutation'", ['query=$mutation']],
+  ];
+  for (const [c, want] of cases) {
+    const inv = scanShell(c).invocations[0];
+    assert.deepEqual(inv?.expanded, want, c);
+  }
+});
+
+test('a GraphQL document the shell would still rewrite is not provably a query; a wrapped mutation in it is still denied', () => {
+  for (const c of [
+    `gh api graphql -f query="query { search(query: \\"$X\\", type: ISSUE, first: 1) { issueCount } }"`,
+    'gh api graphql -f query="$(cat q.graphql)"',
+    'gh api graphql -f query=$Q',
+    `gh api graphql -f query="query { viewer { login } }\`echo\`"`,
+    `gh api graphql -f query="query { viewer { login } } \\x"`,
+  ]) {
+    assertStopped(c, { allow: ['mutation addStar'] }, /shell expansion|cannot prove/);
+  }
+  // Single quotes keep GraphQL variables literal; an escaped \$ in double quotes is a plain $.
+  for (const c of [
+    `gh api graphql -f query='query($n: Int!) { repository(owner: "o", name: "r") { pullRequest(number: $n) { title } } }' -F n=12`,
+    `gh api graphql -f query="query(\\$n: Int!) { repository(owner: \\"o\\", name: \\"r\\") { pullRequest(number: \\$n) { title } } }" -F n=12`,
+    `gh api graphql -f query='query { viewer { login } }' -F n="$N"`,
+  ]) {
+    assertSilent(c);
+  }
+  assertWrapped(
+    `gh api graphql -f query="mutation { mergePullRequest(input: {pullRequestId: \\"$ID\\"}) { clientMutationId } }"`,
+    {},
+    /ghx pr merge/,
+  );
+  // An allowlisted mutation with an expansion in the document is not provably that mutation alone.
+  assertStopped(`gh api graphql -f query="mutation { addStar(input: {starrableId: \\"$ID\\"}) { x } }"`, {
+    allow: ['mutation addStar'],
+  });
+});

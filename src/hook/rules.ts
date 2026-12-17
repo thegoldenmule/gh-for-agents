@@ -10,7 +10,9 @@
 // the hook only places `ghx ci wait`: the main thread's in the background, a subagent's in the foreground
 // with --foreground and the 10-minute Bash timeout (src/hook/wait.ts). A gh call that names another repo (-R, a URL, a
 // literal gh api repos/o/r path) is judged by that repo, not the cwd: unless it is one of the checkout's
-// own remotes, it is out of scope too (src/hook/foreign.ts).
+// own remotes, it is out of scope too (src/hook/foreign.ts). Every other raw GitHub write in a configured
+// repo (any gh api write, a GraphQL request not provably a query, gh pr update-branch, gh run cancel, …)
+// follows GHX_HOOK_MODE unless hook.allowWrites in .github/ghx.json lists it (src/hook/writes.ts).
 import type { Clock } from '../core/clock.ts';
 import { apiPath, apiShape } from '../gh/guard.ts';
 import {
@@ -22,12 +24,14 @@ import {
   takeRepoFlag,
   WRAPPED_WRITES,
 } from '../passthrough/policy.ts';
+import { type Allowlist, EMPTY_ALLOWLIST, lazyAllowlist, loadAllowlist } from './allow.ts';
 import { isForeign, localRepoSlugs } from './foreign.ts';
 import { logHookEvent } from './log.ts';
 import REPLACES from './replaces.generated.json' with { type: 'json' };
 import { ghxConfigured } from './repo.ts';
 import { type Invocation, isCiWait, isGh, isGhx, scanShell } from './shell.ts';
 import { isSubagent, runWaitAdvice, waitRewrite } from './wait.ts';
+import { isApiWrite, stoppedWrite, type WriteFinding, withoutEscapes, wrappedMutation } from './writes.ts';
 
 export type HookMode = 'ask' | 'deny' | 'off';
 
@@ -48,6 +52,15 @@ export interface ReplacesEntry {
 }
 
 export const REPLACES_TABLE: readonly ReplacesEntry[] = REPLACES;
+
+/**
+ * The table with `gh api` patterns that name a method first, so `gh api -X POST …/pulls/1/comments` is
+ * pointed at ghx pr review (a POST pattern), not ghx pr feedback (the endpoint's read).
+ */
+const BY_METHOD_FIRST: readonly ReplacesEntry[] = [
+  ...REPLACES_TABLE.filter((e) => /^gh api .*(-X|--method)\b/.test(e.pattern)),
+  ...REPLACES_TABLE.filter((e) => !/^gh api .*(-X|--method)\b/.test(e.pattern)),
+];
 
 export function hookMode(env: Readonly<Record<string, string | undefined>>): HookMode {
   const v = env.GHX_HOOK_MODE?.trim().toLowerCase();
@@ -252,7 +265,7 @@ function replacementReason(inv: Invocation): string | undefined {
       return `ghx replaces \`${shown}\`. ${d.error.hint ?? `Use: ${suggestion.join(' ')}.`}`;
     }
   }
-  for (const e of REPLACES_TABLE) {
+  for (const e of BY_METHOD_FIRST) {
     if (e.pattern.includes('&&')) continue;
     if (isBare(e.pattern) && d.kind === 'run') continue;
     if (matchesPattern(e.pattern, inv.argv)) {
@@ -263,19 +276,48 @@ function replacementReason(inv: Invocation): string | undefined {
 }
 
 /**
- * Is it a raw gh write that ghx wraps: a wrapped verb (pr merge, …) or a gh api write to an endpoint a
- * ghx command replaces, with any method? A gh api call is a write unless it parses cleanly as a GET
- * without fields, the same line decideApi draws.
+ * Is it a raw gh write that ghx wraps: a wrapped verb (pr merge, …), a gh api write to an endpoint a
+ * ghx command replaces, with any method, or a GraphQL mutation ghx has a command for (WRAPPED_MUTATIONS)?
+ * A gh api call is a write unless it parses cleanly as a GET or HEAD with no method override (isApiWrite):
+ * `-X GET` puts fields in the query string, so `gh api -X GET repos/o/r/pulls -F per_page=100` is a read.
  */
 function isWrappedWrite(inv: Invocation): boolean {
-  const raw = inv.argv.slice(1);
+  const raw = withoutEscapes(inv.argv.slice(1));
   if (raw[0] === 'api') {
-    const shape = apiShape(raw);
-    const write = shape.ambiguous || shape.method !== 'GET' || shape.hasFields;
-    return write && wrappedApiPatterns().some((p) => callsApiPattern(p, raw, true));
+    const write = isApiWrite(apiShape(raw));
+    return (
+      (write && wrappedApiPatterns().some((p) => callsApiPattern(p, raw, true))) || wrappedMutation(raw) !== undefined
+    );
   }
   const d = decide(raw);
   return d.kind === 'refuse' && d.wrapped !== undefined && WRAPPED_WRITES.has(d.wrapped);
+}
+
+/** The reason for a wrapped GraphQL mutation (`gh api graphql -f query='mutation { mergePullRequest … }'`). */
+function mutationReason(inv: Invocation): string | undefined {
+  const f = wrappedMutation(inv.argv.slice(1));
+  if (f?.wrapped === undefined) return undefined;
+  return `ghx replaces \`${shownCommand(inv)}\`, a ${f.what}: use \`ghx ${f.wrapped}\` (ghx ${f.wrapped} --help lists its arguments).`;
+}
+
+/** A gh invocation as the agent wrote it, shortened for a reason line. */
+function shownCommand(inv: Invocation): string {
+  const s = `gh ${inv.argv.slice(1).join(' ')}`.trim();
+  return s.length > 300 ? `${s.slice(0, 299)}…` : s;
+}
+
+/** The reason for a raw write ghx does not wrap, which the hook stops unless hook.allowWrites lists it. */
+function stoppedReason(inv: Invocation, f: WriteFinding): string {
+  const head = f.unread
+    ? `\`${shownCommand(inv)}\` may write to GitHub: it is ${f.what}.`
+    : `\`${shownCommand(inv)}\` writes to GitHub (${f.what}), and ghx has no command for it.`;
+  const scope =
+    ' In a repo with .github/ghx.json the hook stops gh api writes, GraphQL mutations and gh PR, CI and issue writes that hook.allowWrites in .github/ghx.json does not list.';
+  const fix =
+    f.entries.length > 0
+      ? ` If it is needed, ask the user to run it, or to add ${f.entries.map((e) => `"${e}"`).join(' and ')} to hook.allowWrites.`
+      : ` No hook.allowWrites entry can allow it: ${f.why ?? 'the hook cannot read it'}. If it is needed, ask the user to run it.`;
+  return `${head}${scope}${fix}`;
 }
 
 const WRITE_DENIED =
@@ -326,6 +368,7 @@ function nudge(mode: 'ask' | 'deny', reason: string): HookOutput {
 /** Which branch of decideHook produced the reply; null when there is none. Recorded in GHX_HOOK_LOG. */
 export type HookRule =
   | 'wrapped-write'
+  | 'unwrapped-write'
   | 'escape-sequences'
   | 'ci-wait-background'
   | 'ci-wait-foreground'
@@ -358,6 +401,11 @@ export interface HookOptions {
    * Default: every named repo is this one.
    */
   sameRepo?: (slug: string) => boolean;
+  /**
+   * hook.allowWrites from the repo's .github/ghx.json (src/hook/allow.ts), read only when a write the
+   * hook would stop comes up. Default: empty, so every such write is stopped.
+   */
+  allow?: () => Allowlist;
 }
 
 /**
@@ -390,7 +438,10 @@ export function decideHookRule(event: unknown, mode: HookMode, enforce = true, o
   const write = gh.find(isWrappedWrite);
   if (write)
     return {
-      out: nudge('deny', `${compound ?? replacementReason(write) ?? ''}${WRITE_DENIED}`.trim()),
+      out: nudge(
+        'deny',
+        `${compound ?? replacementReason(write) ?? mutationReason(write) ?? ''}${WRITE_DENIED}`.trim(),
+      ),
       rule: 'wrapped-write',
     };
   // Raw terminal escape sequences, in every mode too. After wrapped writes, so a wrapped write that also
@@ -400,6 +451,14 @@ export function decideHookRule(event: unknown, mode: HookMode, enforce = true, o
   const escapes = scan.invocations.map(normalized).find((inv) => isGh(inv) && hasAllowEscapes(inv.argv.slice(1)));
   if (escapes) return { out: nudge('deny', escapesReason(escapes)), rule: 'escape-sequences' };
   if (mode === 'off') return none;
+
+  // Every other raw GitHub write, by GHX_HOOK_MODE, unless hook.allowWrites lists it. Before the rewrite,
+  // like wrapped writes, so `ghx ci wait 1 && gh api -X PATCH …` is not just moved to the background.
+  const allow = lazyAllowlist(opts.allow ?? (() => EMPTY_ALLOWLIST));
+  for (const inv of gh) {
+    const f = stoppedWrite(inv.argv.slice(1), allow, inv.expanded);
+    if (f) return { out: nudge(mode, stoppedReason(inv, f)), rule: 'unwrapped-write' };
+  }
 
   const rewrite = tool === 'Bash' ? rewriteWait(event, input) : null;
   if (rewrite) return rewrite;
@@ -440,7 +499,8 @@ export function runHook(stdin: string, env: Readonly<Record<string, string | und
       slugs ??= localRepoSlugs(isObject(event) ? event.cwd : undefined);
       return slugs.has(slug);
     };
-    const decision = decideHookRule(event, mode, enforce, { sameRepo });
+    const allow = () => loadAllowlist(isObject(event) ? event.cwd : undefined);
+    const decision = decideHookRule(event, mode, enforce, { sameRepo, allow });
     const logPath = env.GHX_HOOK_LOG;
     if (logPath) logHookEvent(logPath, event, decision, { mode, enforce, clock });
     return decision.out === null ? null : JSON.stringify(decision.out);
