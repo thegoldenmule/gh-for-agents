@@ -60,7 +60,7 @@ export interface ShellScan {
    */
   uncertain: boolean;
   /**
-   * A part that mentions gh nests deeper than the scanner reads: over MAX_DEPTH rescans (`bash -c` in a
+   * A part that may name gh (mayNameGh) nests deeper than the scanner reads: over MAX_DEPTH rescans (`bash -c` in a
    * `$(…)` in …), or over LEX_DEPTH `"$(` inside each other. Unread, so the hook fails closed.
    */
   deep: boolean;
@@ -72,6 +72,15 @@ export interface ShellScan {
  */
 export function mentionsGh(text: string): boolean {
   return text.replace(/["'\\]/g, '').includes('gh');
+}
+
+/**
+ * Could this text run gh, as far as a quick look can tell: it mentions gh, or holds something that can build
+ * a command word (`$`, a backquote, a backslash, a glob character or `{`: `g$'h'`, `g$(:)h`, `/usr/bin/g?`).
+ * For text the scanner did not read; deliberately generous.
+ */
+export function mayNameGh(text: string): boolean {
+  return mentionsGh(text) || /[$`\\*?[{]/.test(text);
 }
 
 interface Token {
@@ -666,8 +675,8 @@ export function scanShell(command: string, depth = 0): ShellScan {
     deep: false,
   };
   if (depth > MAX_DEPTH) {
-    // A script inside too many others (bash -c in $(…) in bash -c …): unread, so fail closed if it names gh.
-    out.deep = mentionsGh(command);
+    // A script inside too many others (bash -c in $(…) in bash -c …): unread, so fail closed if it may name gh.
+    out.deep = mayNameGh(command);
     return out;
   }
   if (depth === 0) {
@@ -679,7 +688,7 @@ export function scanShell(command: string, depth = 0): ShellScan {
   const { segs, pipe, uncertain, deep } = segments(command);
   out.pipe = pipe;
   out.uncertain = uncertain;
-  out.deep = deep && mentionsGh(command);
+  out.deep = deep && mayNameGh(command);
   const merge = (inner: ShellScan): void => {
     out.invocations.push(...inner.invocations);
     out.pipe ||= inner.pipe;
@@ -750,6 +759,11 @@ export function scanShell(command: string, depth = 0): ShellScan {
       if (!w) break;
       const t = w.text;
       if (!w.quoted && KEYWORDS.has(t)) {
+        // `function g { gh "$@"; }`: the name is not a command; the body after it is.
+        if (t === 'function') {
+          i += 2;
+          continue;
+        }
         if (LOOP_WORDS.has(t)) {
           if (POLL_WORDS.has(t)) out.loop = true;
           // `for x in a b c`: no command in this segment.
@@ -895,7 +909,7 @@ export function scanShell(command: string, depth = 0): ShellScan {
         let end = k + 1;
         while (end < rest.length && argv[end] !== ';' && !(argv[end] === '+' && argv[end - 1] === '{}')) end++;
         const action = rest.slice(k + 1, end);
-        if (inner >= MAX_INNER) out.deep ||= action.some((t) => mentionsGh(t.text));
+        if (inner >= MAX_INNER) out.deep ||= action.some((t) => mayNameGh(t.raw));
         else {
           const sub = scanWords(
             seg,
