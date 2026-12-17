@@ -29,6 +29,11 @@ test('parseAllowEntry reads the three forms', () => {
   for (const name of ['issue create', 'issue delete', 'issue develop', 'pr reopen', 'pr frobnicate', 'run approve']) {
     assert.deepEqual(parseAllowEntry(`gh ${name}`), { kind: 'gh', command: name });
   }
+  // gh's own aliases name their verb, which is what the hook matches.
+  assert.deepEqual(parseAllowEntry('gh issue new'), { kind: 'gh', command: 'issue create' });
+  assert.ok(allowlistFrom(['gh issue new']).gh('issue create'));
+  // Prototype keys are verbs like any other.
+  assert.deepEqual(parseAllowEntry('gh pr constructor'), { kind: 'gh', command: 'pr constructor' });
 });
 
 test('parseAllowEntry refuses what it cannot place, reads, GraphQL by path and wrapped gh writes', () => {
@@ -76,11 +81,26 @@ test('parseAllowEntry refuses what it cannot place, reads, GraphQL by path and w
     'POST repositories/9/issues',
     'POST Repositories/{id}/issues/*/labels',
     'DELETE repositories',
+    // Aliases of a read or a wrapped verb, and mutations ghx wraps: they could never match.
+    'gh pr co',
+    'gh pr ls',
+    'gh issue ls',
+    'gh run ls',
+    'gh workflow ls',
+    'gh pr new',
+    'mutation mergePullRequest',
+    'mutation addComment',
+    'mutation resolveReviewThread',
   ]) {
     assert.equal(typeof parseAllowEntry(bad), 'string', bad);
   }
   assert.match(parseAllowEntry('gh pr merge') as string, /ghx wraps/);
   assert.match(parseAllowEntry('gh pr view') as string, /only reads/);
+  assert.match(parseAllowEntry('gh pr co') as string, /gh pr checkout only reads/);
+  assert.match(parseAllowEntry('gh issue ls') as string, /gh issue list only reads/);
+  assert.match(parseAllowEntry('gh pr new') as string, /gh pr create is a write ghx wraps/);
+  assert.match(parseAllowEntry('mutation mergePullRequest') as string, /write ghx wraps \(ghx pr merge\)/);
+  assert.deepEqual(parseAllowEntry('mutation constructor'), { kind: 'mutation', name: 'constructor' });
   assert.match(parseAllowEntry('POST repositories/9/issues') as string, /repos\/\{owner\}\/\{repo\}/);
   assert.match(parseAllowEntry('POST graphql.json') as string, /mutation name/);
   assert.equal(typeof parseAllowEntry(42 as unknown as string), 'string');

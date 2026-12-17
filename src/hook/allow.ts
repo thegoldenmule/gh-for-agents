@@ -11,8 +11,9 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { readApiPath } from '../gh/guard.ts';
-import { ghVerbReads, WRAPPED_WRITES } from '../passthrough/policy.ts';
+import { ghVerb, ghVerbReads, WRAPPED_WRITES } from '../passthrough/policy.ts';
 import { repoRoot } from './repo.ts';
+import { WRAPPED_MUTATIONS } from './wrapped-mutations.ts';
 
 export type AllowEntry =
   | { kind: 'rest'; method: string; segments: (string | null)[] }
@@ -52,14 +53,19 @@ export function parseAllowEntry(text: string): AllowEntry | string {
     if (rest.length !== 1 || name === undefined || !GRAPHQL_NAME.test(name)) {
       return 'expected "mutation <name>", e.g. "mutation addLabelsToLabelable"';
     }
+    const wrapped = WRAPPED_MUTATIONS.get(name);
+    if (wrapped !== undefined)
+      return `mutation ${name} is a write ghx wraps (ghx ${wrapped}), which the hook always denies`;
     return { kind: 'mutation', name };
   }
   if (head === 'gh') {
-    const command = rest.join(' ');
-    const [group, verb] = rest as [string, string];
-    if (rest.length !== 2 || !STOPPED_GH_GROUPS.has(group) || !/^[a-z][a-z-]*$/.test(verb)) {
+    const [group, typed] = rest as [string, string];
+    if (rest.length !== 2 || !STOPPED_GH_GROUPS.has(group) || !/^[a-z][a-z-]*$/.test(typed)) {
       return `expected "gh <group> <verb>" with group one of ${[...STOPPED_GH_GROUPS].join(', ')}, e.g. "gh pr update-branch"`;
     }
+    // gh's own aliases (`issue new`, `pr co`) name their verb, which the hook matches by.
+    const verb = ghVerb(group, typed);
+    const command = `${group} ${verb}`;
     if (WRAPPED_WRITES.has(command)) return `gh ${command} is a write ghx wraps, which the hook always denies`;
     if (ghVerbReads(group, verb)) return `gh ${command} only reads; the hook never stops it`;
     return { kind: 'gh', command };
