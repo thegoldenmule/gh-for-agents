@@ -9,7 +9,7 @@
 import { z } from 'zod';
 import { createDiagnoser, DIAGNOSIS_BUDGET_MS, DIAGNOSIS_MAX_JOBS } from '../../ci/diagnose.ts';
 import { wildcard } from '../../ci/flake.ts';
-import { type ActionsRun, fetchRun, listLatestRunJobs } from '../../ci/github.ts';
+import { type ActionsRun, fetchRun, listRunJobsBounded } from '../../ci/github.ts';
 import { assertExpectHead, parseCommandOverrides } from '../../ci/rerun/overrides.ts';
 import {
   classifyRuns,
@@ -22,6 +22,7 @@ import {
   runJobGroups,
   type Skipped,
   selectJobs,
+  widenedMessage,
 } from '../../ci/rerun/plan.ts';
 import { jobCheck, readSubject } from '../../ci/subject.ts';
 import { parseCiTarget, targetRepo } from '../../ci/wait/targets.ts';
@@ -105,7 +106,7 @@ export default defineCommand({
     "A run's failed jobs are read from the run (by job id), not the check rollup. On a PR, a job ci.ignore " +
     'ignores is never selected, but an ignored failure in the same run still counts: with one other failed job, ' +
     'that job is rerun alone; with two or more, or when --job widens, the ignored one is rerun too ' +
-    '(RERUN_WIDENED names it, with RERUN_INCLUDES_IGNORED). --job matching an ignored job in a run not rerun whole warns ' +
+    '(one RERUN_WIDENED per run names it in extra and ignored). --job matching an ignored job in a run not rerun whole warns ' +
     'RERUN_IGNORED_NOT_SELECTED with the run:<id> command that reruns it. A run GitHub rejected before any job ' +
     'ran is never rerun (WORKFLOW_INVALID): fix the file and push. A rerun reuses the original merge ' +
     'ref: after a base change, use ghx ci retrigger. ci.ignore does not apply to run:<id>, which names the run: ' +
@@ -217,21 +218,15 @@ export default defineCommand({
       flake = new Map(d.jobs.map((j) => [j.jobId, j.flake]));
     }
     const selection = selectJobs(rerunnable, { ref, headSha, byJob: (input.job ?? []).length > 0, flake });
+    const filtered = (input.job ?? []).length > 0 || input.flaky;
     for (const w of selection.widened) {
       ctx.warn({
         code: 'RERUN_WIDENED',
-        message: `Run ${w.runId}: GitHub reruns one job per run at a time, so all its failed jobs are rerun (also ${w.extra.join(', ')}).`,
-        details: { runId: w.runId, selected: w.selected, extra: w.extra },
+        message: widenedMessage(w, filtered, repo),
+        details: { runId: w.runId, selected: w.selected, extra: w.extra, ignored: w.ignored },
       });
     }
-    for (const w of selection.includesIgnored) {
-      ctx.warn({
-        code: 'RERUN_INCLUDES_IGNORED',
-        message: `Run ${w.runId}: rerun-failed-jobs also reruns ${w.ignored.join(', ')}, which ci.ignore ignores; narrow with --job or --flaky to rerun one job.`,
-        details: { runId: w.runId, ignored: w.ignored },
-      });
-    }
-    // After selection: a run that widens to rerun-failed-jobs reruns its ignored jobs (RERUN_INCLUDES_IGNORED).
+    // After selection: a run that widens to rerun-failed-jobs reruns its ignored jobs (RERUN_WIDENED's `ignored`).
     for (const w of notRerun(regrouped.ignoredNotSelected, selection.actions)) {
       ctx.warn({
         code: 'RERUN_IGNORED_NOT_SELECTED',
@@ -307,14 +302,15 @@ export default defineCommand({
  * retryAfterMs, GH_AUTH, RUN_NOT_FOUND, …), with the run in details.
  */
 async function readRunJobs(
-  gh: Parameters<typeof listLatestRunJobs>[0]['gh'],
-  repo: Parameters<typeof listLatestRunJobs>[0]['repo'],
+  gh: Parameters<typeof listRunJobsBounded>[0]['gh'],
+  repo: Parameters<typeof listRunJobsBounded>[0]['repo'],
   ref: string,
   runId: number,
 ): Promise<RunJobs> {
   try {
-    const r = await listLatestRunJobs({ gh, repo, runId });
-    return { checks: r.jobs.map((j) => jobCheck(j, repo)), complete: r.complete };
+    // filter=latest: the latest attempt's jobs, one row per job id.
+    const r = await listRunJobsBounded({ gh, repo, runId, filter: 'latest' });
+    return { checks: r.jobs.map((j) => jobCheck(j, repo)), complete: !r.truncated };
   } catch (e) {
     rethrowControlFlow(e);
     if (!(e instanceof GhxError)) throw e;

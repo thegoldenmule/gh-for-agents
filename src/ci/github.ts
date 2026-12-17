@@ -170,20 +170,6 @@ export async function listRunJobs(
 }
 
 /**
- * GET repos/{o}/{r}/actions/runs/{id}/jobs?filter=latest: the jobs of the run's latest attempt, one row per
- * job id (the check rollup collapses jobs that share a workflow and name). `complete` is false when more
- * jobs remain past the page bound.
- */
-export async function listLatestRunJobs(o: {
-  gh: Gh;
-  repo: RepoRef;
-  runId: number;
-}): Promise<{ jobs: ActionsJob[]; complete: boolean }> {
-  const r = await listRunJobsBounded({ ...o, filter: 'latest' });
-  return { jobs: r.jobs, complete: !r.truncated };
-}
-
-/**
  * GET repos/{o}/{r}/actions/runs?head_sha=… (newest first): the runs on one commit, or only those of one
  * trigger with `event` (e.g. merge_group). Defaults to the newest 20. With requireComplete, follow
  * up to ten pages of 100 and return no runs if the result is incomplete.

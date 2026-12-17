@@ -20,8 +20,8 @@
 // rerun-failed-jobs reruns an ignored failed job too, so a run's `red` counts its ignored red jobs. A run
 // whose only red jobs are ignored is not rerun (#16). Without --job or --flaky, a run with one considered
 // red job and ignored ones reruns that job alone (jobs/{id}/rerun), so the ignored failure is not rerun;
-// with two or more, the run's failed jobs, ignored ones included (RERUN_WIDENED naming them as `extra`,
-// and RERUN_INCLUDES_IGNORED).
+// with two or more, the run's failed jobs, ignored ones included: RERUN_WIDENED, one per run, names them in
+// `extra` and `ignored`.
 import { GhxError } from '../../core/errors.ts';
 import { type RepoRef, repoSlug } from '../../gh/types.ts';
 import type { Check, CiSummary, Flake } from '../../schemas/ci.ts';
@@ -54,11 +54,16 @@ export interface Skipped {
 
 export type RedJob = Check & { runId: number; jobId: number };
 
-export interface RunGroup {
+/** A completed run on H under the limit, from its `actions/runs/{id}` row: its jobs are read next. */
+export interface RunRef {
   runId: number;
   workflow: string;
   attempt: number;
   url: string;
+}
+
+/** A rerunnable run with its red jobs, rebuilt from its job list (runJobGroups). */
+export interface RunGroup extends RunRef {
   /** Every red job of the run on H, ci.ignore's included: rerun-failed-jobs reruns all of them. */
   red: RedJob[];
   /** The red jobs of `red` that ci.ignore ignores: never candidates. */
@@ -70,7 +75,8 @@ export interface RunGroup {
 }
 
 export interface RunClassification {
-  rerunnable: RunGroup[];
+  /** Runs only: which jobs are red comes from each run's job list (runJobGroups), never the rollup. */
+  rerunnable: RunRef[];
   skipped: Skipped[];
 }
 
@@ -184,32 +190,20 @@ function noFailedRuns(i: NoFailedInput, red: readonly RedJob[]): GhxError {
 /** Split the failing runs into rerunnable and skipped, from their `actions/runs/{id}` rows. */
 export function classifyRuns(i: ClassifyInput, runs: ReadonlyMap<number, ActionsRun>): RunClassification {
   const red = i.checks.filter(isRedJob);
-  const ignoredRed = i.ignoredChecks.filter(isRedJob);
-  const rerunnable: RunGroup[] = [];
+  const rerunnable: RunRef[] = [];
   const skipped: Skipped[] = i.checks.filter(isRejectedRun).map(rejectedSkip);
   for (const runId of new Set(red.filter((c) => matchesJob(c, i.jobPatterns)).map((c) => c.runId))) {
     const row = runs.get(runId);
     // Only runs on the head count [G-SHA]; a row for another commit is not this PR's CI.
     if (!row || row.head_sha !== i.headSha) continue;
-    const jobs = red.filter((c) => c.runId === runId);
-    const ignored = ignoredRed.filter((c) => c.runId === runId);
-    const workflow = jobs[0]?.workflow ?? '';
+    const workflow = red.find((c) => c.runId === runId)?.workflow ?? '';
     const attempt = row.run_attempt ?? 1;
     if (row.status !== 'completed') {
       skipped.push({ runId, workflow, reason: 'RUN_IN_PROGRESS', attempt });
     } else if (attempt >= i.maxAttempts && !i.overrideLimit) {
       skipped.push({ runId, workflow, reason: 'RERUN_LIMIT', attempt });
     } else {
-      rerunnable.push({
-        runId,
-        workflow,
-        attempt,
-        url: runUrl(i.repo, runId),
-        red: [...jobs, ...ignored],
-        ignored,
-        matched: jobs.filter((c) => matchesJob(c, i.jobPatterns)),
-        complete: true,
-      });
+      rerunnable.push({ runId, workflow, attempt, url: runUrl(i.repo, runId) });
     }
   }
   if (rerunnable.length === 0) throw nothingRerunnable(i, skipped, red);
@@ -236,26 +230,44 @@ export interface IgnoredNotSelected {
 /**
  * Rebuild each rerunnable run from its job list, by job id: `red` is every red job of the latest attempt,
  * `ignored` those ci.ignore matches, `matched` the considered ones --job selects. A run whose list holds no
- * candidate (the rollup was stale) is dropped. With --job, also the ignored red jobs it matched (never
- * selected): from the job lists of the runs read, from the rollup for the others.
+ * candidate (the rollup was stale) is dropped. A list cut at the page bound may miss an ignored red job
+ * the rollup saw: it is added to `ignored` (by job id), so the default never widens to it unwarned. With
+ * --job, also the ignored red jobs it matched (never selected): from the job lists of the runs read, from
+ * the rollup for the others.
  */
 export function runJobGroups(
   i: ClassifyInput & { ignore: Parameters<typeof ignoreRuleFor>[1] },
-  groups: readonly RunGroup[],
+  runs: readonly RunRef[],
   jobs: ReadonlyMap<number, RunJobs>,
 ): { groups: RunGroup[]; ignoredNotSelected: IgnoredNotSelected[] } {
   const out: RunGroup[] = [];
   const notSelected: RedJob[] = [];
-  for (const g of groups) {
+  for (const g of runs) {
     const list = jobs.get(g.runId);
     if (!list) throw new GhxError('INTERNAL', `ci rerun: the jobs of run ${g.runId} were not read.`);
     const red = list.checks.filter(isRedJob).filter((c) => c.runId === g.runId);
-    const ignored = red.filter((c) => ignoreRuleFor(c, i.ignore) !== undefined);
+    const listed = new Set(red.map((c) => c.jobId));
+    const ignored = [
+      ...red.filter((c) => ignoreRuleFor(c, i.ignore) !== undefined),
+      // Past the page bound: the rollup's ignored red jobs of this run that the list does not hold.
+      ...(list.complete
+        ? []
+        : i.ignoredChecks.filter(isRedJob).filter((c) => c.runId === g.runId && !listed.has(c.jobId))),
+    ];
     const considered = red.filter((c) => !ignored.includes(c));
     const matched = considered.filter((c) => matchesJob(c, i.jobPatterns));
     if (i.jobPatterns.length > 0) notSelected.push(...ignored.filter((c) => matchesJob(c, i.jobPatterns)));
     if (matched.length === 0) continue;
-    out.push({ ...g, red: [...considered, ...ignored], ignored, matched, complete: list.complete });
+    out.push({
+      runId: g.runId,
+      workflow: g.workflow,
+      attempt: g.attempt,
+      url: g.url,
+      red: [...considered, ...ignored],
+      ignored,
+      matched,
+      complete: list.complete,
+    });
   }
   if (i.jobPatterns.length > 0) {
     notSelected.push(
@@ -267,7 +279,7 @@ export function runJobGroups(
 
 /**
  * The ignored jobs --job matched that stay red: those of runs not rerun with rerun-failed-jobs, which reruns
- * every failed job of the run (reported as RERUN_INCLUDES_IGNORED instead).
+ * every failed job of the run (RERUN_WIDENED names them there, in `ignored`).
  */
 export function notRerun(list: readonly IgnoredNotSelected[], actions: readonly RerunAction[]): IgnoredNotSelected[] {
   const whole = new Set(actions.filter((a) => a.method === 'failed-jobs').map((a) => a.runId));
@@ -384,7 +396,7 @@ export interface SelectInput {
    * --job given. With --job or --flaky, one selected job short of the run's red jobs is rerun alone; without
    * them, only when the rest are ignored (a cut job list alone still reruns the run's failed jobs).
    */
-  byJob?: boolean;
+  byJob: boolean;
   /** --flaky: flake per job id (a job missing here was not assessed and is not a candidate). */
   flake: ReadonlyMap<number, Flake> | null;
 }
@@ -392,18 +404,53 @@ export interface SelectInput {
 export interface Selection {
   actions: RerunAction[];
   skipped: Skipped[];
-  /** Runs where rerun-failed-jobs reruns more than was selected. */
-  widened: { runId: number; selected: string[]; extra: string[] }[];
-  /** Runs where rerun-failed-jobs also reruns failed jobs ci.ignore ignores. */
-  includesIgnored: { runId: number; ignored: string[] }[];
+  /**
+   * Runs where rerun-failed-jobs reruns more than was selected, one entry per run: `extra` is every red job
+   * rerun beyond `selected`, `ignored` (⊆ extra) the ones ci.ignore ignores.
+   */
+  widened: Widened[];
+}
+
+export interface Widened {
+  runId: number;
+  selected: string[];
+  extra: string[];
+  ignored: string[];
+}
+
+/**
+ * RERUN_WIDENED's message. With --job or --flaky (`filtered`), the selection was narrowed and GitHub cannot
+ * rerun a subset of a run. Without them, the only extra jobs are ci.ignore'd ones: the run is rerun as a
+ * whole, and rerunning one job at a time by run is the way to leave them red.
+ */
+export function widenedMessage(w: Widened, filtered: boolean, repo: RepoRef): string {
+  const list = w.ignored.join(', ');
+  const isAre = w.ignored.length === 1 ? 'is' : 'are';
+  if (filtered || w.ignored.length === 0) {
+    const note =
+      w.ignored.length > 0
+        ? ` ci.ignore ignores ${list}, but ${w.ignored.length === 1 ? 'it' : 'they'} ${isAre} rerun too.`
+        : '';
+    return (
+      `Run ${w.runId}: GitHub reruns one job per run at a time, so all its failed jobs are rerun ` +
+      `(also ${w.extra.join(', ')}).${note}`
+    );
+  }
+  const them = w.ignored.length === 1 ? 'it' : 'them';
+  const first = w.selected.slice(0, 1);
+  return (
+    `Run ${w.runId}: its failed jobs are rerun as a whole, so ${list}, which ci.ignore ignores, ${isAre} rerun too ` +
+    `(GitHub cannot rerun a subset of a run). To leave ${them} red, rerun one job at a time instead: ` +
+    `${runRerunCommand(repo, w.runId, first)}, then the next once run ${w.runId} completes ` +
+    `(each is another attempt of run ${w.runId} and counts against ci.maxRerunAttempts)${globNote(first)}.`
+  );
 }
 
 /** Choose what to POST per rerunnable run. --flaky with no candidate anywhere is NO_FLAKY_CANDIDATES. */
 export function selectJobs(groups: readonly RunGroup[], i: SelectInput): Selection {
   const actions: RerunAction[] = [];
   const skipped: Skipped[] = [];
-  const widened: Selection['widened'] = [];
-  const includesIgnored: Selection['includesIgnored'] = [];
+  const widened: Widened[] = [];
   for (const g of groups) {
     const flake = i.flake;
     const selected = flake ? g.matched.filter((c) => flake.get(c.jobId)?.candidate === true) : g.matched;
@@ -415,7 +462,7 @@ export function selectJobs(groups: readonly RunGroup[], i: SelectInput): Selecti
       ? selected.map((c) => ({ job: c.name, jobId: c.jobId, ...(flake.get(c.jobId) as Flake) }))
       : null;
     const base = { runId: g.runId, workflow: g.workflow, previousAttempt: g.attempt, url: g.url, flake: evidence };
-    const filtered = i.byJob === true || flake !== null;
+    const filtered = i.byJob || flake !== null;
     // Over every red job of the run, ignored ones included: rerun-failed-jobs reruns them all. A cut job
     // list may hide red jobs, so it is never "all".
     const all = g.complete && selected.length === g.red.length;
@@ -445,12 +492,15 @@ export function selectJobs(groups: readonly RunGroup[], i: SelectInput): Selecti
       continue;
     }
     if (!all) {
-      // More than was selected: other --job matches' runs, or (any selection) the ignored red jobs.
+      // More than was selected: red jobs --job did not select, or (any selection) the ignored red jobs. A
+      // cut list alone, unfiltered, adds none: the run's failed jobs are what was asked for.
       const names = new Set(selected.map((c) => c.jobId));
       const extra = g.red.filter((c) => !names.has(c.jobId)).map((c) => c.name);
-      if (extra.length > 0) widened.push({ runId: g.runId, selected: selected.map((c) => c.name), extra });
+      if (extra.length > 0) {
+        const ignored = g.ignored.map((c) => c.name);
+        widened.push({ runId: g.runId, selected: selected.map((c) => c.name), extra, ignored });
+      }
     }
-    if (g.ignored.length > 0) includesIgnored.push({ runId: g.runId, ignored: g.ignored.map((c) => c.name) });
     actions.push({ ...base, method: 'failed-jobs', jobId: null, jobs: g.red.map((c) => c.name) });
   }
   if (actions.length === 0 && i.flake) {
@@ -460,5 +510,5 @@ export function selectJobs(groups: readonly RunGroup[], i: SelectInput): Selecti
       details: { failing },
     });
   }
-  return { actions, skipped, widened, includesIgnored };
+  return { actions, skipped, widened };
 }

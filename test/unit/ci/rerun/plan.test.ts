@@ -13,6 +13,8 @@ import {
   type RunGroup,
   runJobGroups,
   selectJobs,
+  type Widened,
+  widenedMessage,
 } from '../../../../src/ci/rerun/plan.ts';
 import { GhxError } from '../../../../src/core/errors.ts';
 import type { Check, Flake } from '../../../../src/schemas/ci.ts';
@@ -211,13 +213,12 @@ test('nothingRerunnable after the POSTs: a race (RUN_IN_PROGRESS) outranks a ref
   assert.match(e.message, /nope/);
 });
 
-test('classifyRuns: an ignored red job counts among its run’s red jobs but is never matched; alone it starts no run', () => {
+test('classifyRuns: runs only (their red jobs come from the job list); an ignored red job alone starts no run', () => {
   const [e2e, notify, other] = [check(1, 10, 'fail', 'e2e'), check(2, 10, 'fail', 'notify'), check(3, 20, 'fail')];
   const r = classifyRuns(input([e2e], { ignoredChecks: [notify, other] }), new Map([[10, row(10)]]));
-  assert.deepEqual(
-    r.rerunnable.map((g) => [g.runId, g.red.map((c) => c.name), g.matched.map((c) => c.name)]),
-    [[10, ['e2e', 'notify'], ['e2e']]],
-  );
+  assert.deepEqual(r.rerunnable, [
+    { runId: 10, workflow: 'wf10', attempt: 1, url: 'https://github.com/o/r/actions/runs/10' },
+  ]);
   assert.equal(
     codeOf(() => failingRunIds(input([], { ignoredChecks: [notify] }))),
     'NO_FAILED_RUNS',
@@ -247,6 +248,7 @@ test('targeting: no selection reruns the failed jobs of the run', () => {
   const s = selectJobs([group([check(1, 10, 'fail'), check(2, 10, 'fail')])], {
     ref: 'o/r#7',
     headSha: H,
+    byJob: false,
     flake: null,
   });
   assert.equal(s.actions[0]?.method, 'failed-jobs');
@@ -258,6 +260,7 @@ test('targeting: --flaky with one candidate of two posts that job; two of three 
   const one = selectJobs([group([a, b] as Check[])], {
     ref: 'o/r#7',
     headSha: H,
+    byJob: false,
     flake: new Map([
       [1, flake(true)],
       [2, flake(false)],
@@ -271,6 +274,7 @@ test('targeting: --flaky with one candidate of two posts that job; two of three 
   const two = selectJobs([group([a, b, c] as Check[])], {
     ref: 'o/r#7',
     headSha: H,
+    byJob: false,
     flake: new Map([
       [1, flake(true)],
       [2, flake(true)],
@@ -285,6 +289,7 @@ test('targeting: --flaky with one candidate of two posts that job; two of three 
   const all = selectJobs([group([a, b] as Check[])], {
     ref: 'o/r#7',
     headSha: H,
+    byJob: false,
     flake: new Map([
       [1, flake(true)],
       [2, flake(true)],
@@ -299,16 +304,17 @@ test('targeting: --job selecting two of three widens to the run (RERUN_WIDENED)'
   const s = selectJobs([group([a, b, c] as Check[], [a, b] as Check[])], {
     ref: 'o/r#7',
     headSha: H,
+    byJob: true,
     flake: null,
   });
   assert.equal(s.actions[0]?.method, 'failed-jobs');
-  assert.deepEqual(s.widened, [{ runId: 10, selected: ['job1', 'job2'], extra: ['job3'] }]);
+  assert.deepEqual(s.widened, [{ runId: 10, selected: ['job1', 'job2'], extra: ['job3'], ignored: [] }]);
 });
 
 test('targeting: --flaky with no candidate anywhere is NO_FLAKY_CANDIDATES; an unassessed job is no candidate', () => {
   const g = group([check(1, 10, 'fail', 'Test Reactor')]);
   assert.equal(
-    codeOf(() => selectJobs([g], { ref: 'o/r#7', headSha: H, flake: new Map() })),
+    codeOf(() => selectJobs([g], { ref: 'o/r#7', headSha: H, byJob: false, flake: new Map() })),
     'NO_FLAKY_CANDIDATES',
   );
 });
@@ -321,16 +327,19 @@ const sel = (byJob: boolean, flakes: [number, boolean][] | null) => ({
   flake: flakes ? new Map(flakes.map(([id, c]) => [id, flake(c)])) : null,
 });
 
-test('classifyRuns: red counts the run’s ignored red jobs; matched, failingRunIds and a run of ignored jobs alone do not', () => {
+test('red counts the run’s ignored red jobs; matched, failingRunIds and a run of ignored jobs alone do not', () => {
   const e2e = check(1, 10, 'fail', 'e2e');
   const notify = check(2, 10, 'fail', 'notify');
   const lone = check(3, 20, 'fail', 'notify');
   const passed = check(4, 10, 'pass', 'lint');
   const i = input([e2e], { ignoredChecks: [notify, lone, passed] });
   assert.deepEqual(failingRunIds(i), [10]);
-  const r = classifyRuns(i, new Map([[10, row(10)]]));
-  assert.equal(r.rerunnable.length, 1);
-  const [g] = r.rerunnable as [RunGroup];
+  const { groups } = runJobGroups(
+    { ...i, ignore: ['notify'] },
+    classifyRuns(i, new Map([[10, row(10)]])).rerunnable,
+    new Map([[10, { checks: [e2e, notify, passed], complete: true }]]),
+  );
+  const [g] = groups as [RunGroup];
   assert.deepEqual(
     [g.red.map((c) => c.name), g.ignored.map((c) => c.name), g.matched.map((c) => c.name)],
     [['e2e', 'notify'], ['notify'], ['e2e']],
@@ -386,7 +395,7 @@ test('selectJobs, red ⊋ considered: --flaky and a single --job never fall back
     flaky.actions.map((a) => [a.method, a.jobId, a.jobs]),
     [['job', 1, ['e2e']]],
   );
-  assert.deepEqual([flaky.skipped, flaky.widened, flaky.includesIgnored], [[], [], []]);
+  assert.deepEqual([flaky.skipped, flaky.widened], [[], []]);
 
   const byJob = selectJobs([group([e2e], [e2e], [notify])], sel(true, null));
   assert.deepEqual(
@@ -416,9 +425,13 @@ test('selectJobs, red ⊋ considered: --flaky and a single --job never fall back
     widened.actions.map((a) => [a.method, a.jobs]),
     [['failed-jobs', ['e2e', 'unit', 'notify']]],
   );
-  assert.deepEqual(widened.widened, [{ runId: 10, selected: ['e2e', 'unit'], extra: ['notify'] }]);
-  // A widened rerun that takes ignored jobs along says so too.
-  assert.deepEqual(widened.includesIgnored, [{ runId: 10, ignored: ['notify'] }]);
+  // One entry for the run: `ignored` (⊆ extra) names the ci.ignore'd jobs it takes along.
+  assert.deepEqual(widened.widened, [{ runId: 10, selected: ['e2e', 'unit'], extra: ['notify'], ignored: ['notify'] }]);
+  assert.equal(
+    widenedMessage(widened.widened[0] as Widened, true, repo),
+    'Run 10: GitHub reruns one job per run at a time, so all its failed jobs are rerun (also notify). ' +
+      'ci.ignore ignores notify, but it is rerun too.',
+  );
 });
 
 test('selectJobs, red ⊋ considered: the default reruns one considered job alone, two or more with the ignored ones', () => {
@@ -432,16 +445,23 @@ test('selectJobs, red ⊋ considered: the default reruns one considered job alon
     one.actions.map((a) => [a.method, a.jobId, a.jobs]),
     [['job', 1, ['e2e']]],
   );
-  assert.deepEqual([one.includesIgnored, one.widened, one.skipped], [[], [], []]);
+  assert.deepEqual([one.widened, one.skipped], [[], []]);
 
   const two = selectJobs([group([e2e, unit], undefined, [notify])], sel(false, null));
   assert.deepEqual(
     two.actions.map((a) => [a.method, a.jobs]),
     [['failed-jobs', ['e2e', 'unit', 'notify']]],
   );
-  assert.deepEqual(two.includesIgnored, [{ runId: 10, ignored: ['notify'] }]);
-  // As #27 has it: the run reruns more than the considered jobs, so RERUN_WIDENED names the ignored one.
-  assert.deepEqual(two.widened, [{ runId: 10, selected: ['e2e', 'unit'], extra: ['notify'] }]);
+  // The run reruns more than the considered jobs: one RERUN_WIDENED, naming the ignored one in both lists.
+  assert.deepEqual(two.widened, [{ runId: 10, selected: ['e2e', 'unit'], extra: ['notify'], ignored: ['notify'] }]);
+  // Unfiltered, the message says the run is rerun as a whole and how to leave the ignored job red.
+  assert.equal(
+    widenedMessage(two.widened[0] as Widened, false, repo),
+    'Run 10: its failed jobs are rerun as a whole, so notify, which ci.ignore ignores, is rerun too ' +
+      '(GitHub cannot rerun a subset of a run). To leave it red, rerun one job at a time instead: ' +
+      'ghx ci rerun run:10 --job=e2e -R o/r, then the next once run 10 completes ' +
+      '(each is another attempt of run 10 and counts against ci.maxRerunAttempts).',
+  );
 
   // A cut job list alone (no ignored job) is no widening: the default asked for the run's failed jobs.
   const cut = selectJobs([{ ...group([e2e]), complete: false }], sel(false, null));
@@ -518,6 +538,50 @@ test('runJobGroups: red, ignored and candidates come from the run’s job list b
     new Map([[10, { checks: [check(102, 10, 'pass', 'test')], complete: true }]]),
   );
   assert.deepEqual(stale.groups, []);
+});
+
+test('runJobGroups: a cut job list keeps the rollup’s ignored red jobs of the run, so the default never widens to them unwarned', () => {
+  const [e2e, unit] = [check(1, 10, 'fail', 'e2e'), check(3, 10, 'fail', 'unit')];
+  // notify (job 2) sits past the page bound: the rollup saw it, the cut list did not.
+  const notify = check(2, 10, 'fail', 'notify');
+  const elsewhere = check(4, 20, 'fail', 'notify');
+  const run = { runId: 10, workflow: 'wf10', attempt: 1, url: 'u' };
+  const i = { ...input([e2e], { ignoredChecks: [notify, elsewhere] }), ignore: ['notify'] };
+  const cut = runJobGroups(i, [run], new Map([[10, { checks: [e2e], complete: false }]]));
+  const [g] = cut.groups as [RunGroup];
+  assert.deepEqual(
+    [g.red.map((c) => c.jobId), g.ignored.map((c) => c.jobId), g.matched.map((c) => c.jobId), g.complete],
+    [[1, 2], [2], [1], false],
+  );
+  // One considered job: rerun alone by id, as on main (#27), so notify stays red.
+  const one = selectJobs(cut.groups, sel(false, null));
+  assert.deepEqual(
+    one.actions.map((a) => [a.method, a.jobId, a.jobs]),
+    [['job', 1, ['e2e']]],
+  );
+  assert.deepEqual(one.widened, []);
+  // Two considered jobs: the run's failed jobs, and RERUN_WIDENED names notify.
+  const two = selectJobs(
+    runJobGroups(i, [run], new Map([[10, { checks: [e2e, unit], complete: false }]])).groups,
+    sel(false, null),
+  );
+  assert.deepEqual(
+    two.actions.map((a) => [a.method, a.jobs]),
+    [['failed-jobs', ['e2e', 'unit', 'notify']]],
+  );
+  assert.deepEqual(two.widened, [{ runId: 10, selected: ['e2e', 'unit'], extra: ['notify'], ignored: ['notify'] }]);
+  // A whole list is the truth: the rollup's notify is not added when the run's list lacks it.
+  const whole = runJobGroups(i, [run], new Map([[10, { checks: [e2e], complete: true }]]));
+  assert.deepEqual(
+    whole.groups.map((x) => x.ignored),
+    [[]],
+  );
+  // An ignored job the list already holds is not counted twice.
+  const listed = runJobGroups(i, [run], new Map([[10, { checks: [e2e, notify], complete: false }]]));
+  assert.deepEqual(
+    listed.groups.map((x) => x.ignored.map((c) => c.jobId)),
+    [[2]],
+  );
 });
 
 test('notRerun: an ignored job --job matched is reported only where its run is not rerun whole', () => {
