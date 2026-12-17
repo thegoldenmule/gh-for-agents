@@ -998,3 +998,37 @@ test('printf %b and echo -e octal (\\0NNN) does not hide a wrapped mutation', ()
     assertWrapped(c, {}, /mergePullRequest|ghx pr merge/);
   }
 });
+
+test('"$@", "${a[@]}" and xargs split into more arguments too, so they hide the document', () => {
+  const body = `echo '{"query":"mutation{mergePullRequest(input:{pullRequestId:\\"PR_1\\"}){clientMutationId}}"}' > b.json`;
+  const read = `-f query='query{viewer{login}}'`;
+  for (const c of [
+    `${body}; set -- o --input b.json; gh api graphql -F owner="$@" ${read}`,
+    `${body}; a=(o --input b.json); gh api graphql -H "X-A:\${a[@]}" ${read}`,
+    `${body}; echo -F owner=o --input b.json | xargs gh api graphql ${read}`,
+    `${body}; gh api graphql -F owner="\${@}" ${read}`,
+    `${body}; gh api graphql -F owner="\${@:1}" ${read}`,
+    `${body}; gh api graphql -F owner="\${a[@]/x/y}" ${read}`,
+    `${body}; gh api graphql -F owner="\${a[@]:0}" ${read}`,
+    `${body}; gh api graphql -F owner="\${!a[@]}" ${read}`,
+    `${body}; gh api graphql -F owner="\${!pre@}" ${read}`,
+    `${body}; gh api graphql ${read} -F {-f{x}=1,--input=b.json}`,
+  ]) {
+    assertWrapped(c, {}, /mergePullRequest|ghx pr merge/);
+  }
+  // These join into one word, or never reach gh api: the inline query decides.
+  for (const c of [
+    `${body}; gh api graphql -F owner="$OWNER" ${read}`,
+    `${body}; gh api graphql -F owner="$*" ${read}`,
+    `${body}; gh api graphql -F owner="\${a[*]}" ${read}`,
+    `${body}; gh api graphql -F owner="\${!x}" ${read}`,
+    `gh pr list --json number -q '.[].number' | xargs -I{} gh pr diff {}`,
+  ]) {
+    assertSilent(c);
+  }
+  const split = (c: string) => scanShell(c).invocations[0]?.split;
+  assert.deepEqual(split('gh api x -F a="$@" -F b="${a[@]}" -F c="$*" -F d="${a[*]}" -F e="$x"'), [
+    'a=$@',
+    'b=${a[@]}',
+  ]);
+});

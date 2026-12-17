@@ -65,8 +65,10 @@ function restEntry(method: string, path: string): string {
 export interface ShellWords {
   /** Words the shell still rewrites. */
   expanded?: readonly string[];
-  /** Words the shell may split into several (an unquoted `$X`, a glob, a brace expansion). */
+  /** Words the shell may split into several (an unquoted `$X`, `"$@"`, a glob, a brace expansion). */
   split?: readonly string[];
+  /** Wrappers in front of it: `xargs` appends words from stdin. */
+  wrappers?: readonly string[];
 }
 
 /**
@@ -90,7 +92,7 @@ export function apiWrite(
     // An endpoint the hook cannot place, or one the shell still rewrites ("$EP"), may be graphql.
     const endpointHidden = shape.endpoint !== undefined && rewritten.has(shape.endpoint);
     const unplaced = shape.ambiguous || endpointPath === undefined || endpointHidden;
-    const split = (words.split?.length ?? 0) > 0;
+    const split = (words.split?.length ?? 0) > 0 || words.wrappers?.includes('xargs') === true;
     const hidden = (graphql || unplaced) && (endpointHidden || split || documentHidden(raw, shape, rewritten));
     const wrapped = wrappedInRequest(shape, hidden ? script : '');
     if (wrapped !== undefined) return wrapped;
@@ -137,8 +139,9 @@ const FIELD_KEY = /^(?:-[fF]|--(?:raw-)?field=)?([\w.-]+)(?:\[[^\]$`]*\])*=/;
  * Is the request's GraphQL document out of the argv's sight? Its source is --input (a heredoc, a
  * here-string, a pipe, a file), a -F query=@file, a word the shell still rewrites that is or may be a
  * query field (`query="$Q"`, `"$F"`), or there is no query field at all. A double-quoted expanded word
- * that is plainly another field (`-F owner="$O"`) or another flag's value (`-H "$H"`) hides nothing; an
- * unquoted one may split into more arguments (`--input b.json`), so apiWrite counts it as hiding it.
+ * that is plainly another field (`-F owner="$O"`) or another flag's value (`-H "$H"`) hides nothing; one
+ * that may split into more arguments (`$X` unquoted, `"$@"`, `"${a[@]}"`, or anything after `xargs`)
+ * may add `--input b.json`, so apiWrite counts it as hiding it.
  */
 function documentHidden(raw: readonly string[], shape: ApiCallShape, rewritten: ReadonlySet<string>): boolean {
   if (shape.input) return true;

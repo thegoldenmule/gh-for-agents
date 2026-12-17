@@ -19,8 +19,10 @@ export interface Invocation {
   expanded?: string[];
   /**
    * The words (as in argv) the shell may split into several, or into none: an unquoted `$` expansion, an
-   * unquoted glob (`*`, `?`, `[`) or a brace expansion (`{a,b}`, `{1..3}`). `X='o --input b.json'` makes
-   * `-F owner=$X` three words. Absent when there are none; a subset of `expanded`.
+   * unquoted glob (`*`, `?`, `[`), a brace expansion (`{a,b}`, `{1..3}`), or `"$@"`, `"${a[@]}"` and
+   * `"${!a[@]}"`, which split even in double quotes. `X='o --input b.json'` makes `-F owner=$X` three
+   * words. Absent when there are none; a subset of `expanded`. An `xargs` wrapper (in `wrappers`) adds
+   * words from stdin that no word here shows.
    */
   split?: string[];
 }
@@ -250,6 +252,26 @@ export function ansiC(src: string, start: number): { text: string; end: number; 
   return { text, end, certain };
 }
 
+/** A `{` with a later `,` or `..` and then a `}`: a possible brace expansion. Linear. */
+function bracesSplit(word: string): boolean {
+  const open = word.indexOf('{');
+  const close = word.lastIndexOf('}');
+  if (open === -1 || close <= open) return false;
+  const inner = word.slice(open + 1, close);
+  return inner.includes(',') || inner.includes('..');
+}
+
+/**
+ * Does the `$` at `j`, inside double quotes, still expand to several words? `"$@"`, `"${@…}"`,
+ * `"${name[@]…}"`, `"${!name[@]}"` and `"${!prefix@}"` do; `"$*"`, `"${a[*]}"` and plain `"$x"` join
+ * into one. Reads at most a bounded prefix, so it stays linear.
+ */
+function splitsInQuotes(src: string, j: number): boolean {
+  if (src[j + 1] === '@') return true;
+  if (src[j + 1] !== '{') return false;
+  return /^(?:@|!?[A-Za-z_]\w*\[@\]|![A-Za-z_]\w*@)/.test(src.slice(j + 2, j + 260));
+}
+
 /**
  * Split into simple commands, noting pipes. Heredoc bodies are data on the command they feed, not commands.
  * `nested` lexes the inside of a `$(` from `start` and stops at its unmatched `)`.
@@ -275,8 +297,8 @@ function segments(src: string, start = 0, nested = false): Lexed {
   };
   const endToken = (): void => {
     if (inToken) {
-      // Brace expansion needs a comma or `..` inside; gh's own {owner} and {repo} are left alone.
-      const braces = brace && /\{[^{}]*(?:,|\.\.)[^{}]*\}/.test(cur);
+      // Brace expansion needs a comma or `..` inside (nested or not); gh's own {owner} and {repo} are left alone.
+      const braces = brace && bracesSplit(cur);
       seg.tokens.push({ text: cur, quoted, lead: quoted ? lead : cur, subs, literal, splits: splits || braces });
     }
     cur = '';
@@ -337,6 +359,7 @@ function segments(src: string, start = 0, nested = false): Lexed {
           continue;
         }
         if (src[j] === '$' || src[j] === '`') literal = false;
+        if (src[j] === '$' && splitsInQuotes(src, j)) splits = true;
         // "$(…)" and "`…`" run their script; its quotes and heredocs are its own.
         if (src[j] === '$' && src[j + 1] === '(' && src[j + 2] !== '(') {
           const close = segments(src, j + 2, true).end;
