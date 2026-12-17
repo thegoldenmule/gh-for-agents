@@ -368,11 +368,9 @@ function fedReason(inv: Invocation): string {
  */
 const TEXT_PROGRAMS = new Set([
   ...['gh', 'ghx', 'git', 'grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack', 'sed', 'awk', 'gawk', 'jq', 'echo'],
-  ...['printf', 'npm', 'pnpm', 'yarn', 'npx', 'bun', 'bunx', 'deno', 'node', 'tsx', 'ts-node', 'vitest', 'jest'],
+  ...['printf', 'npm', 'pnpm', 'yarn', 'bun', 'deno', 'node', 'tsx', 'ts-node', 'vitest', 'jest'],
   ...['mocha', 'ava', 'playwright', 'pytest', 'cargo', 'go'],
 ]);
-/** Package runners whose -c/--call value is a shell command line (`npx -c 'gh …'`): that one is split. */
-const RUNNERS = new Set(['npm', 'npx', 'pnpm', 'yarn']);
 /** Where a gh call among other words ends. */
 const SEPARATOR = /^(;|\+|&&?|\|\|?|::::?\+?)$/;
 /** At most this many gh calls in other commands, of at most this many words each, are checked per command line; past either, fail closed. */
@@ -406,16 +404,10 @@ function embeddedGh(invocations: readonly Invocation[]): Invocation[] | undefine
     };
     const args = inv.argv.slice(1);
     take(args);
-    const runner = RUNNERS.has(program);
-    for (let k = 0; k < args.length && !over; k++) {
-      let w = args[k] as string;
-      if (TEXT_PROGRAMS.has(program)) {
-        const call = runner && (args[k - 1] === '-c' || args[k - 1] === '--call' || w.startsWith('--call='));
-        if (!call) continue;
-        if (w.startsWith('--call=')) w = w.slice('--call='.length);
+    if (!TEXT_PROGRAMS.has(program))
+      for (const w of args) {
+        if (!over && /\s/.test(w) && w.includes('gh')) take(w.replace(/[;&|()`]+/g, ' ; ').split(/\s+/));
       }
-      if (/\s/.test(w) && w.includes('gh')) take(w.replace(/[;&|()`]+/g, ' ; ').split(/\s+/));
-    }
     if (over) return undefined;
   }
   return out;

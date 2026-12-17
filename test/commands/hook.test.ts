@@ -892,10 +892,56 @@ test('a throw beside a gh spelled without the letters gh is still denied', async
   }
 });
 
-// A package runner's -c/--call value is a shell command line; its other arguments are text.
-test('npx -c and npm exec --call run their command line', () => {
-  for (const c of ["npx -c 'gh pr merge 1'", "npm exec --call='cd x && gh pr merge 1'"]) {
+// Package runners that run a command (npx, npm exec, pnpm dlx, bun x, …) are wrappers, and their shell-mode
+// strings are scripts. Their script and test forms (npm test, pnpm run x, vitest -t) stay text.
+const RUNNER_WRITES = [
+  'npx gh pr merge 1',
+  'npm exec -- gh pr merge 1',
+  'pnpm dlx gh pr merge 1',
+  'yarn dlx gh pr merge 1',
+  'bun x gh pr merge 1',
+  "bun exec 'gh pr merge 1'",
+  "bun x sh -ec 'gh pr merge 1'",
+  "bunx bash -lc 'gh pr merge 1'",
+  "pnpm exec sh -ec 'gh pr merge 1'",
+  "pnpm --filter app exec bash -lc 'gh pr merge 1'",
+  "pnpm -C dir exec bash -lc 'gh pr merge 1'",
+  "pnpm -c exec 'gh pr merge 1'",
+  "pnpm --shell-mode exec 'gh pr merge 1'",
+  "pnpm exec --shell-mode 'gh pr merge 1'",
+  "yarn exec bash -lc 'gh pr merge 1'",
+  "npx -c 'gh pr merge 1'",
+  "npm exec --call='cd x && gh pr merge 1'",
+  "npm --prefix x exec -- bash -lc 'gh pr merge 1'",
+  "npx concurrently 'npm:build' 'gh pr merge 1'",
+  "npx nodemon --exec 'gh pr merge 1'",
+  "npx bash -lc 'g$(:)h pr merge 1'",
+];
+
+test('package runners that run a command are wrappers, in every mode', async () => {
+  for (const c of RUNNER_WRITES) {
     for (const mode of MODES) assert.equal(rule(c, mode).rule, 'wrapped-write', `${mode}: ${c}`);
+    const { out } = await hook(JSON.stringify(bash(c)), { GHX_HOOK_MODE: 'off' });
+    assert.equal(out?.hookSpecificOutput.permissionDecision, 'deny', c);
+  }
+  for (const c of [
+    'npm test -- -t "denies gh pr merge"',
+    'npm run test -- -t "gh pr merge"',
+    'pnpm test --grep "gh pr merge"',
+    'pnpm run build',
+    'pnpm -r --filter ./packages/a build',
+    'yarn test -t "gh pr merge"',
+    'bun run test -t "gh pr merge"',
+    'npx vitest -t "gh pr merge"',
+    'bunx vitest -t "gh pr merge"',
+    'npm exec -- vitest -t "gh pr merge"',
+    'pnpm exec tsc --noEmit',
+    'npx prettier --write "src/**/*.ts"',
+    'pnpm dlx create-vite app',
+    'npx concurrently "npm run a" "npm run b"',
+    "bash -lc 'nvm use 24 && node -v'",
+  ]) {
+    for (const mode of MODES) assert.equal(rule(c, mode).rule, null, `${mode}: ${c}`);
   }
 });
 
