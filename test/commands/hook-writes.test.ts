@@ -932,3 +932,31 @@ test('prototype names in a gh command never make the hook throw, so a later writ
     }
   }
 });
+
+test("ansiC finds the end of a $'…' word first, as bash does, then decodes it", () => {
+  // A \c that ends the body stays as written, and the quote still closes the word.
+  assert.deepEqual(ansiC("\\c'x", 0), { text: '\\c', end: 2, certain: true });
+  // \c\\ is control-backslash and takes both backslashes.
+  assert.deepEqual(ansiC("\\c\\\\'x", 0), { text: '\x1c', end: 4, certain: true });
+  assert.equal(ansiC("\\c?'", 0).text, '\x7f');
+  assert.equal(ansiC("\\ca\\cZ\\c[\\c_'", 0).text, '\x01\x1a\x1b\x1f');
+  // A backslash before the quote escapes it; one before anything else skips that character.
+  assert.deepEqual(ansiC("a\\'b'c", 0), { text: "a'b", end: 4, certain: true });
+  assert.deepEqual(ansiC("\\\\'c", 0), { text: '\\', end: 2, certain: true });
+  for (const c of [
+    "echo $'\\c'; gh pr merge 1 --squash #'",
+    "echo $'\\c\\\\'; gh pr merge 1 --squash #'",
+    "true $'\\c\\\\' && gh api -X PUT repos/o/r/pulls/1/merge #'",
+    `: $'\\c'; gh api graphql -f query='mutation { mergePullRequest(input: {}) { x } }' #'`,
+  ]) {
+    assertWrapped(c);
+  }
+  assertStopped("echo $'\\c'; gh issue delete 1 --yes #'");
+  assert.deepEqual(
+    scanShell("echo $'\\c'; gh pr merge 1 #'").invocations.map((i) => i.argv),
+    [
+      ['echo', '\\c'],
+      ['gh', 'pr', 'merge', '1'],
+    ],
+  );
+});

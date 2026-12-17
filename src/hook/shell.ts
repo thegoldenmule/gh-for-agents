@@ -177,28 +177,34 @@ const SIMPLE_ESCAPES: Readonly<Record<string, string>> = {
 
 /**
  * The body of a bash `$'…'` word from `start` (just past the opening quote) to its closing quote, decoded
- * as bash does: \a \b \e \f \n \r \t \v \\ \' \" \?, \NNN octal, \xHH, \uHHHH, \UHHHHHHHH and
- * \cX; any other backslash stays. `end` is the closing quote's index. `certain` is false when the
- * result depends on the shell (a NUL, which ends the word in bash, or a code point out of range), so
- * the caller treats the word as one the shell rewrites.
+ * as bash does. Like bash, it finds the word's end first (a backslash skips the next character; the first
+ * other `'` closes it), then decodes that body: \a \b \e \E \f \n \r \t \v \\ \' \" \?, \NNN octal,
+ * \xHH, \uHHHH, \UHHHHHHHH and \cX; any other backslash stays. `end` is the closing quote's index (or
+ * src.length when there is none). `certain` is false when the result depends on the shell (a NUL, which
+ * ends the word in bash, or a code point out of range), so the caller treats the word as one the shell
+ * rewrites.
  */
 export function ansiC(src: string, start: number): { text: string; end: number; certain: boolean } {
+  let end = start;
+  while (end < src.length && src[end] !== "'") end += src[end] === '\\' ? 2 : 1;
+  end = Math.min(end, src.length);
+  const body = src.slice(start, end);
   let text = '';
   let certain = true;
-  let i = start;
+  let i = 0;
   const hex = (from: number, max: number): string => {
     let j = from;
-    while (j < from + max && j < src.length && /[0-9A-Fa-f]/.test(src[j] as string)) j++;
-    return src.slice(from, j);
+    while (j < from + max && j < body.length && /[0-9A-Fa-f]/.test(body[j] as string)) j++;
+    return body.slice(from, j);
   };
-  while (i < src.length && src[i] !== "'") {
-    const c = src[i] as string;
-    if (c !== '\\' || i + 1 >= src.length) {
+  while (i < body.length) {
+    const c = body[i] as string;
+    if (c !== '\\' || i + 1 >= body.length) {
       text += c;
       i++;
       continue;
     }
-    const e = src[i + 1] as string;
+    const e = body[i + 1] as string;
     let code: number | undefined;
     let used = 2;
     if (Object.hasOwn(SIMPLE_ESCAPES, e)) {
@@ -208,8 +214,8 @@ export function ansiC(src: string, start: number): { text: string; end: number; 
     }
     if (/[0-7]/.test(e)) {
       let j = i + 1;
-      while (j < i + 4 && j < src.length && /[0-7]/.test(src[j] as string)) j++;
-      code = Number.parseInt(src.slice(i + 1, j), 8) & 0xff;
+      while (j < i + 4 && j < body.length && /[0-7]/.test(body[j] as string)) j++;
+      code = Number.parseInt(body.slice(i + 1, j), 8) & 0xff;
       used = j - i;
     } else if (e === 'x' || e === 'u' || e === 'U') {
       const digits = hex(i + 2, e === 'x' ? 2 : e === 'u' ? 4 : 8);
@@ -217,9 +223,12 @@ export function ansiC(src: string, start: number): { text: string; end: number; 
         code = Number.parseInt(digits, 16);
         used = 2 + digits.length;
       }
-    } else if (e === 'c' && i + 2 < src.length) {
-      code = (src[i + 2] as string).charCodeAt(0) & 0x1f;
-      used = 3;
+    } else if (e === 'c' && i + 2 < body.length) {
+      // \cX is control-X; \c? is DEL; \c\\ is control-backslash and takes both backslashes. A \c that
+      // ends the body stays as written.
+      const x = body[i + 2] as string;
+      code = x === '?' ? 0x7f : x.toUpperCase().charCodeAt(0) & 0x1f;
+      used = x === '\\' && body[i + 3] === '\\' ? 4 : 3;
     }
     if (code === undefined) {
       text += c + e;
@@ -230,7 +239,7 @@ export function ansiC(src: string, start: number): { text: string; end: number; 
     else text += String.fromCodePoint(code);
     i += used;
   }
-  return { text, end: Math.min(i, src.length), certain };
+  return { text, end, certain };
 }
 
 /**
