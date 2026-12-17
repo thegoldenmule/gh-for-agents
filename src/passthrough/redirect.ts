@@ -16,7 +16,7 @@ import { ghCall } from './policy.ts';
 export interface ReadRedirect {
   /** The words the agent typed: 'pr view'. */
   from: string;
-  /** The ghx command that answers it (['api'] for a raw job log). */
+  /** The ghx command that answers it: ['pr', 'status']. */
   command: string[];
   /** Its argv after the command words: positionals and its own flags. */
   args: string[];
@@ -150,8 +150,10 @@ function prChecks(from: string, args: readonly string[], g: Partial<GlobalOption
 }
 
 /**
- * gh run view: --log-failed → ci why (run:<id>, or job:<id> with --job); --job <id> --log → that job's
- * raw log through ghx api (a file when large). A whole run's --log has no ghx form.
+ * gh run view: --log-failed → ci why (run:<id>, or job:<id> with --job); --job <id> --log → ci why
+ * job:<id> too. Not the raw log through ghx api: gh 2.97.0+ refuses a log with ANSI colour unless passed
+ * --allow-escape-sequences, which passthrough refuses; ci why writes the log, cleaned, to failing.logPath.
+ * A whole run's --log has no ghx form.
  */
 function runView(from: string, args: readonly string[], g: Partial<GlobalOptions>): ReadRedirect | undefined {
   const f = readFlags(args, { '--job': '--job', '-j': '--job' }, { '--log': '--log', '--log-failed': '--log-failed' });
@@ -160,20 +162,20 @@ function runView(from: string, args: readonly string[], g: Partial<GlobalOptions
   if (run !== undefined && !/^\d+$/.test(run)) return undefined;
   const job = f.values.get('--job');
   if (job !== undefined && !/^\d+$/.test(job)) return undefined;
-  const { fields: _fields, ...rest } = g;
   if (f.bools.has('--log-failed')) {
     const target = job !== undefined ? `job:${job}` : run !== undefined ? `run:${run}` : undefined;
     if (target === undefined) return undefined;
     return { from, command: ['ci', 'why'], args: [target], globals: g, notes: [] };
   }
   if (f.bools.has('--log') && job !== undefined) {
-    // {owner}/{repo} is filled from -R (globals.repo) or the cwd repo, as for any ghx api read.
     return {
       from,
-      command: ['api'],
-      args: [`repos/{owner}/{repo}/actions/jobs/${job}/logs`],
-      globals: rest,
-      notes: [`for the failing step, errors and tests instead of the raw log: ghx ci why job:${job}`],
+      command: ['ci', 'why'],
+      args: [`job:${job}`],
+      globals: g,
+      notes: [
+        "--log is answered with the job's failing step, errors and tests; failing.logPath is its whole log, cleaned of escape sequences",
+      ],
     };
   }
   return undefined;

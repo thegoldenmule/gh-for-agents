@@ -20,7 +20,8 @@ const REDIRECTED: Row[] = [
   [['pr', 'checks', '12'], ['pr', 'status'], ['12'], ['ref,head.sha,ci']],
   [['run', 'view', '9', '--log-failed'], ['ci', 'why'], ['run:9']],
   [['run', 'view', '--log-failed', '--job', '5'], ['ci', 'why'], ['job:5']],
-  [['run', 'view', '-j', '5', '--log'], ['api'], ['repos/{owner}/{repo}/actions/jobs/5/logs']],
+  [['run', 'view', '-j', '5', '--log'], ['ci', 'why'], ['job:5']],
+  [['run', 'view', '--log', '--job=5', '-R', 'o/r'], ['ci', 'why'], ['job:5'], undefined, 'o/r'],
   [
     ['ci', 'logs', '12', '--job', 'Test*'],
     ['ci', 'why'],
@@ -85,4 +86,14 @@ test('unmapped fields beside mapped ones are a note naming the REST read; commit
     r?.notes.some((n) => /^labels: not in ghx pr status; ghx api repos\/\{owner\}\/\{repo\}\/pulls\/12/.test(n)),
   );
   assert.ok(r?.notes.some((n) => /commits is a count/.test(n)));
+});
+
+// gh 2.97.0+ refuses a job log with ANSI colour unless passed --allow-escape-sequences, which passthrough
+// refuses, so the raw log through ghx api is no answer: ci why writes it, cleaned, to failing.logPath.
+test('run view --job <id> --log runs ci why job:<id>, never the raw log through ghx api', () => {
+  const r = readRedirect(['run', 'view', '--job', '5', '--log']);
+  assert.deepEqual(r?.command, ['ci', 'why']);
+  assert.doesNotMatch(JSON.stringify(r), /actions\/jobs|\bapi\b/);
+  assert.ok(r?.notes.some((n) => /failing\.logPath/.test(n)));
+  assert.equal(readRedirect(['run', 'view', '--job', '5', '--log', '--allow-escape-sequences']), undefined);
 });
