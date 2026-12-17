@@ -1013,6 +1013,11 @@ test('"$@", "${a[@]}" and xargs split into more arguments too, so they hide the 
     `${body}; gh api graphql -F owner="\${!a[@]}" ${read}`,
     `${body}; gh api graphql -F owner="\${!pre@}" ${read}`,
     `${body}; gh api graphql ${read} -F {-f{x}=1,--input=b.json}`,
+    // Indirection may name an array (`y='a[@]'`) or `@`; a name of any length still splits.
+    `${body}; a=(o --input b.json); y='a[@]'; gh api graphql -F owner="\${!y}" ${read}`,
+    `${body}; set -- o --input b.json; z=@; gh api graphql -F owner="\${!z}" ${read}`,
+    `${body}; ${'n'.repeat(300)}=(o --input b.json); gh api graphql -F owner="\${${'n'.repeat(300)}[@]}" ${read}`,
+    `${body}; gh api graphql -F owner="\${${'n'.repeat(300)}[@]:0}" ${read}`,
   ]) {
     assertWrapped(c, {}, /mergePullRequest|ghx pr merge/);
   }
@@ -1021,14 +1026,20 @@ test('"$@", "${a[@]}" and xargs split into more arguments too, so they hide the 
     `${body}; gh api graphql -F owner="$OWNER" ${read}`,
     `${body}; gh api graphql -F owner="$*" ${read}`,
     `${body}; gh api graphql -F owner="\${a[*]}" ${read}`,
-    `${body}; gh api graphql -F owner="\${!x}" ${read}`,
     `gh pr list --json number -q '.[].number' | xargs -I{} gh pr diff {}`,
   ]) {
     assertSilent(c);
   }
   const split = (c: string) => scanShell(c).invocations[0]?.split;
-  assert.deepEqual(split('gh api x -F a="$@" -F b="${a[@]}" -F c="$*" -F d="${a[*]}" -F e="$x"'), [
+  assert.deepEqual(split('gh api x -F a="$@" -F b="${a[@]}" -F c="$*" -F d="${a[*]}" -F e="$x" -F f="${!y}"'), [
     'a=$@',
     'b=${a[@]}',
+    'f=${!y}',
   ]);
+  // Many unclosed `${` stay linear: each looks up the next `}` and `@` from a cache.
+  const t = performance.now();
+  for (const c of [`gh api x -F a="${'${'.repeat(200_000)}"`, `gh api x -F a="${'$("${x'.repeat(2_000)}"`]) {
+    scanShell(c);
+  }
+  assert.ok(performance.now() - t < 2000, `${Math.round(performance.now() - t)} ms`);
 });

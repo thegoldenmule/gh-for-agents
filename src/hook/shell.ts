@@ -19,8 +19,8 @@ export interface Invocation {
   expanded?: string[];
   /**
    * The words (as in argv) the shell may split into several, or into none: an unquoted `$` expansion, an
-   * unquoted glob (`*`, `?`, `[`), a brace expansion (`{a,b}`, `{1..3}`), or `"$@"`, `"${a[@]}"` and
-   * `"${!a[@]}"`, which split even in double quotes. `X='o --input b.json'` makes `-F owner=$X` three
+   * unquoted glob (`*`, `?`, `[`), a brace expansion (`{a,b}`, `{1..3}`), or `"$@"` and a `"${…}"` that
+   * starts with `!` or holds an `@` (`"${a[@]}"`, `"${!y}"`), which may split even in double quotes. `X='o --input b.json'` makes `-F owner=$X` three
    * words. Absent when there are none; a subset of `expanded`. An `xargs` wrapper (in `wrappers`) adds
    * words from stdin that no word here shows.
    */
@@ -262,21 +262,39 @@ function bracesSplit(word: string): boolean {
 }
 
 /**
- * Does the `$` at `j`, inside double quotes, still expand to several words? `"$@"`, `"${@…}"`,
- * `"${name[@]…}"`, `"${!name[@]}"` and `"${!prefix@}"` do; `"$*"`, `"${a[*]}"` and plain `"$x"` join
- * into one. Reads at most a bounded prefix, so it stays linear.
+ * A test for the `$` at `j`, inside double quotes: does it still expand to several words? `"$@"` does, and
+ * so may any `${…}` that starts with `!` (indirection: `y='a[@]'; "${!y}"`) or holds an `@` before its
+ * closing `}` (`"${@:1}"`, `"${a[@]}"`, `"${!prefix@}"`), whatever the name's length. `"$*"`, `"${a[*]}"`
+ * and `"$x"` join into one. Over-matching is fine. The next `}` and `@` are cached, so every `${` in
+ * `src` together costs one pass.
  */
-function splitsInQuotes(src: string, j: number): boolean {
-  if (src[j + 1] === '@') return true;
-  if (src[j + 1] !== '{') return false;
-  return /^(?:@|!?[A-Za-z_]\w*\[@\]|![A-Za-z_]\w*@)/.test(src.slice(j + 2, j + 260));
+function quotedSplitter(src: string): (j: number) => boolean {
+  let close = -2;
+  let at = -2;
+  const next = (cached: number, ch: string, from: number): number => {
+    if (cached === -1 || cached >= from) return cached;
+    return src.indexOf(ch, from);
+  };
+  return (j) => {
+    if (src[j + 1] === '@') return true;
+    if (src[j + 1] !== '{') return false;
+    if (src[j + 2] === '!') return true;
+    close = next(close, '}', j + 2);
+    at = next(at, '@', j + 2);
+    return at !== -1 && (close === -1 || at < close);
+  };
 }
 
 /**
  * Split into simple commands, noting pipes. Heredoc bodies are data on the command they feed, not commands.
  * `nested` lexes the inside of a `$(` from `start` and stops at its unmatched `)`.
  */
-function segments(src: string, start = 0, nested = false): Lexed {
+function segments(
+  src: string,
+  start = 0,
+  nested = false,
+  splitsInQuotes: (j: number) => boolean = quotedSplitter(src),
+): Lexed {
   const segs: Segment[] = [];
   let seg: Segment = { tokens: [], heredocs: [] };
   let cur = '';
@@ -359,10 +377,11 @@ function segments(src: string, start = 0, nested = false): Lexed {
           continue;
         }
         if (src[j] === '$' || src[j] === '`') literal = false;
-        if (src[j] === '$' && splitsInQuotes(src, j)) splits = true;
+        if (src[j] === '$' && splitsInQuotes(j)) splits = true;
         // "$(…)" and "`…`" run their script; its quotes and heredocs are its own.
         if (src[j] === '$' && src[j + 1] === '(' && src[j + 2] !== '(') {
-          const close = segments(src, j + 2, true).end;
+          // The same splitter: positions only move forward, through the substitution and on past it.
+          const close = segments(src, j + 2, true, splitsInQuotes).end;
           subs.push(src.slice(j + 2, close));
           cur += src.slice(j, close + 1);
           j = close + 1;
