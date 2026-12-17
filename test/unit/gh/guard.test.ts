@@ -215,3 +215,12 @@ test('isGraphqlMutation', () => {
   assert.ok(!isGraphqlMutation('{ a(q: """mutation \\""" x""") }'));
   assert.ok(!isGraphqlMutation('{ a } # mutation'));
 });
+
+test('a gh word naming an Object.prototype property is mutating, and never throws', () => {
+  for (const w of ['toString', 'constructor', '__proto__', 'hasOwnProperty', 'valueOf']) {
+    for (const a of [[w], [w, 'list'], ['pr', w], ['run', w]]) {
+      assert.equal(isReadAllowed(a), false, a.join(' '));
+      assert.equal(isMutating(a), true, a.join(' '));
+    }
+  }
+});
