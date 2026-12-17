@@ -61,16 +61,25 @@ function restEntry(method: string, path: string): string {
   return `${method} ${out.join('/')}`;
 }
 
+/** What the shell scanner knows of an invocation's words (Invocation.expanded and .split). */
+export interface ShellWords {
+  /** Words the shell still rewrites. */
+  expanded?: readonly string[];
+  /** Words the shell may split into several (an unquoted `$X`, a glob, a brace expansion). */
+  split?: readonly string[];
+}
+
 /**
  * A `gh api` write in a configured repo, or undefined for a read or an allowed write. `raw` excludes 'gh';
- * `expanded` lists its words the shell still rewrites; `script` is the whole command the call came from.
+ * `words` says which of its words the shell still rewrites; `script` is the whole command it came from.
  */
 export function apiWrite(
   raw: readonly string[],
   allow: Allowlist,
-  expanded: readonly string[] = [],
+  words: ShellWords = {},
   script = '',
 ): WriteFinding | undefined {
+  const expanded = words.expanded ?? [];
   const shape = apiShape(raw);
   // No endpoint at all (`gh api --help`, a bare `gh api`): gh sends nothing.
   if (shape.positionals.length === 0) return undefined;
@@ -81,7 +90,8 @@ export function apiWrite(
     // An endpoint the hook cannot place, or one the shell still rewrites ("$EP"), may be graphql.
     const endpointHidden = shape.endpoint !== undefined && rewritten.has(shape.endpoint);
     const unplaced = shape.ambiguous || endpointPath === undefined || endpointHidden;
-    const hidden = (graphql || unplaced) && (endpointHidden || documentHidden(raw, shape, rewritten));
+    const split = (words.split?.length ?? 0) > 0;
+    const hidden = (graphql || unplaced) && (endpointHidden || split || documentHidden(raw, shape, rewritten));
     const wrapped = wrappedInRequest(shape, hidden ? script : '');
     if (wrapped !== undefined) return wrapped;
   }
@@ -126,8 +136,9 @@ const FIELD_KEY = /^(?:-[fF]|--(?:raw-)?field=)?([\w.-]+)(?:\[[^\]$`]*\])*=/;
 /**
  * Is the request's GraphQL document out of the argv's sight? Its source is --input (a heredoc, a
  * here-string, a pipe, a file), a -F query=@file, a word the shell still rewrites that is or may be a
- * query field (`query="$Q"`, `"$F"`), or there is no query field at all. An expanded word that is plainly
- * another field (`-F owner="$O"`) or another flag's value (`-H "$H"`) hides nothing.
+ * query field (`query="$Q"`, `"$F"`), or there is no query field at all. A double-quoted expanded word
+ * that is plainly another field (`-F owner="$O"`) or another flag's value (`-H "$H"`) hides nothing; an
+ * unquoted one may split into more arguments (`--input b.json`), so apiWrite counts it as hiding it.
  */
 function documentHidden(raw: readonly string[], shape: ApiCallShape, rewritten: ReadonlySet<string>): boolean {
   if (shape.input) return true;
@@ -143,9 +154,18 @@ function documentHidden(raw: readonly string[], shape: ApiCallShape, rewritten: 
   });
 }
 
-/** Text with every backslash escape a shell or JSON could decode replaced by what it may stand for. */
-function unescaped(text: string): string {
-  return text.replace(
+/**
+ * Text with every backslash escape a shell or JSON could decode replaced by what it may stand for. With
+ * `zeroOctal`, `\0NNN` is read first as printf %b and `echo -e` read it (octal NNN), not as `\0` + NNN.
+ */
+function unescaped(text: string, zeroOctal = false): string {
+  const src = zeroOctal
+    ? text.replace(/\\+0([0-7]{1,3})/g, (_m, o: string) => {
+        const code = Number.parseInt(o, 8) & 0xff;
+        return code === 0 ? ' ' : String.fromCharCode(code);
+      })
+    : text;
+  return src.replace(
     /\\+(?:([uU])([0-9A-Fa-f]{1,8})|x([0-9A-Fa-f]{1,2})|([0-7]{1,3})|\n|(.))/g,
     (
       _m,
@@ -188,7 +208,10 @@ let lastScript: { script: string; hit: string | undefined } | undefined;
  */
 function wrappedInScript(script: string): string | undefined {
   if (lastScript?.script !== script) {
-    const hit = firstWrappedWord(script) ?? (script.includes('\\') ? firstWrappedWord(unescaped(script)) : undefined);
+    const escapes = script.includes('\\');
+    const hit =
+      firstWrappedWord(script) ??
+      (escapes ? (firstWrappedWord(unescaped(script)) ?? firstWrappedWord(unescaped(script, true))) : undefined);
     lastScript = { script, hit };
   }
   return lastScript.hit;
@@ -320,12 +343,8 @@ export function ghAllowed(raw: readonly string[], allow: Allowlist): boolean {
  * A `gh api` request that names a mutation ghx wraps (`wrapped` names the command), or undefined; `script`
  * is the whole command, read when the document is not in the argv (hiddenDocument).
  */
-export function wrappedMutation(
-  raw: readonly string[],
-  expanded: readonly string[] = [],
-  script = '',
-): WriteFinding | undefined {
-  const f = raw[0] === 'api' ? apiWrite(withoutEscapes(raw), EMPTY_ALLOWLIST, expanded, script) : undefined;
+export function wrappedMutation(raw: readonly string[], words: ShellWords = {}, script = ''): WriteFinding | undefined {
+  const f = raw[0] === 'api' ? apiWrite(withoutEscapes(raw), EMPTY_ALLOWLIST, words, script) : undefined;
   return f?.wrapped === undefined ? undefined : f;
 }
 
@@ -346,8 +365,8 @@ export function withoutEscapes(raw: readonly string[]): readonly string[] {
 export function stoppedWrite(
   raw: readonly string[],
   allow: Allowlist,
-  expanded: readonly string[] = [],
+  words: ShellWords = {},
   script = '',
 ): WriteFinding | undefined {
-  return raw[0] === 'api' ? apiWrite(withoutEscapes(raw), allow, expanded, script) : ghWrite(raw, allow);
+  return raw[0] === 'api' ? apiWrite(withoutEscapes(raw), allow, words, script) : ghWrite(raw, allow);
 }

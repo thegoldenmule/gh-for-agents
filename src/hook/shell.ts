@@ -17,6 +17,12 @@ export interface Invocation {
    * Their argv text is not what the program receives. Absent when there are none.
    */
   expanded?: string[];
+  /**
+   * The words (as in argv) the shell may split into several, or into none: an unquoted `$` expansion, an
+   * unquoted glob (`*`, `?`, `[`) or a brace expansion (`{a,b}`, `{1..3}`). `X='o --input b.json'` makes
+   * `-F owner=$X` three words. Absent when there are none; a subset of `expanded`.
+   */
+  split?: string[];
 }
 
 export interface ShellScan {
@@ -43,6 +49,8 @@ interface Token {
   subs: string[];
   /** The text is what the program receives: nothing in it is left for the shell to expand (Invocation.expanded). */
   literal: boolean;
+  /** The shell may make several words of it, or none (Invocation.split). */
+  splits: boolean;
 }
 
 /** A simple command: its words, and the bodies of the heredocs that feed it. */
@@ -254,6 +262,8 @@ function segments(src: string, start = 0, nested = false): Lexed {
   let subs: string[] = [];
   let quoted = false;
   let literal = true;
+  let splits = false;
+  let brace = false;
   let inToken = false;
   let pipe = false;
   let depth = 0;
@@ -264,12 +274,18 @@ function segments(src: string, start = 0, nested = false): Lexed {
     inToken = true;
   };
   const endToken = (): void => {
-    if (inToken) seg.tokens.push({ text: cur, quoted, lead: quoted ? lead : cur, subs, literal });
+    if (inToken) {
+      // Brace expansion needs a comma or `..` inside; gh's own {owner} and {repo} are left alone.
+      const braces = brace && /\{[^{}]*(?:,|\.\.)[^{}]*\}/.test(cur);
+      seg.tokens.push({ text: cur, quoted, lead: quoted ? lead : cur, subs, literal, splits: splits || braces });
+    }
     cur = '';
     lead = '';
     subs = [];
     quoted = false;
     literal = true;
+    splits = false;
+    brace = false;
     inToken = false;
   };
   const endSeg = (): void => {
@@ -392,6 +408,8 @@ function segments(src: string, start = 0, nested = false): Lexed {
     // Unquoted: parameter expansion, globs, braces and a leading tilde are the shell's to rewrite.
     if (c === '$' || c === '*' || c === '?' || c === '[' || c === '{' || c === '}' || (c === '~' && !inToken)) {
       literal = false;
+      if (c === '{' || c === '}') brace = true;
+      else if (c !== '~') splits = true;
     }
     if (c === '\n' && pending.length > 0) {
       endSeg();
@@ -543,6 +561,7 @@ export function scanShell(command: string, depth = 0): ShellScan {
     }
     const argv = rest.map((t) => t.text);
     const expanded = rest.filter((t) => !t.literal).map((t) => t.text);
+    const split = rest.filter((t) => t.splits).map((t) => t.text);
     const head = argv[0];
     if (head === undefined) return new Set();
     const b = base(head);
@@ -562,7 +581,12 @@ export function scanShell(command: string, depth = 0): ShellScan {
       merge(scanShell(argv.slice(1).join(' '), depth + 1));
       return new Set(rest);
     }
-    out.invocations.push(expanded.length > 0 ? { argv, wrappers, expanded } : { argv, wrappers });
+    out.invocations.push({
+      argv,
+      wrappers,
+      ...(expanded.length > 0 ? { expanded } : {}),
+      ...(split.length > 0 ? { split } : {}),
+    });
     return new Set();
   };
   for (const seg of segs) {

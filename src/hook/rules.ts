@@ -287,7 +287,7 @@ function isWrappedWrite(inv: Invocation, script: string): boolean {
     const write = isApiWrite(apiShape(raw));
     return (
       (write && wrappedApiPatterns().some((p) => callsApiPattern(p, raw, true))) ||
-      wrappedMutation(raw, inv.expanded, script) !== undefined
+      wrappedMutation(raw, inv, script) !== undefined
     );
   }
   const d = decide(raw);
@@ -296,7 +296,7 @@ function isWrappedWrite(inv: Invocation, script: string): boolean {
 
 /** The reason for a wrapped GraphQL mutation (`gh api graphql -f query='mutation { mergePullRequest … }'`). */
 function mutationReason(inv: Invocation, script: string): string | undefined {
-  const f = wrappedMutation(inv.argv.slice(1), inv.expanded, script);
+  const f = wrappedMutation(inv.argv.slice(1), inv, script);
   if (f?.wrapped === undefined) return undefined;
   return `ghx replaces \`${shownCommand(inv)}\`, a ${f.what}: use \`ghx ${f.wrapped}\` (ghx ${f.wrapped} --help lists its arguments).`;
 }
@@ -458,7 +458,7 @@ export function decideHookRule(event: unknown, mode: HookMode, enforce = true, o
   // like wrapped writes, so `ghx ci wait 1 && gh api -X PATCH …` is not just moved to the background.
   const allow = lazyAllowlist(opts.allow ?? (() => EMPTY_ALLOWLIST));
   for (const inv of gh) {
-    const f = stoppedWrite(inv.argv.slice(1), allow, inv.expanded, command);
+    const f = stoppedWrite(inv.argv.slice(1), allow, inv, command);
     if (f) return { out: nudge(mode, stoppedReason(inv, f)), rule: 'unwrapped-write' };
   }
 

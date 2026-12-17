@@ -960,3 +960,41 @@ test("ansiC finds the end of a $'…' word first, as bash does, then decodes it"
     ],
   );
 });
+
+test('an unquoted expansion may split into more arguments, so it hides the document', () => {
+  const body = `echo '{"query":"mutation{mergePullRequest(input:{}){x}}"}' > b.json`;
+  for (const c of [
+    `${body}; X='o --input b.json'; gh api graphql -F owner=$X -f query='query{viewer{login}}'`,
+    `${body}; H='x --input b.json'; gh api graphql -H $H -f query='query{viewer{login}}'`,
+    `${body}; J='. --input b.json'; gh api graphql --jq $J -f query='query{viewer{login}}'`,
+    `${body}; gh api graphql -F owner=\`echo o --input b.json\` -f query='query{viewer{login}}'`,
+    `${body}; gh api graphql -F owner=* -f query='query{viewer{login}}'`,
+    `${body}; gh api graphql -F {owner=o,--input=b.json} -f query='query{viewer{login}}'`,
+    `${body}; gh api $EP -f query='query{viewer{login}}'`,
+  ]) {
+    assertWrapped(c, {}, /mergePullRequest|ghx pr merge/);
+  }
+  // Double quotes keep one word: the inline query decides.
+  assertSilent(`${body}; X='o --input b.json'; gh api graphql -F owner="$X" -f query='query{viewer{login}}'`);
+  assertSilent(`gh api graphql -F owner="$OWNER" -f query='query { viewer { login } }' | jq '.addComment'`);
+  // gh's {owner} and {repo} are not brace expansions.
+  assertSilent(`gh api graphql -F owner={owner} -f query='query { viewer { login } }' | jq '.addComment'`);
+  const inv = (c: string) => scanShell(c).invocations[0];
+  assert.deepEqual(inv('gh api graphql -F owner=$X -F a="$Y" -F b={x,y} -F c={owner} --jq .[0]')?.split, [
+    'owner=$X',
+    'b={x,y}',
+    '.[0]',
+  ]);
+  assert.equal(inv('gh api graphql -F a="$Y" -F c={owner}')?.split, undefined);
+});
+
+test('printf %b and echo -e octal (\\0NNN) does not hide a wrapped mutation', () => {
+  for (const c of [
+    `printf '%b' 'mutation { merge\\0120ullRequest(input: {}) { x } }' | gh api graphql -F query=@-`,
+    `echo -e '{"query":"mutation { merge\\0120ullRequest }"}' | gh api graphql --input -`,
+    `printf '%b' 'mutation { merge\\120ullRequest }' | gh api graphql -F query=@-`,
+    `printf '%b' 'mutation { merge\\x50ullRequest }' | gh api graphql -F query=@-`,
+  ]) {
+    assertWrapped(c, {}, /mergePullRequest|ghx pr merge/);
+  }
+});
