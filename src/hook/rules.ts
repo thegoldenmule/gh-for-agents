@@ -26,7 +26,7 @@ import { isForeign, localRepoSlugs } from './foreign.ts';
 import { logHookEvent } from './log.ts';
 import REPLACES from './replaces.generated.json' with { type: 'json' };
 import { ghxConfigured } from './repo.ts';
-import { type Invocation, isCiWait, isGh, isGhx, mentionsGh, type ShellScan, scanShell } from './shell.ts';
+import { type Invocation, isCiWait, isGh, isGhx, mayNameGh, type ShellScan, scanShell } from './shell.ts';
 import { isSubagent, runWaitAdvice, waitRewrite } from './wait.ts';
 
 export type HookMode = 'ask' | 'deny' | 'off';
@@ -297,10 +297,10 @@ function uncertainReason(inv: Invocation): string {
 }
 
 const INTERNAL_ERROR =
-  'The hook hit an internal error and could not check this command, which mentions gh, so it cannot tell whether it runs a raw gh write that ghx wraps; it is denied in every mode. Split it into simpler commands, or run the gh step on its own.';
+  'The hook hit an internal error and could not check this command, which could run gh (it mentions gh, or holds $, a backquote, a backslash, a glob or a brace that could spell it), so it cannot tell whether it runs a raw gh write that ghx wraps; it is denied in every mode. Split it into simpler commands, or run the gh step on its own.';
 
 const TOO_DEEP =
-  'Part of this command that mentions gh is nested deeper than the hook reads (over 64 "$( inside each other, or a script in a script in a script in a script), so it cannot tell whether it runs a raw gh write that ghx wraps; it is denied in every mode. Flatten it: run the inner commands on their own.';
+  'Part of this command is nested deeper than the hook reads (over 64 "$( inside each other, or a script in a script in a script in a script), and it mentions gh or could spell it ($, a backquote, a backslash, a glob or a brace), so the hook cannot tell whether it runs a raw gh write that ghx wraps; it is denied in every mode. Flatten it: run the inner commands on their own.';
 
 const HEREDOC_UNREADABLE =
   "The command has a heredoc the hook can't read as bash does (a delimiter word with a substitution, a parameter expansion or an odd escape, or a body with no delimiter line), so it can't tell what runs after it; it is denied in every mode. End each heredoc with a line that is exactly its delimiter, such as <<'EOF' … EOF.";
@@ -361,9 +361,18 @@ function fedReason(inv: Invocation): string {
   return `\`${clip([...inv.wrappers, ...inv.argv])}\`: ${inv.wrappers.at(-1) ?? 'a wrapper'} supplies gh's command words from its input, so the hook can't tell whether it runs a raw gh write that ghx wraps; it is denied in every mode. Spell the gh command out and pass only its arguments (\`xargs -I{} gh pr view {}\`).`;
 }
 
-/** Programs whose arguments are text, not commands: a gh call quoted inside one is not run. */
-const TEXT_PROGRAMS = new Set(['gh', 'ghx', 'git', 'grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack', 'sed', 'awk']);
-for (const p of ['gawk', 'jq']) TEXT_PROGRAMS.add(p);
+/**
+ * Programs whose arguments are text, not command lines: messages, patterns, output, test-name filters. A
+ * gh call quoted inside one is not run by it, so their words are not split (a `gh` word on its own still
+ * counts). What echo or printf print only runs when piped to a shell, which the hook does not follow.
+ */
+const TEXT_PROGRAMS = new Set([
+  ...['gh', 'ghx', 'git', 'grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack', 'sed', 'awk', 'gawk', 'jq', 'echo'],
+  ...['printf', 'npm', 'pnpm', 'yarn', 'npx', 'bun', 'bunx', 'deno', 'node', 'tsx', 'ts-node', 'vitest', 'jest'],
+  ...['mocha', 'ava', 'playwright', 'pytest', 'cargo', 'go'],
+]);
+/** Package runners whose -c/--call value is a shell command line (`npx -c 'gh …'`): that one is split. */
+const RUNNERS = new Set(['npm', 'npx', 'pnpm', 'yarn']);
 /** Where a gh call among other words ends. */
 const SEPARATOR = /^(;|\+|&&?|\|\|?|::::?\+?)$/;
 /** At most this many gh calls in other commands, of at most this many words each, are checked per command line; past either, fail closed. */
@@ -397,10 +406,16 @@ function embeddedGh(invocations: readonly Invocation[]): Invocation[] | undefine
     };
     const args = inv.argv.slice(1);
     take(args);
-    if (!TEXT_PROGRAMS.has(program))
-      for (const w of args) {
-        if (!over && /\s/.test(w) && w.includes('gh')) take(w.replace(/[;&|()`]+/g, ' ; ').split(/\s+/));
+    const runner = RUNNERS.has(program);
+    for (let k = 0; k < args.length && !over; k++) {
+      let w = args[k] as string;
+      if (TEXT_PROGRAMS.has(program)) {
+        const call = runner && (args[k - 1] === '-c' || args[k - 1] === '--call' || w.startsWith('--call='));
+        if (!call) continue;
+        if (w.startsWith('--call=')) w = w.slice('--call='.length);
       }
+      if (/\s/.test(w) && w.includes('gh')) take(w.replace(/[;&|()`]+/g, ' ; ').split(/\s+/));
+    }
     if (over) return undefined;
   }
   return out;
@@ -519,7 +534,7 @@ export function decideHookRule(event: unknown, mode: HookMode, enforce = true, o
     scan = scanShell(command);
   } catch {
     // The scanner failed: deny a command that could be a gh call, as runHook does for any internal error.
-    return mentionsGh(command) ? { out: nudge('deny', INTERNAL_ERROR), rule: 'wrapped-write' } : none;
+    return mayNameGh(command) ? { out: nudge('deny', INTERNAL_ERROR), rule: 'wrapped-write' } : none;
   }
   // A gh call aimed at another repo is judged by that repo, which never opted into ghx here. Judged on the
   // argv as typed: normalizing moves -R, which would hide whether another flag could take it as a value.
@@ -600,7 +615,7 @@ function internalErrorReply(stdin: string): string | null {
     const event: unknown = JSON.parse(stdin);
     if (!isObject(event) || (event.tool_name !== 'Bash' && event.tool_name !== 'Monitor')) return null;
     const command = isObject(event.tool_input) ? event.tool_input.command : undefined;
-    return typeof command === 'string' && mentionsGh(command) ? JSON.stringify(nudge('deny', INTERNAL_ERROR)) : null;
+    return typeof command === 'string' && mayNameGh(command) ? JSON.stringify(nudge('deny', INTERNAL_ERROR)) : null;
   } catch {
     return null;
   }
