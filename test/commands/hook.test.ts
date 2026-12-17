@@ -891,3 +891,41 @@ test('the repo walk is fast: 200 events from a deep cwd well under 100 ms each',
   for (let i = 0; i < 200; i++) assert.equal(ghxConfigured(deep), true);
   assert.ok((performance.now() - t0) / 200 < 10, 'under 10 ms per walk');
 });
+
+// --- gh words that name Object.prototype properties ---
+
+// Regression: the policy tables are plain objects, so `gh toString` reached Object.prototype.toString
+// through the alias table, decide() threw, and runHook failed open for the whole command: the merge
+// after it ran in every mode.
+const PROTO_WORDS = [
+  ...Object.getOwnPropertyNames(Object.prototype),
+  ...Object.getOwnPropertyNames(Function.prototype),
+].filter((w) => /^[A-Za-z_$][\w$]*$/.test(w));
+
+test('a gh word naming an Object.prototype property never hides a later merge, in any mode', () => {
+  assert.ok(PROTO_WORDS.includes('toString') && PROTO_WORDS.includes('__proto__'));
+  const shapes = (w: string) => [
+    `gh ${w}; gh pr merge 1 --squash`,
+    `gh ${w} && gh pr merge 1 --squash`,
+    `gh ${w} x; gh pr merge 1 --squash`,
+    `gh pr ${w}; gh pr merge 1 --squash`,
+    `gh ${w} ${w}; gh pr merge 1 --squash`,
+    `gh issue ${w} 1; gh pr merge 1 --squash`,
+  ];
+  for (const w of PROTO_WORDS) {
+    for (const c of shapes(w)) {
+      for (const mode of MODES) assert.equal(rule(c, mode).rule, 'wrapped-write', `${mode}: ${c}`);
+    }
+  }
+});
+
+test('gh toString; gh pr merge: the hook binary denies under GHX_HOOK_MODE=off', async () => {
+  for (const c of [
+    'gh toString; gh pr merge 1 --squash',
+    'gh constructor && gh pr merge 1',
+    'gh __proto__; gh pr merge 1',
+  ]) {
+    const { out } = await hook(JSON.stringify(bash(c)), { GHX_HOOK_MODE: 'off' });
+    assert.equal(out?.hookSpecificOutput.permissionDecision, 'deny', c);
+  }
+});

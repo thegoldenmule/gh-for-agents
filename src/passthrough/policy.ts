@@ -47,6 +47,14 @@ const VERB_ALIASES: Readonly<Record<string, Readonly<Record<string, string>>>> =
 };
 
 /** Top-level aliases: `gh co` is `gh pr checkout`, `gh cs` is `gh codespace`. */
+/**
+ * table[key] by own key only. The tables are plain objects, so a gh word such as `toString` or
+ * `__proto__` would otherwise reach Object.prototype, and the throw that follows fails the hook open.
+ */
+function own<T>(table: Readonly<Record<string, T>>, key: string): T | undefined {
+  return Object.hasOwn(table, key) ? table[key] : undefined;
+}
+
 const TOP_ALIASES: Readonly<Record<string, readonly string[]>> = { co: ['pr', 'checkout'], cs: ['codespace'] };
 
 /**
@@ -752,14 +760,15 @@ export function ghCall(tokens: readonly string[]): GhCall | undefined {
   let argv = normalizeGhArgv(g.rest);
   const first = argv[0];
   if (first === undefined || first.startsWith('-')) return undefined;
-  const expanded = TOP_ALIASES[first];
+  const expanded = own(TOP_ALIASES, first);
   if (expanded) argv = [...expanded, ...argv.slice(1)];
   const top = argv[0] as string;
   if (top === 'api' || top === 'search') return undefined;
   const taken = takeRepoFlag(argv.slice(1));
   const [rawSub, ...args] = taken.rest;
   if (rawSub === undefined || rawSub.startsWith('-')) return undefined;
-  const sub = VERB_ALIASES[top]?.[rawSub] ?? rawSub;
+  const aliases = own(VERB_ALIASES, top);
+  const sub = (aliases && own(aliases, rawSub)) ?? rawSub;
   return { top, sub, args, ...(taken.repo !== undefined ? { repo: taken.repo } : {}), globals: g.globals };
 }
 
@@ -814,7 +823,7 @@ export function decide(tokens: readonly string[]): Decision {
   let argv = normalizeGhArgv(g.rest);
   const first = argv[0];
   if (first === undefined || first.startsWith('-')) return { kind: 'unknown', words: [], ghKnown: false };
-  const expanded = TOP_ALIASES[first];
+  const expanded = own(TOP_ALIASES, first);
   if (expanded) argv = [...expanded, ...argv.slice(1)];
   const top = argv[0] as string;
   if (top === 'api') return decideApi(argv, g);
@@ -825,14 +834,15 @@ export function decide(tokens: readonly string[]): Decision {
   const repo = 'repo' in repoTaken ? repoTaken.repo : undefined;
   if (rawSub === undefined || rawSub.startsWith('-'))
     return { kind: 'unknown', words: [top], ghKnown: GH_LEAVES.has(top) };
-  const sub = VERB_ALIASES[top]?.[rawSub] ?? rawSub;
+  const aliases = own(VERB_ALIASES, top);
+  const sub = (aliases && own(aliases, rawSub)) ?? rawSub;
 
   const w = wrapped(top, sub, args, repo);
   if (w) return { kind: 'refuse', error: wrappedError(top, sub, w), wrapped: `${top} ${sub}` };
   const guess = guessed(top, sub, args, repo);
   if (guess) return { kind: 'refuse', error: wrappedError(top, sub, guess) };
 
-  if (ALLOWED_READS[top]?.includes(sub)) {
+  if (own(ALLOWED_READS, top)?.includes(sub)) {
     const globals: Partial<GlobalOptions> = { ...g.globals, ...(repo !== undefined ? { repo } : {}) };
     const gg: Globals = { ...g, globals };
     if (hasAllowEscapes(args)) {
@@ -877,12 +887,12 @@ export function decide(tokens: readonly string[]): Decision {
   }
 
   const third = args[0];
-  const writes = WRITES[top] ?? [];
+  const writes = own(WRITES, top) ?? [];
   if (writes.includes(sub) || (third !== undefined && writes.includes(`${sub} ${third}`))) {
     return { kind: 'refuse', error: writeRefused(`${top} ${sub}`, 'it is a write ghx does not validate', WRITE_HINT) };
   }
   if (GH_LEAVES.has(top)) return { kind: 'unknown', words: [top], ghKnown: true };
-  return { kind: 'unknown', words: [top, sub], ghKnown: OTHER_READS[top]?.includes(sub) === true };
+  return { kind: 'unknown', words: [top, sub], ghKnown: own(OTHER_READS, top)?.includes(sub) === true };
 }
 
 /**
