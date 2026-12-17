@@ -7,7 +7,7 @@ The steering kit is opt-in. It has two parts that work separately or together:
    - In a repo that has `.github/ghx.json`, it denies a raw gh write that ghx wraps, in every mode, including forms with `-R`/`--repo` that deny rules can't match. It also denies any gh call with `--allow-escape-sequences`, in every mode.
    - In such a repo, it suggests the ghx replacement when an agent reaches for a raw gh read or polls CI in a loop.
 
-   Elsewhere it says nothing about gh. Read suggestions are denied by default, so the agent gets the replacement and runs it without stopping for you. The hook fails open.
+   Elsewhere it says nothing about gh. Read suggestions are denied by default, so the agent gets the replacement and runs it without stopping for you. The hook fails open, except that an internal error denies a command that mentions gh.
 2. **`permissions.deny` rules for raw gh writes.** These are a hard block with no code: Claude Code refuses the call before it runs. Writes have to go through ghx, which checks repo policy, validates input and pins the head SHA.
 
 **Enforcement is per repo.** A repo opts in by having `.github/ghx.json` (`ghx init` writes it). The hook checks for it on every call; deny rules can't. A `permissions.deny` rule has no condition: in `~/.claude/settings.json` it would block `gh pr merge` in every repo, configured or not. So `ghx install` at user scope (the default) installs only the hook and the CLAUDE.md block, and enforcement follows the repo. `--scope project` installs into one repo, where the deny rules are safe to add, and adds them too.
@@ -65,7 +65,7 @@ This is what `ghx install --scope project` merges in, for reference or to instal
 
 - **The deny rules** are the gh writes that ghx wraps, so each one has a validated replacement: `ghx pr merge` (or `ghx pr land`, which waits until mergeable first), `ghx pr create`, `ghx pr edit`, `ghx pr ready <pr>` (`--undo` for draft; any PR, no ghx block needed), `ghx pr review`, `ghx pr comment` (which also covers `close`, with `--close`) and `ghx ci rerun`. They are prefix rules, so they match the command as typed.
   - `gh pr reopen` is also wrapped (by `ghx ci retrigger`), but it is left out because reopening a PR is sometimes legitimate. Add `"Bash(gh pr reopen:*)"` if you want ghx to own it too.
-- **Why a repo wants both.** `permissions.deny` rules match the command as typed, from the start. gh also takes `-R`/`--repo` before the command words, so `Bash(gh pr merge:*)` does not match `gh -R o/r pr merge 12` or `gh --repo=o/r pr create`. You also can't write a prefix rule for every repo. The hook parses the command, finds the gh command wherever the repo flag sits, and denies these writes. The deny rules still block the plain forms when the hook isn't running: when it isn't installed, when `ghx` isn't on the hook's `PATH`, or when it fails open on an internal error.
+- **Why a repo wants both.** `permissions.deny` rules match the command as typed, from the start. gh also takes `-R`/`--repo` before the command words, so `Bash(gh pr merge:*)` does not match `gh -R o/r pr merge 12` or `gh --repo=o/r pr create`. You also can't write a prefix rule for every repo. The hook parses the command, finds the gh command wherever the repo flag sits, and denies these writes. The deny rules still block the plain forms when the hook isn't running: when it isn't installed, when `ghx` isn't on the hook's `PATH`, or when the hook process itself crashes.
 - **Either part works alone**, but neither covers everything alone. Where both match, both deny.
 - **To ask about read suggestions instead of denying them**, set the mode in the same file: `"env": { "GHX_HOOK_MODE": "ask" }`. Use `"off"` to silence suggestions and the wait placement rewrite. Wrapped writes and `--allow-escape-sequences` are denied in every mode.
 - By hand, `ghx` has to be on the `PATH` that Claude Code runs hooks with. Otherwise use the absolute path to the `ghx` binary (or to `bin/ghx.js` for npm), as `ghx install` does.
@@ -90,7 +90,7 @@ It registers with matcher `Bash|Monitor`.
 - **Substitutions.** An unquoted `$(…)` or backquote stays part of the word that holds it, and the hook checks the commands inside it too.
 - **Computed command names.** When the shell computes a command's name (`$GH`, `"$GH"`, `g$(:)h`, ``g`:`h``, `$'gh'`, a glob such as `/usr/bin/g?`), the hook judges the call as if it were gh. If it would then be a raw gh write that ghx wraps, the hook denies it in every mode. So `"$EDITOR" file` and `$PYTHON script.py` still run, and so does a path that ends in `/ghx`.
 - **Computed gh commands.** When the shell computes a gh call's command group, or its verb under `pr` or `run` (`gh pr "$V" 1`, `gh pr $(echo merge) 1`), the hook can't tell which command runs. It denies the call in every mode. `gh api` endpoints and other arguments (`gh pr view "$PR"`) are not affected.
-- **Scanner errors.** If the scanner can't read a command at all (an internal error, such as deep nesting), the hook denies the call instead of failing open.
+- **Deep nesting.** The hook reads `"$(` inside `"$(` up to 64 levels, and a script inside a script (`bash -c`, a `$(…)` in double quotes, `eval`) up to 3 levels down. Past either limit, if the unread part mentions `gh` (quotes and backslashes removed), the hook denies the call in every mode. Otherwise the limit changes nothing.
 
 In a configured repo it handles these cases:
 
@@ -120,7 +120,7 @@ The replacements come from two sources, so they stay in step with the commands:
 
 The wait placement rewrite never carries a decision in any mode.
 
-**It fails open.** Any internal error, unparseable stdin, an unknown tool, a missing `tool_input`, or a `cwd` it can't resolve to a configured repo exits 0 with no output (for gh calls), so a broken ghx never blocks the agent. It makes no gh or network calls, and loads only its own module, which keeps it well under the 100 ms budget.
+**It fails open, except for gh.** Unparseable stdin, an unknown tool, a missing `tool_input`, or a `cwd` it can't resolve to a configured repo exits 0 with no output (for gh calls), so a broken ghx never blocks the agent. An internal error (a bug in the hook) is different. If the Bash or Monitor command mentions `gh` anywhere (quotes and backslashes removed, so `ghx`, `/usr/bin/gh` and `GH_TOKEN` count), the hook denies it in every mode, with a reason saying it hit an internal error and couldn't check the command. That is because the command might be a raw gh write that ghx wraps. Any other command still gets no output, so a hook bug can't block every command. It makes no gh or network calls, and loads only its own module, which keeps it well under the 100 ms budget.
 
 **Version note.** `updatedInput` without a permission decision was verified on Claude Code 2.1.280. Re-check it after a Claude Code upgrade with `node scripts/spike-hook.ts`, which works in a temp directory and never touches your settings.
 
