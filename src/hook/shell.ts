@@ -677,7 +677,9 @@ function runnerCommand(words: Token[], i: number, b: string): { next: number } |
     flags();
   }
   if (call !== undefined) return { script: call };
-  if (shell) return { script: words.slice(k).map((t) => t.text).join(' ') };
+  // In shell mode the words are joined into one command line, as the runner does.
+  const line = words.slice(k).map((t) => t.text);
+  if (shell) return { script: line.join(' ') };
   return { next: k };
 }
 
