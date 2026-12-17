@@ -778,6 +778,104 @@ test('end to end under GHX_HOOK_MODE=off: an internal error denies gh and allows
   for (const c of BACKSTOP_ALLOWED) assert.equal(await run(c), null, c);
 });
 
+// --- gh run by another command: wrappers, gh among other words, words fed from input ---
+
+// On main the scanner stripped a fixed list of wrappers, and nice/sudo without their value flags: each of
+// these ran the merge in every mode.
+const WRAPPED_RUNS = [
+  'nice -n 5 gh pr merge 1',
+  'nice --adjustment 5 gh pr merge 1',
+  'stdbuf -oL gh pr merge 1',
+  'stdbuf -o L -e L gh pr merge 1',
+  'parallel gh pr merge ::: 1',
+  'parallel -j 2 gh pr merge ::: 1 2',
+  "parallel 'gh pr merge {}' ::: 1",
+  "parallel ::: 'gh pr merge 1'",
+  "env -S 'gh pr merge 1'",
+  "env -S 'gh pr' merge 1",
+  "env --split-string='gh pr merge 1'",
+  "env -iS'gh pr merge 1'",
+  'find . -exec gh pr merge 1 \\;',
+  'find . -name x -execdir gh pr merge 1 {} +',
+  'sudo -u bob gh pr merge 1',
+  // Wrappers the scanner doesn't know, and gh among any command's words.
+  'ionice -c3 gh pr merge 1',
+  'chrt -i 0 /usr/bin/gh api -X PUT repos/o/r/pulls/1/merge',
+  'echo gh pr merge 1',
+  // A word that holds a command line, split on blanks and operators.
+  "ssh host 'gh pr merge 1'",
+  "su -c 'cd x && gh pr merge 1'",
+  "su -c 'cd x;gh pr merge 1'",
+];
+
+test('gh run by another command is judged as the gh call it runs, in every mode', async () => {
+  for (const c of WRAPPED_RUNS) {
+    for (const mode of MODES) assert.equal(rule(c, mode).rule, 'wrapped-write', `${mode}: ${c}`);
+    const { out } = await hook(JSON.stringify(bash(c)), { GHX_HOOK_MODE: 'off' });
+    assert.equal(out?.hookSpecificOutput.permissionDecision, 'deny', c);
+  }
+  assert.match(reason(rule("ssh host 'gh pr merge 1'", 'deny').out), /inside another command's words.*ghx pr merge 1/);
+});
+
+// xargs (and parallel, find -exec) put their input into the gh call, so `echo merge 1 | xargs gh pr` merged.
+const FED_WRITES = [
+  'echo merge 1 | xargs gh pr',
+  'echo pr merge 1 | xargs gh',
+  'echo repos/o/r/pulls/1/merge | xargs gh api',
+  'echo -X PUT | xargs gh api repos/o/r/pulls/1/merge',
+  'xargs -n 2 -P 4 gh pr',
+  'xargs -I{} gh pr {} 1',
+  'xargs -I X gh X merge 1',
+  'find . -exec gh pr {} 1 \\;',
+  'echo merge | parallel gh pr',
+  'parallel gh pr {} 1 ::: merge',
+];
+
+test('a gh call whose command words xargs, parallel or find fill in is denied in every mode', async () => {
+  for (const c of FED_WRITES) {
+    for (const mode of MODES) assert.equal(rule(c, mode).rule, 'wrapped-write', `${mode}: ${c}`);
+    const { out } = await hook(JSON.stringify(bash(c)), { GHX_HOOK_MODE: 'off' });
+    assert.equal(out?.hookSpecificOutput.permissionDecision, 'deny', c);
+  }
+  assert.match(
+    reason(rule('echo merge 1 | xargs gh pr', 'deny').out),
+    /^`xargs gh pr`: xargs supplies gh's command words/,
+  );
+});
+
+test('ordinary wrapped commands, and gh quoted as text, are left alone', () => {
+  for (const c of [
+    'xargs -I{} gh pr diff {}',
+    "find . -name '*.ts' -exec grep -l x {} +",
+    'find . -exec echo {} \\;',
+    'nice make',
+    'nice -n 5 make',
+    'stdbuf -oL make test',
+    "env -S 'make -j4'",
+    'parallel echo ::: a b',
+    "ssh host 'ls -la'",
+    'git commit -m "fix: gh pr merge 1 is denied now"',
+    "grep 'gh pr merge' docs/agents/hooks.md",
+    "rg -n 'gh pr merge 1' docs",
+    'xargs gh --help',
+    'xargs gh pr -h',
+    'ls | xargs gh issue',
+    'echo x | xargs gh api repos/o/r/issues',
+    'echo hi gh pr view 1',
+  ]) {
+    for (const mode of MODES) assert.equal(rule(c, mode).rule, null, `${mode}: ${c}`);
+  }
+});
+
+test('gh among other words is bounded: past 256 calls or 128 words each, it fails closed', () => {
+  assert.equal(rule(`echo ${'gh label list '.repeat(300)}`, 'off').rule, 'wrapped-write');
+  assert.equal(rule(`echo gh label list ${'x '.repeat(200)}`, 'off').rule, 'wrapped-write');
+  assert.equal(rule(`echo ${'gh label list; '.repeat(100)}`, 'off').rule, null);
+  const t = Date.now();
+  rule(`echo ${'gh '.repeat(200_000)}`, 'off');
+  assert.ok(Date.now() - t < 2000, `${Date.now() - t} ms`);
+});
+
 // --- gh api writes to wrapped endpoints, in every spelling (predates #21) ---
 
 // The hook matched the replaces pattern `gh api -X PUT repos/{owner}/{repo}/pulls/{n}/merge` literally, so

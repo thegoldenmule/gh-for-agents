@@ -335,6 +335,84 @@ function computedVerbReason(inv: Invocation): string {
   return `\`${clip(inv.argv)}\`: the shell computes which gh command runs ($…, $(…) or a backquote), so the hook can't tell whether it is a raw gh write that ghx wraps; it is denied in every mode. Spell the gh command words out.`;
 }
 
+/**
+ * A gh call whose command words a wrapper fills in from its input (`echo merge 1 | xargs gh pr`,
+ * `xargs -I{} gh pr {} 1`, `find … -exec gh {} …`): which command runs is unknown. `--help`/`-h` is not.
+ */
+function fedCommand(inv: Invocation): boolean {
+  const fed = inv.fed;
+  if (fed === undefined) return false;
+  const args = inv.argv.slice(1);
+  if (args.includes('--help') || args.includes('-h')) return false;
+  const hole = (w: string): boolean => fed.holes.some((h) => w.includes(h));
+  const [group, verb] = positionals(args);
+  if (group === undefined) return fed.append;
+  if (hole(group)) return true;
+  if (group === 'api') {
+    // `xargs gh api`: no endpoint yet. With one, the appended words can add -X PUT or fields: any method.
+    if (verb === undefined) return fed.append;
+    return fed.append && wrappedApiPatterns().some((p) => callsApiPattern(p, args, true));
+  }
+  if (!WRAPPED_GROUPS.has(group)) return false;
+  return verb === undefined ? fed.append : hole(verb);
+}
+
+function fedReason(inv: Invocation): string {
+  return `\`${clip([...inv.wrappers, ...inv.argv])}\`: ${inv.wrappers.at(-1) ?? 'a wrapper'} supplies gh's command words from its input, so the hook can't tell whether it runs a raw gh write that ghx wraps; it is denied in every mode. Spell the gh command out and pass only its arguments (\`xargs -I{} gh pr view {}\`).`;
+}
+
+/** Programs whose arguments are text, not commands: a gh call quoted inside one is not run. */
+const TEXT_PROGRAMS = new Set(['gh', 'ghx', 'git', 'grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack', 'sed', 'awk']);
+for (const p of ['gawk', 'jq']) TEXT_PROGRAMS.add(p);
+/** Where a gh call among other words ends. */
+const SEPARATOR = /^(;|\+|&&?|\|\|?|::::?\+?)$/;
+/** At most this many gh calls in other commands, of at most this many words each, are checked per command line; past either, fail closed. */
+const MAX_EMBEDDED = 256;
+const MAX_EMBEDDED_WORDS = 128;
+
+/**
+ * gh calls among another program's words, wherever they sit (`nice -n 5 gh …` or `ionice -c3 gh …` where
+ * the scanner strips no wrapper, `echo gh pr merge 1`), and inside one of its words that holds a command line
+ * (`ssh host 'gh pr merge 1'`, `su -c 'cd x && gh pr merge 1'`), split on blanks and shell operators. The
+ * words of gh, ghx, git and text tools (grep 'gh pr merge', git commit -m "…") are not split. Undefined when
+ * there are more than MAX_EMBEDDED, or one runs past MAX_EMBEDDED_WORDS.
+ */
+function embeddedGh(invocations: readonly Invocation[]): Invocation[] | undefined {
+  const out: Invocation[] = [];
+  let over = false;
+  for (const inv of invocations) {
+    if (inv.argv.length < 2 || isGh(inv) || isGhx(inv)) continue;
+    const program = base0(inv.argv);
+    const take = (words: readonly string[]): void => {
+      let end = 0;
+      for (let k = 0; k < words.length && !over; k++) {
+        if (base0([words[k] as string]) !== 'gh') continue;
+        if (end <= k) {
+          end = k + 1;
+          while (end < words.length && end - k <= MAX_EMBEDDED_WORDS && !SEPARATOR.test(words[end] as string)) end++;
+        }
+        if (end - k > MAX_EMBEDDED_WORDS || out.length >= MAX_EMBEDDED) over = true;
+        else out.push({ argv: ['gh', ...words.slice(k + 1, end)], wrappers: [...inv.wrappers, program] });
+      }
+    };
+    const args = inv.argv.slice(1);
+    take(args);
+    if (!TEXT_PROGRAMS.has(program))
+      for (const w of args) {
+        if (!over && /\s/.test(w) && w.includes('gh')) take(w.replace(/[;&|()`]+/g, ' ; ').split(/\s+/));
+      }
+    if (over) return undefined;
+  }
+  return out;
+}
+
+function embeddedReason(inv: Invocation): string {
+  return `\`${clip(inv.argv)}\` runs inside another command's words (\`${inv.wrappers.at(-1)} … gh …\`). ${replacementReason(inv) ?? ''}${WRITE_DENIED}`;
+}
+
+const TOO_MANY =
+  'This command holds more gh calls inside other commands, or longer ones, than the hook checks, so it cannot tell whether it runs a raw gh write that ghx wraps; it is denied in every mode. Split it into simpler commands.';
+
 const WRITE_DENIED =
   ' Raw gh writes that ghx wraps are always denied: the ghx command checks policy, validates input and pins the head SHA (or the run, for run:<id>).';
 
@@ -473,6 +551,14 @@ export function decideHookRule(event: unknown, mode: HookMode, enforce = true, o
   // A gh call whose group or pr/run verb the shell computes (`gh pr $V 1`): which command runs is unknown.
   const verb = gh.find(computedVerb);
   if (verb) return { out: nudge('deny', computedVerbReason(verb)), rule: 'wrapped-write' };
+  // A gh call whose group or verb xargs, parallel or find -exec fills in: which command runs is unknown.
+  const fed = gh.find(fedCommand);
+  if (fed) return { out: nudge('deny', fedReason(fed)), rule: 'wrapped-write' };
+  // gh among another command's words (nice -n 5 gh …, ssh host 'gh …'): judged as the gh call it may run.
+  const embedded = embeddedGh(scan.invocations);
+  if (embedded === undefined) return { out: nudge('deny', TOO_MANY), rule: 'wrapped-write' };
+  const inner = embedded.find((e) => !isForeign(e, sameRepo) && isWrappedWrite(normalized(e)));
+  if (inner) return { out: nudge('deny', embeddedReason(normalized(inner))), rule: 'wrapped-write' };
   // Raw terminal escape sequences, in every mode too. After wrapped writes, so a wrapped write that also
   // carries the flag still reports wrapped-write; its own rule, since it is not a write (GHX_HOOK_LOG). Any
   // repo's gh call, foreign ones included: the risk is to this transcript, and hostile content is likelier
