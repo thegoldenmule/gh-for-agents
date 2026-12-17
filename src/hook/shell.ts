@@ -4,13 +4,22 @@
 // strips env assignments and common wrappers (timeout, watch, env, nohup, perl alarm, xargs), and
 // rescans `bash -c '…'` and `eval '…'` scripts and `"$(…)"` inside double quotes. Heredoc bodies are data
 // (`cat > x.sh <<'EOF'`) unless a shell reads them as its script (`bash <<'EOF'`). Anything it can't
-// follow (`cat <<'EOF' | bash`) is simply not matched.
+// follow (`cat <<'EOF' | bash`) is simply not matched. Each command word goes through bash's brace
+// expansion (src/hook/braces.ts), so `gh {pr,merge,1}` is the gh pr merge 1 that bash runs.
+import { type BraceBudget, braceExpand } from './braces.ts';
 
 export interface Invocation {
   /** The command words with quotes removed: ['gh', 'pr', 'checks', '3266']. */
   argv: string[];
   /** Wrappers stripped in front of it: ['timeout'], ['watch']. */
   wrappers: string[];
+  /** The words as typed, when brace expansion changed them: ['gh', '{pr,merge,1}', '--squash']. */
+  typed?: string[];
+  /**
+   * A brace expansion in it was too large or too odd to follow, and it is a gh call, a shell or eval, or the
+   * expansion is in the words that pick its command: argv may not be what bash runs. The hook fails closed.
+   */
+  uncertain?: true;
 }
 
 export interface ShellScan {
@@ -35,6 +44,8 @@ interface Token {
   lead: string;
   /** Scripts of the `$(…)` and backquote substitutions inside its double quotes, which the shell runs. */
   subs: string[];
+  /** Its source text, quotes included, which brace expansion reads. */
+  raw: string;
 }
 
 /** A simple command: its words, and the bodies of the heredocs that feed it. */
@@ -166,13 +177,16 @@ function segments(src: string, start = 0, nested = false): Lexed {
   let pipe = false;
   let depth = 0;
   let pending: Heredoc[] = [];
+  let tokStart = start;
+  let tokEnd = start;
   const quote = (): void => {
     if (!quoted) lead = cur;
     quoted = true;
     inToken = true;
   };
   const endToken = (): void => {
-    if (inToken) seg.tokens.push({ text: cur, quoted, lead: quoted ? lead : cur, subs });
+    if (inToken)
+      seg.tokens.push({ text: cur, quoted, lead: quoted ? lead : cur, subs, raw: src.slice(tokStart, tokEnd) });
     cur = '';
     lead = '';
     subs = [];
@@ -185,6 +199,9 @@ function segments(src: string, start = 0, nested = false): Lexed {
     seg = { tokens: [], heredocs: [] };
   };
   for (let i = start; i < src.length; i++) {
+    // The token's source runs from the char that started it to the one that ends it.
+    if (inToken) tokEnd = i;
+    else tokStart = i;
     const c = src[i] as string;
     const next = src[i + 1];
     if (c === '\\') {
@@ -297,11 +314,56 @@ function segments(src: string, start = 0, nested = false): Lexed {
     cur += c;
     inToken = true;
   }
+  tokEnd = src.length;
   endSeg();
   return { segs, pipe, end: src.length };
 }
 
 const base = (word: string): string => word.slice(word.lastIndexOf('/') + 1);
+
+/** Brace expansion limits: words from one word, words from one scan (scripts included), and steps per scan. */
+const BRACE_WORDS = 1024;
+const BRACE_SCAN_WORDS = 16_384;
+const BRACE_WORK = 4_000_000;
+
+/** What is left of the current scan's brace allowance; each top-level scanShell renews it. */
+let braceWords = BRACE_SCAN_WORDS;
+let braceBudget: BraceBudget = { work: BRACE_WORK };
+
+/** Lex one word of brace expansion output back into a token, quotes removed: none when empty, undefined when not one word. */
+function relex(word: string): Token[] | undefined {
+  // `<<` would lex as a heredoc, which bash only reads in the command as typed.
+  if (word.includes('<<')) return undefined;
+  // `#` starts a comment only where a word starts in the command as typed.
+  const lexed = segments(word.startsWith('#') ? `\\${word}` : word);
+  if (lexed.pipe || lexed.segs.length > 1 || lexed.segs.some((s) => s.heredocs.length > 0)) return undefined;
+  const tokens = lexed.segs[0]?.tokens ?? [];
+  return tokens.length > 1 ? undefined : tokens;
+}
+
+/**
+ * A word after bash's brace expansion (src/hook/braces.ts): the word itself when nothing expands, else one
+ * token per word bash makes of it (an empty one makes none). `sure` is false when the expansion was cut
+ * short or not modeled; the tokens are then the first words, or the word as typed.
+ */
+function braced(t: Token): { tokens: Token[]; sure: boolean } {
+  if (!t.raw.includes('{')) return { tokens: [t], sure: true };
+  // bash removes line continuations first; only trailing ones are modeled.
+  const raw = t.raw.replace(/(?:\\\n)+$/, '');
+  if (raw.includes('\\\n')) return { tokens: [t], sure: false };
+  const cap = Math.max(1, Math.min(BRACE_WORDS, braceWords));
+  const r = braceExpand(raw, cap, braceBudget, (text, from) => segments(text, from, true).end);
+  braceWords -= r.words.length;
+  if (r.complete && r.words.length === 1 && r.words[0] === raw) return { tokens: [t], sure: true };
+  let sure = r.complete;
+  const tokens: Token[] = [];
+  for (const w of r.words) {
+    const lexed = relex(w);
+    if (lexed === undefined) sure = false;
+    else tokens.push(...lexed);
+  }
+  return { tokens: tokens.length === 0 && !sure ? [t] : tokens, sure };
+}
 
 /** Skip a wrapper's own flags (and the values of the ones listed), returning the index of the command. */
 function skipFlags(words: Token[], i: number, valueFlags: ReadonlySet<string>): number {
@@ -341,6 +403,12 @@ export function scanShell(command: string, depth = 0): ShellScan {
     perlAlarm: false,
   };
   if (depth > MAX_DEPTH) return out;
+  if (depth === 0) {
+    braceWords = BRACE_SCAN_WORDS;
+    braceBudget = { work: BRACE_WORK };
+  }
+  /** Brace-expanded words, mapped to the word as typed. */
+  const origin = new Map<Token, Token>();
   const { segs, pipe } = segments(command);
   out.pipe = pipe;
   const merge = (inner: ShellScan): void => {
@@ -354,11 +422,25 @@ export function scanShell(command: string, depth = 0): ShellScan {
   /** Scan one simple command. Returns the words it rescanned as scripts, whose substitutions that covered. */
   const scanSegment = (seg: Segment): ReadonlySet<Token> => {
     const words: Token[] = [];
+    /** Words from a brace expansion that was cut short. */
+    const unsure = new Set<Token>();
+    let command = false;
     for (let k = 0; k < seg.tokens.length; k++) {
       const t = seg.tokens[k] as Token;
       const m = t.quoted ? null : REDIRECT.exec(t.text);
       if (!m) {
-        words.push(t);
+        // bash brace-expands every word from the command name on, not the keywords and assignments before it.
+        if (!command && (ASSIGNMENT.test(t.lead) || (!t.quoted && KEYWORDS.has(t.text)))) {
+          words.push(t);
+          continue;
+        }
+        command = true;
+        const e = braced(t);
+        for (const w of e.tokens) {
+          if (w !== t) origin.set(w, t);
+          if (!e.sure) unsure.add(w);
+          words.push(w);
+        }
         continue;
       }
       if (m[2] === '') k++; // `> file`: the bare operator also takes the next word.
@@ -427,6 +509,18 @@ export function scanShell(command: string, depth = 0): ShellScan {
       break;
     }
     const rest = words.slice(i);
+    /** The words as typed, once each. */
+    const typed = (ts: Token[]): string[] => [...new Set(ts.map((t) => origin.get(t) ?? t))].map((t) => t.raw);
+    if (unsure.size > 0) {
+      // A brace expansion cut short where it can decide what runs (the words up to the command, a gh call, a
+      // script): fail closed. Elsewhere (echo {1..5000}) it changes nothing the hook reads.
+      const b = base(rest[0]?.text ?? '');
+      const head = words.slice(0, i + 1).some((w) => unsure.has(w));
+      if (head || b === 'gh' || b === 'eval' || SHELLS.has(b) || (wrappers.length > 0 && rest.length === 1)) {
+        out.invocations.push({ argv: rest.map((t) => t.text), wrappers, typed: typed(words), uncertain: true });
+        return new Set();
+      }
+    }
     // One quoted argument left (watch 'gh pr checks 1', xargs sh -c '…'): rescan it as a script.
     if (rest.length === 1 && (rest[0] as Token).quoted && wrappers.length > 0) {
       merge(scanShell((rest[0] as Token).text, depth + 1));
@@ -452,11 +546,11 @@ export function scanShell(command: string, depth = 0): ShellScan {
       merge(scanShell(argv.slice(1).join(' '), depth + 1));
       return new Set(rest);
     }
-    out.invocations.push({ argv, wrappers });
+    out.invocations.push(rest.some((t) => origin.has(t)) ? { argv, wrappers, typed: typed(rest) } : { argv, wrappers });
     return new Set();
   };
   for (const seg of segs) {
-    const scripted = scanSegment(seg);
+    const scripted = new Set([...scanSegment(seg)].map((t) => origin.get(t) ?? t));
     // "$(…)" inside double quotes: listed after the command whose word holds it, in source order.
     for (const t of seg.tokens) if (!scripted.has(t)) for (const sub of t.subs) merge(scanShell(sub, depth + 1));
   }
