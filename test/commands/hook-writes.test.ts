@@ -1,6 +1,7 @@
 // The hook's write rule beyond the wrapped writes (src/hook/writes.ts): in a configured repo, every raw
-// gh api write, every GraphQL request not provably a query, and the gh PR, CI and issue writes ghx does
-// not wrap follow GHX_HOOK_MODE (deny, ask, off) unless hook.allowWrites in .github/ghx.json lists them.
+// gh api write, every GraphQL request not provably a query, and every gh pr, issue, run and workflow verb
+// that does not only read (and ghx does not wrap) follow GHX_HOOK_MODE (deny, ask, off) unless
+// hook.allowWrites in .github/ghx.json lists them.
 // REST and GraphQL forms of the writes ghx wraps are wrapped writes, denied in every mode.
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -216,6 +217,77 @@ test('a GraphQL request the hook cannot prove is a query follows the mode, and n
   }
 });
 
+const MERGE = 'mergePullRequest(input: {pullRequestId: "PR_1"}) { clientMutationId }';
+
+test('a mutation ghx wraps is denied wherever a document the hook can read names it', () => {
+  const allow = ['mutation addStar', 'mutation mergePullRequest', 'POST graphql.json', 'gh pr merge'];
+  for (const c of [
+    // Fragments, inline fragments and directives hide the operation's shape, not the name.
+    q(`mutation { ...F } fragment F on Mutation { ${MERGE} }`),
+    q(`fragment F on Mutation { ${MERGE} } mutation { ...F }`),
+    q(`mutation { ... on Mutation { ${MERGE} } }`),
+    q(`mutation { ... @include(if: true) { ${MERGE} } }`),
+    q(`mutation { ... { ${MERGE} } }`),
+    // Descriptions, keywords the hook does not take, and syntax errors.
+    q(`"d" mutation { ${MERGE} }`),
+    q(`"""d""" mutation { ${MERGE} }`),
+    q(`MUTATION { ${MERGE} }`),
+    q(`Mutation { ${MERGE} }`),
+    q(`subscription { x } mutation { ${MERGE} }`),
+    q(`mutation { ${MERGE} } !`),
+    q(`mutation { ${MERGE} } query`),
+    q(`mutation { ${MERGE}`),
+    q('mutation { mergePullRequest(input: {body: "unterminated }) { x } }'),
+    // More than one query field, or an array one.
+    `${q('query { viewer { login } }')} -f query='mutation { ${MERGE} }'`,
+    `${q('query { viewer { login } }')} -F query='mutation { ${MERGE} }'`,
+    `gh api graphql -f 'query[]=mutation { ${MERGE} }'`,
+    `gh api graphql -f 'query[x]=mutation { ${MERGE} }'`,
+    // The endpoint's query string, raw or percent-encoded, and graphql with an extension.
+    `gh api 'graphql?query=mutation{${MERGE}}' -X POST`,
+    `gh api 'graphql?query=mutation%7BmergePullRequest(input:{}){x}%7D' -X POST`,
+    `gh api 'graphql?query=mutation+%7B+merge%50ullRequest+%7D' -X POST`,
+    `gh api 'graphql?x=%ZZ&query=mutation+%7B+merge%50ullRequest+%7D' -X POST`,
+    `gh api graphql.json -f query='mutation { ${MERGE} }'`,
+    `gh api /api/graphql.json -f query='mutation { ${MERGE} }'`,
+    `gh api 'https://api.github.com/graphql.json' -f query='mutation { ${MERGE} }'`,
+    // A document outside the argv but in the command: a heredoc, a here-string, a variable set before,
+    // a file the command writes first.
+    `gh api graphql --input - <<'EOF'\n{"query":"mutation { mergePullRequest(input:{pullRequestId:\\"PR_1\\"}){clientMutationId} }"}\nEOF`,
+    `gh api graphql --input - <<< '{"query":"mutation { mergePullRequest }"}'`,
+    `Q='mutation { ${MERGE} }'; gh api graphql -f query="$Q"`,
+    `gh api graphql -f query=$'mutation { ${MERGE} }'`,
+    `cat > m.graphql <<'EOF'\nmutation { ${MERGE} }\nEOF\ngh api graphql -F query=@m.graphql`,
+    `echo '{"query":"mutation { mergePullRequest }"}' > b.json && gh api graphql --input b.json`,
+    `EP=graphql; gh api "$EP" -f query='mutation { ${MERGE} }'`,
+    `bash -c "gh api graphql -f query='mutation { ...F } fragment F on Mutation { mergePullRequest(input: {}) { x } }'"`,
+  ]) {
+    assertWrapped(c, { allow }, /mergePullRequest|ghx pr merge/);
+  }
+  // Every wrapped name, inside a fragment.
+  for (const name of ['enablePullRequestAutoMerge', 'addComment', 'createPullRequest', 'resolveReviewThread']) {
+    assertWrapped(q(`mutation { ...F } fragment F on Mutation { ${name}(input: {}) { x } }`), { allow });
+  }
+  // In a document that lexes, string text and comments are not names.
+  assertSilent(q('query { search(query: "mergePullRequest", type: ISSUE, first: 1) { issueCount } }'));
+  assertSilent(q('query { viewer { login } } # mergePullRequest'));
+  // The rest of the command does not matter when the argv holds the whole document.
+  assertSilent(`${q('query { viewer { login } }')} && echo mergePullRequest`);
+  // A file the command does not write stays unreadable: by mode, with no entry.
+  assertStopped('gh api graphql -F query=@m.graphql', { allow }, /No hook\.allowWrites entry can allow it/);
+  assertStopped('gh api graphql --input body.json', { allow }, /No hook\.allowWrites entry can allow it/);
+});
+
+test('graphql with an extension (graphql.json) is the GraphQL endpoint, and no REST entry can allow it', () => {
+  for (const ep of ['graphql.json', 'graphql.xml', '/graphql.json', 'api/graphql.json', 'GraphQL.json']) {
+    assertSilent(`gh api ${ep} -f query='query { viewer { login } }'`);
+    assertStopped(`gh api ${ep} -f query='mutation { addStar(input: {}) { x } }'`, {}, /"mutation addStar"/);
+    assertSilent(`gh api ${ep} -f query='mutation { addStar(input: {}) { x } }'`, { allow: ['mutation addStar'] });
+  }
+  // graphqlx is another path.
+  assertStopped(`gh api graphqlx -f query='mutation { addStar(input: {}) { x } }'`, {}, /"POST graphqlx"/);
+});
+
 // --- REST writes ghx does not wrap ---
 
 const METHOD_SPELLINGS = (m: string): string[] => [
@@ -371,10 +443,37 @@ const STOPPED_GH = [
   'gh -R o/r pr update-branch 1',
   'gh pr update-branch 1 -R o/r',
   'gh issue comment 1 -b --help',
+  // Every other verb of these groups that does not only read, whatever ghx's tables say about it.
+  'gh issue create -t x -b y',
+  'gh issue new -t x -b y',
+  'gh issue delete 1 --yes',
+  'gh issue transfer 1 o/other',
+  'gh issue pin 1',
+  'gh issue unpin 1',
+  'gh issue develop 1',
+  'gh issue develop --list 1',
+  'gh pr reopen 1',
+  // Verbs gh does not have, or a later gh adds: fail closed.
+  'gh pr frobnicate 1',
+  'gh pr show 1',
+  'gh issue archive 1',
+  'gh run approve 5',
+  'gh workflow dispatch ci.yml',
 ];
 
 test('gh PR, CI and issue writes ghx does not wrap follow GHX_HOOK_MODE; hook.allowWrites lists them by name', () => {
   for (const c of STOPPED_GH) assertStopped(c, {}, /"gh (pr|run|workflow|issue) [a-z-]+"/);
+  // Each is allowed by its own entry, and only by it.
+  for (const c of STOPPED_GH) {
+    const [, group, verb] = /^gh (?:-R o\/r )?(\w+) (\S+)/.exec(c.split(' && ').at(-1) ?? '') ?? [];
+    const name = `${group} ${verb === 'new' ? 'create' : verb}`;
+    assertSilent(c, { allow: [`gh ${name}`] });
+  }
+  assertStopped('gh issue create -t x', { allow: ['gh issue delete', 'gh pr create'] });
+  // The replacement hint stays: pr reopen is ghx ci retrigger's when it is to fire CI.
+  assertStopped('gh pr reopen 1', {}, /ghx ci retrigger/);
+  // A verb no gh could take has no entry.
+  assertStopped("gh pr 'merge!' 1", { allow: ['gh pr merge'] }, /No hook\.allowWrites entry can allow it/);
   assertSilent('gh run cancel 5', { allow: ['gh run cancel'] });
   assertSilent('gh -R o/r pr update-branch 1', { allow: [{ write: 'gh pr update-branch', reason: 'r' }] });
   assertStopped('gh run delete 5', { allow: ['gh run cancel'] });
@@ -383,6 +482,10 @@ test('gh PR, CI and issue writes ghx does not wrap follow GHX_HOOK_MODE; hook.al
 });
 
 test('the gh writes ghx wraps stay wrapped writes; reads and pr checkout are untouched', () => {
+  // Reads the replaces rule answers (pr view → ghx pr view, …) never reach the write rule.
+  for (const c of ['gh pr view 1', 'gh pr checks 1', 'gh run view 5 --log', 'gh run watch 5']) {
+    for (const mode of MODES) assert.notEqual(rule(c, mode).rule, 'unwrapped-write', `${mode}: ${c}`);
+  }
   for (const c of [
     'gh pr edit 1 --title x',
     'gh pr close 1',
@@ -396,7 +499,17 @@ test('the gh writes ghx wraps stay wrapped writes; reads and pr checkout are unt
     'gh pr list',
     'gh pr diff 1',
     'gh pr checkout 1',
+    'gh co 1',
+    'gh pr co 1',
+    'gh pr status',
+    'gh pr ls',
+    'gh issue status',
+    'gh issue ls',
     'gh run list',
+    'gh run download 5',
+    'gh pr',
+    'gh issue --help',
+    'gh run',
     'gh run view 5',
     'gh run download 5 -D out',
     'gh workflow list',
@@ -586,6 +699,25 @@ test('fuzz: the write rule never throws, and runHook always answers null or JSON
     '\n',
     '\0',
     '\uFEFF',
+    'graphql.json',
+    'graphql?query=',
+    'query[]=',
+    '%ZZ',
+    '%7B',
+    'mergePullRequest',
+    'fragment',
+    'on',
+    'Mutation',
+    '<<',
+    '<<<',
+    'EOF',
+    '$Q',
+    'workflow',
+    'reopen',
+    'develop',
+    'frobnicate',
+    'constructor',
+    '__proto__',
   ];
   let seed = 11;
   const rand = (n: number): number => {

@@ -11,7 +11,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { readApiPath } from '../gh/guard.ts';
-import { WRAPPED_WRITES } from '../passthrough/policy.ts';
+import { ghVerbReads, WRAPPED_WRITES } from '../passthrough/policy.ts';
 import { repoRoot } from './repo.ts';
 
 export type AllowEntry =
@@ -23,27 +23,11 @@ export type AllowEntry =
 export const WRITE_METHODS: readonly string[] = ['POST', 'PUT', 'PATCH', 'DELETE'];
 
 /**
- * gh commands the hook stops in a configured repo (besides the wrapped ones, which it always denies):
- * writes to a PR, its CI, or an issue number (a PR is an issue). `gh pr checkout` only changes the local
- * checkout, so it is not here.
+ * The gh command groups whose writes the hook stops in a configured repo (besides the wrapped ones, which
+ * it always denies): every verb that does not only read (ghVerbReads), unknown ones included. A PR is an
+ * issue, so `gh issue comment 12` reaches PR 12.
  */
-export const STOPPED_GH_WRITES: ReadonlySet<string> = new Set([
-  'pr lock',
-  'pr unlock',
-  'pr revert',
-  'pr update-branch',
-  'run cancel',
-  'run delete',
-  'workflow run',
-  'workflow enable',
-  'workflow disable',
-  'issue comment',
-  'issue close',
-  'issue reopen',
-  'issue edit',
-  'issue lock',
-  'issue unlock',
-]);
+export const STOPPED_GH_GROUPS: ReadonlySet<string> = new Set(['pr', 'issue', 'run', 'workflow']);
 
 const PLACEHOLDER = /^(\{[^{}/]+\}|<[^<>/]+>|\*)$/;
 /** What a placeholder segment matches: one plain segment, or one gh fills in ({owner}, {repo}, {branch}). */
@@ -52,10 +36,10 @@ export const PLAIN_SEGMENT = /^(?:[\w.-]+|\{(?:owner|repo|branch)\})$/;
 const LITERAL_SEGMENT = /^[\w.-]+$/;
 const GRAPHQL_NAME = /^[_A-Za-z][_0-9A-Za-z]*$/;
 
-/** Is a normalized API path the GraphQL endpoint (`graphql`, or GHES's `api/graphql`)? */
+/** Is a normalized API path the GraphQL endpoint (`graphql`, GHES's `api/graphql`, `graphql.json`, …)? */
 export function isGraphqlPath(path: string): boolean {
-  const p = path.toLowerCase();
-  return p === 'graphql' || p === 'api/graphql';
+  // `graphql.json` and the like route to GraphQL too (a format suffix), so anything after a non-name character counts.
+  return /^(?:api\/)?graphql(?:[^A-Za-z0-9_/][^/]*)?$/i.test(path);
 }
 
 /** One allowWrites entry, parsed; a string says why it is invalid. Never throws. */
@@ -72,10 +56,12 @@ export function parseAllowEntry(text: string): AllowEntry | string {
   }
   if (head === 'gh') {
     const command = rest.join(' ');
-    if (WRAPPED_WRITES.has(command)) return `gh ${command} is a write ghx wraps, which the hook always denies`;
-    if (rest.length !== 2 || !STOPPED_GH_WRITES.has(command)) {
-      return `expected "gh <group> <verb>" for one of: ${[...STOPPED_GH_WRITES].join(', ')}`;
+    const [group, verb] = rest as [string, string];
+    if (rest.length !== 2 || !STOPPED_GH_GROUPS.has(group) || !/^[a-z][a-z-]*$/.test(verb)) {
+      return `expected "gh <group> <verb>" with group one of ${[...STOPPED_GH_GROUPS].join(', ')}, e.g. "gh pr update-branch"`;
     }
+    if (WRAPPED_WRITES.has(command)) return `gh ${command} is a write ghx wraps, which the hook always denies`;
+    if (ghVerbReads(group, verb)) return `gh ${command} only reads; the hook never stops it`;
     return { kind: 'gh', command };
   }
   const method = head?.toUpperCase() ?? '';
@@ -89,6 +75,9 @@ export function parseAllowEntry(text: string): AllowEntry | string {
   const read = readApiPath(path);
   if (read.path === undefined || !read.plain || read.path === '') return 'the path must not have `.` or `..` segments';
   if (isGraphqlPath(read.path)) return 'allow GraphQL by mutation name ("mutation <name>"), not by path';
+  if (/^repositories(\/|$)/i.test(read.path)) {
+    return 'write repositories/<id>/… as repos/{owner}/{repo}/…: the hook reads a by-id path as repos/<id>/<id>/…, so this entry could never match';
+  }
   const segments = read.path.split('/').map((s) => (PLACEHOLDER.test(s) ? null : s.toLowerCase()));
   if (read.path.split('/').some((s, i) => segments[i] !== null && !LITERAL_SEGMENT.test(s))) {
     return 'a literal path segment holds only letters, digits, `_`, `.` and `-`; use {name} or * for any one segment';
@@ -102,7 +91,7 @@ export interface Allowlist {
   rest(method: string, path: string): boolean;
   /** A GraphQL mutation, by root field name. */
   mutation(name: string): boolean;
-  /** A gh command in STOPPED_GH_WRITES, as 'group verb'. */
+  /** A gh command of the STOPPED_GH_GROUPS, as 'group verb'. */
   gh(command: string): boolean;
 }
 

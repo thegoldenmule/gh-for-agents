@@ -349,6 +349,24 @@ export function normalizeGhArgv(args: readonly string[]): string[] {
   return [top, ...words, '-R', taken.repo, ...tail];
 }
 
+/**
+ * Does a gh `<group> <verb>` (aliases expanded) only read? Passthrough's allowlisted reads, the other
+ * reads it knows (OTHER_READS), the wrapped reads (pr view, pr checks, run view, run watch), and pr
+ * checkout, which changes only the local checkout. The hook stops every other verb of the pr, issue,
+ * run and workflow groups that ghx does not wrap, unknown ones included (src/hook/writes.ts).
+ */
+export function ghVerbReads(top: string, sub: string): boolean {
+  return (
+    ALLOWED_READS[top]?.includes(sub) === true ||
+    OTHER_READS[top]?.includes(sub) === true ||
+    WRAPPED_READS.has(`${top} ${sub}`) ||
+    `${top} ${sub}` === 'pr checkout'
+  );
+}
+
+/** Wrapped commands that only read: the hook suggests their replacement by mode, never as a write. */
+const WRAPPED_READS: ReadonlySet<string> = new Set(['pr view', 'pr checks', 'run view', 'run watch']);
+
 /** gh writes ghx wraps with a validated command: the hook denies them in every mode (hooks.md). */
 export const WRAPPED_WRITES: ReadonlySet<string> = new Set([
   'pr create',

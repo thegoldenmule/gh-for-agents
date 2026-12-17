@@ -14,7 +14,7 @@ const AllowText = z
     if (typeof e === 'string') ctx.addIssue({ code: 'custom', message: e });
   })
   .describe(
-    'A write the hook lets through: "<METHOD> <path>" (POST, PUT, PATCH or DELETE; {name} or * stands for one segment), "mutation <name>" or "gh <group> <verb>"',
+    'A write the hook lets through: "<METHOD> <path>" (POST, PUT, PATCH or DELETE; {name} or * stands for one segment; repos/{owner}/{repo}/…, not repositories/<id>/…), "mutation <name>" or "gh <group> <verb>" (group pr, issue, run or workflow)',
   );
 
 export const AllowWrite = z.union([
@@ -27,6 +27,6 @@ export const HookSection = z.strictObject({
     .array(AllowWrite)
     .optional()
     .describe(
-      'Raw GitHub writes the PreToolUse hook lets through in this repo, besides reads. Default: none, so every gh api write, GraphQL mutation and gh PR, CI or issue write ghx does not wrap follows GHX_HOOK_MODE.',
+      'Raw GitHub writes the PreToolUse hook lets through in this repo, besides reads. Default: none, so every gh api write, GraphQL mutation and gh pr, issue, run or workflow command that does not only read, and that ghx does not wrap, follows GHX_HOOK_MODE.',
     ),
 });

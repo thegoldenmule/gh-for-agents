@@ -1,12 +1,12 @@
 // Raw GitHub writes the PreToolUse hook stops in a configured repo beyond the wrapped ones (rules.ts):
-// every `gh api` write, every GraphQL request it cannot prove is a query, and the PR, CI and issue gh
-// commands in STOPPED_GH_WRITES, unless hook.allowWrites in .github/ghx.json lists them (src/hook/allow.ts).
+// every `gh api` write, every GraphQL request it cannot prove is a query, and every gh pr, issue, run and
+// workflow verb that does not only read, unless hook.allowWrites in .github/ghx.json lists them (src/hook/allow.ts).
 // A GraphQL mutation ghx has a command for (mergePullRequest → ghx pr merge, …) is a wrapped write, like
 // its REST and gh forms. Pure and total: nothing here throws, whatever the argv holds.
-import { type ApiCallShape, apiShape, isGraphqlMutation, readApiPath } from '../gh/guard.ts';
-import { decide } from '../passthrough/policy.ts';
-import { type Allowlist, EMPTY_ALLOWLIST, isGraphqlPath, PLAIN_SEGMENT, STOPPED_GH_WRITES } from './allow.ts';
-import { graphqlOps } from './graphql.ts';
+import { type ApiCallShape, apiPath, apiShape, isGraphqlMutation, readApiPath } from '../gh/guard.ts';
+import { ghCall, ghVerbReads, WRAPPED_WRITES } from '../passthrough/policy.ts';
+import { type Allowlist, EMPTY_ALLOWLIST, isGraphqlPath, PLAIN_SEGMENT, STOPPED_GH_GROUPS } from './allow.ts';
+import { graphqlOps, lexGraphql } from './graphql.ts';
 
 /**
  * GraphQL mutations ghx has a command for, and that command: the hook denies them in every mode, as it
@@ -79,15 +79,27 @@ function restEntry(method: string, path: string): string {
   return `${method} ${out.join('/')}`;
 }
 
-/** A `gh api` write in a configured repo, or undefined for a read or an allowed write. `raw` excludes 'gh'. */
+/**
+ * A `gh api` write in a configured repo, or undefined for a read or an allowed write. `raw` excludes 'gh';
+ * `expanded` lists its words the shell still rewrites; `script` is the whole command the call came from.
+ */
 export function apiWrite(
   raw: readonly string[],
   allow: Allowlist,
   expanded: readonly string[] = [],
+  script = '',
 ): WriteFinding | undefined {
   const shape = apiShape(raw);
   // No endpoint at all (`gh api --help`, a bare `gh api`): gh sends nothing.
   if (shape.positionals.length === 0) return undefined;
+  const endpointPath = shape.endpoint === undefined ? undefined : apiPath(shape.endpoint);
+  const graphql = endpointPath !== undefined && isGraphqlPath(endpointPath);
+  if (graphql || isApiWrite(shape)) {
+    // An endpoint the hook cannot place, or one the shell still rewrites ("$EP"), may be graphql.
+    const unplaced = shape.ambiguous || endpointPath === undefined || expanded.includes(shape.endpoint ?? '');
+    const wrapped = wrappedInRequest(shape, graphql || unplaced ? hiddenDocument(raw, shape, expanded, script) : '');
+    if (wrapped !== undefined) return wrapped;
+  }
   if (shape.ambiguous || shape.endpoint === undefined) {
     return {
       what: 'a gh api call the hook cannot parse',
@@ -112,10 +124,70 @@ export function apiWrite(
   return { what, entries: [restEntry(shape.method, path)] };
 }
 
+/** The first mutation ghx wraps named in a GraphQL document: any name token, or any word if it does not lex. */
+function wrappedName(doc: string): string | undefined {
+  const tokens = lexGraphql(doc);
+  const names = tokens ? tokens.filter((t) => t.kind === 'name').map((t) => t.text) : doc.match(WORD);
+  return names?.find((n) => WRAPPED_MUTATIONS.has(n));
+}
+
+const WORD = /[_A-Za-z][_0-9A-Za-z]*/g;
+
+/**
+ * Where else a GraphQL request's document may be spelled out: the whole command (`script`) when the
+ * argv does not hold it, because it comes from --input (a heredoc, a here-string, a file written earlier
+ * in the command), a -F query=@file, a word the shell still expands (`query="$Q"` after `Q='…'`), or
+ * there is no query field at all. Empty when the argv holds the whole document.
+ */
+function hiddenDocument(
+  raw: readonly string[],
+  shape: ApiCallShape,
+  expanded: readonly string[],
+  script: string,
+): string {
+  const queries = shape.fieldList.filter((f) => f.key === 'query' || f.key.startsWith('query['));
+  const rewritten = new Set(expanded);
+  const hidden =
+    shape.input ||
+    queries.length === 0 ||
+    queries.some((q) => q.typed && q.value.startsWith('@')) ||
+    raw.some((w) => rewritten.has(w));
+  return hidden ? script : '';
+}
+
+/**
+ * A mutation ghx wraps, named anywhere the request carries GraphQL the hook can see: every `query` or
+ * `query[…]` field, and the query string of every positional (an endpoint's `?query=`). Over-matching
+ * is fine: a fragment, inline fragment, description or syntax error around `mergePullRequest` hides
+ * the operation's shape, not the name, and the server reads such a document however it likes.
+ */
+function wrappedInRequest(shape: ApiCallShape, elsewhere: string): WriteFinding | undefined {
+  const texts = shape.fieldList.filter((f) => f.key === 'query' || f.key.startsWith('query[')).map((f) => f.value);
+  for (const p of shape.positionals) {
+    const at = p.indexOf('?');
+    if (at < 0) continue;
+    // Byte by byte, so a malformed escape elsewhere cannot hide one that spells a name.
+    const qs = p.slice(at + 1).replace(/\+/g, ' ');
+    texts.push(
+      qs.replace(/%([0-9A-Fa-f]{2})/g, (_, h: string) => String.fromCharCode(Number.parseInt(h, 16))),
+      qs,
+    );
+  }
+  const names = texts.map(wrappedName);
+  if (elsewhere !== '') names.push(elsewhere.match(WORD)?.find((w) => WRAPPED_MUTATIONS.has(w)));
+  for (const name of names) {
+    const command = name === undefined ? undefined : WRAPPED_MUTATIONS.get(name);
+    if (name !== undefined && command !== undefined) {
+      return { what: `GraphQL mutation ${name}`, wrapped: command, entries: [] };
+    }
+  }
+  return undefined;
+}
+
 /**
  * A GraphQL request: a read only when its one `query` field is inline, spelled out (no shell expansion in
  * it), and holds nothing but query operations (and fragments); else a write, allowed when every mutation
- * root field is listed. A mutation ghx wraps is found in the document as written, expansions or not.
+ * root field is listed. A mutation ghx wraps never gets here: wrappedInRequest finds it by name first.
  */
 function graphqlWrite(
   raw: readonly string[],
@@ -144,10 +216,6 @@ function graphqlWrite(
   }
   const ops = graphqlOps(q.value);
   const names = ops === undefined ? [] : [...new Set(ops.mutations.flat())];
-  for (const n of names) {
-    const command = WRAPPED_MUTATIONS.get(n);
-    if (command !== undefined) return { what: `GraphQL mutation ${n}`, wrapped: command, entries: [] };
-  }
   // The word that carries the document: the shell may still rewrite it ($VAR, `…`, "\x"), so what gh sends
   // is not what the hook reads.
   const suffix = `${q.key}=${q.value}`;
@@ -186,21 +254,38 @@ function asksHelp(args: readonly string[]): boolean {
   return false;
 }
 
-/** A gh command in STOPPED_GH_WRITES (gh pr update-branch, gh run cancel, …) not allowed; `raw` excludes 'gh'. */
+/**
+ * A gh command of the pr, issue, run or workflow groups that does not only read (ghVerbReads), unknown
+ * verbs included, and that hook.allowWrites does not list; `raw` excludes 'gh'. The verbs ghx wraps (pr
+ * merge, …) are the wrapped-write rule's, which runs first. pr reopen is here: its replacement, ghx ci
+ * retrigger, closes and reopens to fire CI, which is not every reopen.
+ */
 export function ghWrite(raw: readonly string[], allow: Allowlist): WriteFinding | undefined {
-  const d = decide(raw);
-  if (d.kind !== 'refuse' || d.error.code !== 'PASSTHROUGH_WRITE_REFUSED') return undefined;
-  const command = d.error.details?.command;
-  if (typeof command !== 'string' || !command.startsWith('gh ')) return undefined;
-  const name = command.slice(3);
-  if (!STOPPED_GH_WRITES.has(name) || asksHelp(raw) || allow.gh(name)) return undefined;
-  return { what: command, entries: [command] };
+  const call = ghCall(raw);
+  if (call === undefined || !STOPPED_GH_GROUPS.has(call.top)) return undefined;
+  const name = `${call.top} ${call.sub}`;
+  if (WRAPPED_WRITES.has(name) || ghVerbReads(call.top, call.sub)) return undefined;
+  if (asksHelp(raw) || allow.gh(name)) return undefined;
+  if (/^[a-z][a-z-]*$/.test(call.sub)) return { what: `gh ${name}`, entries: [`gh ${name}`] };
+  return { what: `gh ${call.top} with an unknown verb`, entries: [], why: 'its verb is not a word gh could take' };
 }
 
-/** A `gh api graphql` request that runs a mutation ghx wraps (`wrapped` names the command), or undefined. */
-export function wrappedMutation(raw: readonly string[]): WriteFinding | undefined {
-  // Expansions do not matter here: a wrapped mutation spelled out in the document is denied as it stands.
-  const f = raw[0] === 'api' ? apiWrite(withoutEscapes(raw), EMPTY_ALLOWLIST) : undefined;
+/** Does hook.allowWrites list this gh command (`gh pr reopen`) by name? `raw` excludes 'gh'. */
+export function ghAllowed(raw: readonly string[], allow: Allowlist): boolean {
+  const call = ghCall(raw);
+  return call !== undefined && STOPPED_GH_GROUPS.has(call.top) && allow.gh(`${call.top} ${call.sub}`);
+}
+
+/**
+ * A `gh api` request that names a mutation ghx wraps (`wrapped` names the command), or undefined; `script`
+ * is the whole command, read when the document is not in the argv (hiddenDocument).
+ */
+export function wrappedMutation(
+  raw: readonly string[],
+  expanded: readonly string[] = [],
+  script = '',
+): WriteFinding | undefined {
+  const f = raw[0] === 'api' ? apiWrite(withoutEscapes(raw), EMPTY_ALLOWLIST, expanded, script) : undefined;
   return f?.wrapped === undefined ? undefined : f;
 }
 
@@ -220,6 +305,7 @@ export function stoppedWrite(
   raw: readonly string[],
   allow: Allowlist,
   expanded: readonly string[] = [],
+  script = '',
 ): WriteFinding | undefined {
-  return raw[0] === 'api' ? apiWrite(withoutEscapes(raw), allow, expanded) : ghWrite(raw, allow);
+  return raw[0] === 'api' ? apiWrite(withoutEscapes(raw), allow, expanded, script) : ghWrite(raw, allow);
 }

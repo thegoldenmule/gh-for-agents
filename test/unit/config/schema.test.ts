@@ -169,6 +169,8 @@ test('hook.allowWrites takes the hook grammar, as strings or { write, reason }, 
     ['GET repos/o/r', /METHOD/],
     ['POST graphql', /mutation name/],
     ['gh pr merge', /ghx wraps/],
+    ['gh pr view', /only reads/],
+    ['POST repositories/{id}/issues', /could never match/],
     ['POST repos/o/r/../x', /`\.\.`/],
     [{ write: 'mutation x' }, /.+/],
   ] as const) {

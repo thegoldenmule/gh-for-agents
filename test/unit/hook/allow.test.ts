@@ -25,6 +25,10 @@ test('parseAllowEntry reads the three forms', () => {
     name: 'addLabelsToLabelable',
   });
   assert.deepEqual(parseAllowEntry('gh run cancel'), { kind: 'gh', command: 'run cancel' });
+  // Any verb of the four groups the hook stops that is not a read and not wrapped, new ones included.
+  for (const name of ['issue create', 'issue delete', 'issue develop', 'pr reopen', 'pr frobnicate', 'run approve']) {
+    assert.deepEqual(parseAllowEntry(`gh ${name}`), { kind: 'gh', command: name });
+  }
 });
 
 test('parseAllowEntry refuses what it cannot place, reads, GraphQL by path and wrapped gh writes', () => {
@@ -57,10 +61,28 @@ test('parseAllowEntry refuses what it cannot place, reads, GraphQL by path and w
     'gh pr view',
     'gh release create',
     'gh run cancel 5',
+    'gh pr status',
+    'gh issue status',
+    'gh run view',
+    'gh run watch',
+    'gh run download',
+    'gh workflow list',
+    'gh pr checks',
+    'gh pr Merge!',
+    'gh pr',
+    'gh repo delete',
+    'POST graphql.json',
+    'POST api/graphql.json',
+    'POST repositories/9/issues',
+    'POST Repositories/{id}/issues/*/labels',
+    'DELETE repositories',
   ]) {
     assert.equal(typeof parseAllowEntry(bad), 'string', bad);
   }
   assert.match(parseAllowEntry('gh pr merge') as string, /ghx wraps/);
+  assert.match(parseAllowEntry('gh pr view') as string, /only reads/);
+  assert.match(parseAllowEntry('POST repositories/9/issues') as string, /repos\/\{owner\}\/\{repo\}/);
+  assert.match(parseAllowEntry('POST graphql.json') as string, /mutation name/);
   assert.equal(typeof parseAllowEntry(42 as unknown as string), 'string');
 });
 

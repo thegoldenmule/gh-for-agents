@@ -31,7 +31,7 @@ import REPLACES from './replaces.generated.json' with { type: 'json' };
 import { ghxConfigured } from './repo.ts';
 import { type Invocation, isCiWait, isGh, isGhx, scanShell } from './shell.ts';
 import { isSubagent, runWaitAdvice, waitRewrite } from './wait.ts';
-import { isApiWrite, stoppedWrite, type WriteFinding, withoutEscapes, wrappedMutation } from './writes.ts';
+import { ghAllowed, isApiWrite, stoppedWrite, type WriteFinding, withoutEscapes, wrappedMutation } from './writes.ts';
 
 export type HookMode = 'ask' | 'deny' | 'off';
 
@@ -281,12 +281,13 @@ function replacementReason(inv: Invocation): string | undefined {
  * A gh api call is a write unless it parses cleanly as a GET or HEAD with no method override (isApiWrite):
  * `-X GET` puts fields in the query string, so `gh api -X GET repos/o/r/pulls -F per_page=100` is a read.
  */
-function isWrappedWrite(inv: Invocation): boolean {
+function isWrappedWrite(inv: Invocation, script: string): boolean {
   const raw = withoutEscapes(inv.argv.slice(1));
   if (raw[0] === 'api') {
     const write = isApiWrite(apiShape(raw));
     return (
-      (write && wrappedApiPatterns().some((p) => callsApiPattern(p, raw, true))) || wrappedMutation(raw) !== undefined
+      (write && wrappedApiPatterns().some((p) => callsApiPattern(p, raw, true))) ||
+      wrappedMutation(raw, inv.expanded, script) !== undefined
     );
   }
   const d = decide(raw);
@@ -294,8 +295,8 @@ function isWrappedWrite(inv: Invocation): boolean {
 }
 
 /** The reason for a wrapped GraphQL mutation (`gh api graphql -f query='mutation { mergePullRequest … }'`). */
-function mutationReason(inv: Invocation): string | undefined {
-  const f = wrappedMutation(inv.argv.slice(1));
+function mutationReason(inv: Invocation, script: string): string | undefined {
+  const f = wrappedMutation(inv.argv.slice(1), inv.expanded, script);
   if (f?.wrapped === undefined) return undefined;
   return `ghx replaces \`${shownCommand(inv)}\`, a ${f.what}: use \`ghx ${f.wrapped}\` (ghx ${f.wrapped} --help lists its arguments).`;
 }
@@ -312,12 +313,13 @@ function stoppedReason(inv: Invocation, f: WriteFinding): string {
     ? `\`${shownCommand(inv)}\` may write to GitHub: it is ${f.what}.`
     : `\`${shownCommand(inv)}\` writes to GitHub (${f.what}), and ghx has no command for it.`;
   const scope =
-    ' In a repo with .github/ghx.json the hook stops gh api writes, GraphQL mutations and gh PR, CI and issue writes that hook.allowWrites in .github/ghx.json does not list.';
+    ' In a repo with .github/ghx.json the hook stops gh api writes, GraphQL mutations and every gh pr, issue, run and workflow command that does not only read, unless hook.allowWrites in .github/ghx.json lists it.';
   const fix =
     f.entries.length > 0
       ? ` If it is needed, ask the user to run it, or to add ${f.entries.map((e) => `"${e}"`).join(' and ')} to hook.allowWrites.`
       : ` No hook.allowWrites entry can allow it: ${f.why ?? 'the hook cannot read it'}. If it is needed, ask the user to run it.`;
-  return `${head}${scope}${fix}`;
+  const instead = f.unread ? undefined : replacementReason(inv);
+  return `${head}${scope}${fix}${instead === undefined ? '' : ` ${instead}`}`;
 }
 
 const WRITE_DENIED =
@@ -435,12 +437,12 @@ export function decideHookRule(event: unknown, mode: HookMode, enforce = true, o
   const gh = invocations.filter(isGh);
   const compound = compoundReason(gh);
   // Wrapped writes first and in every mode, so neither the rewrite nor GHX_HOOK_MODE=off lets one through.
-  const write = gh.find(isWrappedWrite);
+  const write = gh.find((inv) => isWrappedWrite(inv, command));
   if (write)
     return {
       out: nudge(
         'deny',
-        `${compound ?? replacementReason(write) ?? mutationReason(write) ?? ''}${WRITE_DENIED}`.trim(),
+        `${compound ?? replacementReason(write) ?? mutationReason(write, command) ?? ''}${WRITE_DENIED}`.trim(),
       ),
       rule: 'wrapped-write',
     };
@@ -456,7 +458,7 @@ export function decideHookRule(event: unknown, mode: HookMode, enforce = true, o
   // like wrapped writes, so `ghx ci wait 1 && gh api -X PATCH …` is not just moved to the background.
   const allow = lazyAllowlist(opts.allow ?? (() => EMPTY_ALLOWLIST));
   for (const inv of gh) {
-    const f = stoppedWrite(inv.argv.slice(1), allow, inv.expanded);
+    const f = stoppedWrite(inv.argv.slice(1), allow, inv.expanded, command);
     if (f) return { out: nudge(mode, stoppedReason(inv, f)), rule: 'unwrapped-write' };
   }
 
@@ -478,6 +480,8 @@ export function decideHookRule(event: unknown, mode: HookMode, enforce = true, o
 
   if (compound) return { out: nudge(mode, compound), rule: 'compound-replaces' };
   for (const inv of gh) {
+    // A verb hook.allowWrites lists (gh pr reopen) is the user's call, not a nudge toward ghx's command.
+    if (ghAllowed(inv.argv.slice(1), allow)) continue;
     const reason = replacementReason(inv);
     if (reason) return { out: nudge(mode, reason), rule: 'replaces' };
   }
