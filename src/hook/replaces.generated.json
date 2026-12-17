@@ -1,5 +1,17 @@
 [
   {
+    "pattern": "gh api -X POST repos/{o}/{r}/actions/jobs/{id}/rerun",
+    "command": "ci rerun"
+  },
+  {
+    "pattern": "gh api -X POST repos/{o}/{r}/actions/runs/{id}/rerun",
+    "command": "ci rerun"
+  },
+  {
+    "pattern": "gh api -X POST repos/{o}/{r}/actions/runs/{id}/rerun-failed-jobs",
+    "command": "ci rerun"
+  },
+  {
     "pattern": "gh run rerun <run-id>",
     "command": "ci rerun"
   },
@@ -44,6 +56,10 @@
     "command": "ci why"
   },
   {
+    "pattern": "gh api -X POST repos/{o}/{r}/issues/{n}/comments",
+    "command": "pr comment"
+  },
+  {
     "pattern": "gh pr close --comment",
     "command": "pr comment"
   },
@@ -52,8 +68,16 @@
     "command": "pr comment"
   },
   {
+    "pattern": "gh api -X POST repos/{o}/{r}/pulls",
+    "command": "pr create"
+  },
+  {
     "pattern": "gh pr create",
     "command": "pr create"
+  },
+  {
+    "pattern": "gh api -X PATCH repos/{o}/{r}/pulls/{n}",
+    "command": "pr edit"
   },
   {
     "pattern": "gh pr edit",
@@ -86,6 +110,14 @@
   {
     "pattern": "gh pr ready",
     "command": "pr ready"
+  },
+  {
+    "pattern": "gh api -X POST repos/{o}/{r}/pulls/{n}/comments",
+    "command": "pr review"
+  },
+  {
+    "pattern": "gh api -X POST repos/{o}/{r}/pulls/{n}/reviews",
+    "command": "pr review"
   },
   {
     "pattern": "gh pr review",

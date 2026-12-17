@@ -304,7 +304,7 @@ export function isReadAllowed(args: readonly string[]): boolean {
     // Reading logs is a read; the passthrough refuses it for policy reasons (G-LOGS), not here.
     return true;
   }
-  const allowed = READ_SUBCOMMANDS[top];
+  const allowed = Object.hasOwn(READ_SUBCOMMANDS, top) ? READ_SUBCOMMANDS[top] : undefined;
   return allowed !== undefined && sub !== undefined && allowed.includes(sub);
 }
 

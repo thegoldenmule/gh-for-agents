@@ -41,7 +41,9 @@ ghx uninstall && rm ~/.local/bin/ghx
 CLAUDE.md snippet to `~/.claude/CLAUDE.md`. Enforcement is per repo: the hook
 blocks raw `gh` writes and denies wrapped `gh` reads, naming the `ghx`
 replacement so the agent runs it without stopping (`GHX_HOOK_MODE=ask` turns that
-into a permission prompt). It does this only in repos that have
+into a permission prompt). Raw GitHub writes `ghx` has no command for (`gh api`
+writes, GraphQL mutations, `gh pr update-branch`, …) are stopped the same way
+unless the repo lists them in `hook.allowWrites`. It does this only in repos that have
 `.github/ghx.json`, and stays silent elsewhere. It keeps your other settings and
 backs up each file it changes. It's safe to run again, and `ghx uninstall`
 removes only what it added. Use `--scope project` to install into a repo's

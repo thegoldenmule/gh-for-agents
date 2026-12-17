@@ -50,6 +50,14 @@ const VERB_ALIASES: Readonly<Record<string, Readonly<Record<string, string>>>> =
 const TOP_ALIASES: Readonly<Record<string, readonly string[]>> = { co: ['pr', 'checkout'], cs: ['codespace'] };
 
 /**
+ * `table[key]` for an own key only. The keys come from argv, and `gh toString` or `gh __proto__` must not
+ * reach Object.prototype: a throw there makes the hook fail open for the whole command.
+ */
+function own<T>(table: Readonly<Record<string, T>>, key: string): T | undefined {
+  return Object.hasOwn(table, key) ? table[key] : undefined;
+}
+
+/**
  * gh subcommands that change GitHub, local git or gh's own state (gh 2.86 command tree). Wrapped
  * commands are matched first, so `pr create` etc. never reach this table. A verb that is neither
  * allowlisted nor listed here (gist list, auth token, org list, …) is an unknown command.
@@ -348,6 +356,30 @@ export function normalizeGhArgv(args: readonly string[]): string[] {
   const tail = dd === -1 ? [] : taken.rest.slice(dd);
   return [top, ...words, '-R', taken.repo, ...tail];
 }
+
+/** A gh verb after gh's built-in aliases: `ghVerb('issue', 'new')` is 'create'. Own keys only (`constructor`). */
+export function ghVerb(top: string, sub: string): string {
+  const aliases = own(VERB_ALIASES, top);
+  return (aliases === undefined ? undefined : own(aliases, sub)) ?? sub;
+}
+
+/**
+ * Does a gh `<group> <verb>` (aliases expanded) only read? Passthrough's allowlisted reads, the other
+ * reads it knows (OTHER_READS), the wrapped reads (pr view, pr checks, run view, run watch), and pr
+ * checkout, which changes only the local checkout. The hook stops every other verb of the pr, issue,
+ * run and workflow groups that ghx does not wrap, unknown ones included (src/hook/writes.ts).
+ */
+export function ghVerbReads(top: string, sub: string): boolean {
+  return (
+    own(ALLOWED_READS, top)?.includes(sub) === true ||
+    own(OTHER_READS, top)?.includes(sub) === true ||
+    WRAPPED_READS.has(`${top} ${sub}`) ||
+    `${top} ${sub}` === 'pr checkout'
+  );
+}
+
+/** Wrapped commands that only read: the hook suggests their replacement by mode, never as a write. */
+const WRAPPED_READS: ReadonlySet<string> = new Set(['pr view', 'pr checks', 'run view', 'run watch']);
 
 /** gh writes ghx wraps with a validated command: the hook denies them in every mode (hooks.md). */
 export const WRAPPED_WRITES: ReadonlySet<string> = new Set([
@@ -752,14 +784,14 @@ export function ghCall(tokens: readonly string[]): GhCall | undefined {
   let argv = normalizeGhArgv(g.rest);
   const first = argv[0];
   if (first === undefined || first.startsWith('-')) return undefined;
-  const expanded = TOP_ALIASES[first];
+  const expanded = own(TOP_ALIASES, first);
   if (expanded) argv = [...expanded, ...argv.slice(1)];
   const top = argv[0] as string;
   if (top === 'api' || top === 'search') return undefined;
   const taken = takeRepoFlag(argv.slice(1));
   const [rawSub, ...args] = taken.rest;
   if (rawSub === undefined || rawSub.startsWith('-')) return undefined;
-  const sub = VERB_ALIASES[top]?.[rawSub] ?? rawSub;
+  const sub = ghVerb(top, rawSub);
   return { top, sub, args, ...(taken.repo !== undefined ? { repo: taken.repo } : {}), globals: g.globals };
 }
 
@@ -814,7 +846,7 @@ export function decide(tokens: readonly string[]): Decision {
   let argv = normalizeGhArgv(g.rest);
   const first = argv[0];
   if (first === undefined || first.startsWith('-')) return { kind: 'unknown', words: [], ghKnown: false };
-  const expanded = TOP_ALIASES[first];
+  const expanded = own(TOP_ALIASES, first);
   if (expanded) argv = [...expanded, ...argv.slice(1)];
   const top = argv[0] as string;
   if (top === 'api') return decideApi(argv, g);
@@ -825,14 +857,14 @@ export function decide(tokens: readonly string[]): Decision {
   const repo = 'repo' in repoTaken ? repoTaken.repo : undefined;
   if (rawSub === undefined || rawSub.startsWith('-'))
     return { kind: 'unknown', words: [top], ghKnown: GH_LEAVES.has(top) };
-  const sub = VERB_ALIASES[top]?.[rawSub] ?? rawSub;
+  const sub = ghVerb(top, rawSub);
 
   const w = wrapped(top, sub, args, repo);
   if (w) return { kind: 'refuse', error: wrappedError(top, sub, w), wrapped: `${top} ${sub}` };
   const guess = guessed(top, sub, args, repo);
   if (guess) return { kind: 'refuse', error: wrappedError(top, sub, guess) };
 
-  if (ALLOWED_READS[top]?.includes(sub)) {
+  if (own(ALLOWED_READS, top)?.includes(sub)) {
     const globals: Partial<GlobalOptions> = { ...g.globals, ...(repo !== undefined ? { repo } : {}) };
     const gg: Globals = { ...g, globals };
     if (hasAllowEscapes(args)) {
@@ -877,12 +909,12 @@ export function decide(tokens: readonly string[]): Decision {
   }
 
   const third = args[0];
-  const writes = WRITES[top] ?? [];
+  const writes = own(WRITES, top) ?? [];
   if (writes.includes(sub) || (third !== undefined && writes.includes(`${sub} ${third}`))) {
     return { kind: 'refuse', error: writeRefused(`${top} ${sub}`, 'it is a write ghx does not validate', WRITE_HINT) };
   }
   if (GH_LEAVES.has(top)) return { kind: 'unknown', words: [top], ghKnown: true };
-  return { kind: 'unknown', words: [top, sub], ghKnown: OTHER_READS[top]?.includes(sub) === true };
+  return { kind: 'unknown', words: [top, sub], ghKnown: own(OTHER_READS, top)?.includes(sub) === true };
 }
 
 /**

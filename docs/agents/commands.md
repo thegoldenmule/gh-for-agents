@@ -51,7 +51,7 @@ Flags:
 
 Input: Flags and positionals only; --input file.json is also accepted.
 
-Replaces: `gh run rerun <run-id>`, `gh run rerun <run-id> --failed`, `gh run rerun <run-id> --job`.
+Replaces: `gh run rerun <run-id>`, `gh run rerun <run-id> --failed`, `gh run rerun <run-id> --job`, `gh api -X POST repos/{o}/{r}/actions/runs/{id}/rerun`, `gh api -X POST repos/{o}/{r}/actions/runs/{id}/rerun-failed-jobs`, `gh api -X POST repos/{o}/{r}/actions/jobs/{id}/rerun`.
 
 Examples:
 
@@ -198,7 +198,7 @@ Claude Code PreToolUse hook: background ghx ci wait, steer raw gh to ghx (stdin 
 
 read, single document, timeout 1m (max 5m).
 
-Reads the PreToolUse event JSON on stdin (the one command that does; Claude Code delivers it there) and prints a hook reply or nothing. A Bash `ghx ci wait` without run_in_background gets updatedInput with run_in_background: true and no permission decision, in any repo. The rest applies only when the event's cwd is in a checkout with .github/ghx.json (found by walking up to .git; no gh or git spawn): a raw gh write ghx wraps (gh pr merge, gh -R o/r pr create, …) gets permissionDecision deny in every mode, and a gh CI polling loop (Bash or Monitor) or a gh read ghx wraps gets permissionDecision deny (GHX_HOOK_MODE=deny|ask|off; default deny), each naming the ghx replacement. Elsewhere gh calls get no output. Fails open: any error, unparseable stdin or a missing cwd exits 0 with no output. No gh calls. Register it with matcher Bash|Monitor (docs/agents/hooks.md).
+Reads the PreToolUse event JSON on stdin (the one command that does; Claude Code delivers it there) and prints a hook reply or nothing. A Bash `ghx ci wait` without run_in_background gets updatedInput with run_in_background: true and no permission decision, in any repo. The rest applies only when the event's cwd is in a checkout with .github/ghx.json (found by walking up to .git; no gh or git spawn): a raw gh write ghx wraps (gh pr merge, gh -R o/r pr create, its gh api REST or GraphQL form, …) gets permissionDecision deny in every mode; any other raw GitHub write (a gh api write, a GraphQL request not provably a query, any other gh pr/issue/run/workflow command that does not only read, …) not listed in hook.allowWrites, a gh CI polling loop (Bash or Monitor) and a gh read ghx wraps get permissionDecision deny (GHX_HOOK_MODE=deny|ask|off; default deny), each naming the ghx replacement or the allowWrites entry. Elsewhere gh calls get no output. Fails open: any error, unparseable stdin or a missing cwd exits 0 with no output. No gh calls. Register it with matcher Bash|Monitor (docs/agents/hooks.md).
 
 Input: Flags and positionals only; --input file.json is also accepted.
 
@@ -306,7 +306,7 @@ JSON-only fields: `kind`, `body`, `condition`, `state`, `refs`, `by`.
 
 Input: JSON input is required: write it to a file, then ghx pr comment --input file.json (or --input -).
 
-Replaces: `gh pr comment`, `gh pr close --comment`.
+Replaces: `gh pr comment`, `gh pr close --comment`, `gh api -X POST repos/{o}/{r}/issues/{n}/comments`.
 
 Examples:
 
@@ -335,7 +335,7 @@ JSON-only fields: `title`, `description`, `testing`, `risk`, `riskNote`, `compon
 
 Input: JSON-only fields go in --input file.json (or --input -); flags and positionals cover the rest.
 
-Replaces: `gh pr create`.
+Replaces: `gh pr create`, `gh api -X POST repos/{o}/{r}/pulls`.
 
 Examples:
 
@@ -365,7 +365,7 @@ JSON-only fields: `title`, `description`, `testing`, `risk`, `riskNote`, `compon
 
 Input: JSON-only fields go in --input file.json (or --input -); flags and positionals cover the rest.
 
-Replaces: `gh pr edit`.
+Replaces: `gh pr edit`, `gh api -X PATCH repos/{o}/{r}/pulls/{n}`.
 
 Examples:
 
@@ -556,7 +556,7 @@ JSON-only fields: `verdict`, `summary`, `scope`, `findings`.
 
 Input: JSON input is required: write it to a file, then ghx pr review --input file.json (or --input -).
 
-Replaces: `gh pr review`.
+Replaces: `gh pr review`, `gh api -X POST repos/{o}/{r}/pulls/{n}/reviews`, `gh api -X POST repos/{o}/{r}/pulls/{n}/comments`.
 
 Examples:
 
