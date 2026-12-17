@@ -26,7 +26,7 @@ import { isForeign, localRepoSlugs } from './foreign.ts';
 import { logHookEvent } from './log.ts';
 import REPLACES from './replaces.generated.json' with { type: 'json' };
 import { ghxConfigured } from './repo.ts';
-import { type Invocation, isCiWait, isGh, isGhx, type ShellScan, scanShell } from './shell.ts';
+import { type Invocation, isCiWait, isGh, isGhx, mentionsGh, type ShellScan, scanShell } from './shell.ts';
 import { isSubagent, runWaitAdvice, waitRewrite } from './wait.ts';
 
 export type HookMode = 'ask' | 'deny' | 'off';
@@ -296,8 +296,11 @@ function uncertainReason(inv: Invocation): string {
   return `\`${clip(inv.typed ?? inv.argv)}\` has a brace expansion the hook can't follow (over 1024 words, or a form it does not model), so it can't tell whether bash runs a raw gh write that ghx wraps; it is denied in every mode. Write the words out without braces.`;
 }
 
-const UNREADABLE =
-  'The hook could not read this command, so it cannot tell whether it runs a raw gh write that ghx wraps; it is denied in every mode. Split it into simpler commands.';
+const INTERNAL_ERROR =
+  'The hook hit an internal error and could not check this command, which mentions gh, so it cannot tell whether it runs a raw gh write that ghx wraps; it is denied in every mode. Split it into simpler commands, or run the gh step on its own.';
+
+const TOO_DEEP =
+  'Part of this command that mentions gh is nested deeper than the hook reads (over 64 "$( inside each other, or a script in a script in a script in a script), so it cannot tell whether it runs a raw gh write that ghx wraps; it is denied in every mode. Flatten it: run the inner commands on their own.';
 
 const HEREDOC_UNREADABLE =
   "The command has a heredoc the hook can't read as bash does (a delimiter word with a substitution, a parameter expansion or an odd escape, or a body with no delimiter line), so it can't tell what runs after it; it is denied in every mode. End each heredoc with a line that is exactly its delimiter, such as <<'EOF' … EOF.";
@@ -437,8 +440,8 @@ export function decideHookRule(event: unknown, mode: HookMode, enforce = true, o
   try {
     scan = scanShell(command);
   } catch {
-    // The scanner gave up (a stack overflow on deep nesting, say): runHook would fail open, so deny here.
-    return { out: nudge('deny', UNREADABLE), rule: 'wrapped-write' };
+    // The scanner failed: deny a command that could be a gh call, as runHook does for any internal error.
+    return mentionsGh(command) ? { out: nudge('deny', INTERNAL_ERROR), rule: 'wrapped-write' } : none;
   }
   // A gh call aimed at another repo is judged by that repo, which never opted into ghx here. Judged on the
   // argv as typed: normalizing moves -R, which would hide whether another flag could take it as a value.
@@ -457,6 +460,8 @@ export function decideHookRule(event: unknown, mode: HookMode, enforce = true, o
   // be a wrapped write, so it is denied the same way, whichever repo it names.
   const unsure = scan.invocations.find((inv) => inv.uncertain);
   if (unsure) return { out: nudge('deny', uncertainReason(unsure)), rule: 'wrapped-write' };
+  // Nesting too deep to read, in a part that names gh (src/hook/shell.ts): what runs there is unknown.
+  if (scan.deep) return { out: nudge('deny', TOO_DEEP), rule: 'wrapped-write' };
   // A heredoc the scanner can't read as bash does (src/hook/heredoc.ts): what runs after it is unknown.
   if (scan.uncertain) return { out: nudge('deny', HEREDOC_UNREADABLE), rule: 'wrapped-write' };
   // A command name the shell computes (`$GH`, g$(:)h, a backquote, a glob) may be gh: judged as gh.
@@ -501,11 +506,32 @@ export function decideHookRule(event: unknown, mode: HookMode, enforce = true, o
 }
 
 /**
+ * The reply when the hook itself fails: deny a Bash or Monitor command that mentions gh, since it may be a
+ * raw gh write that ghx wraps; say nothing otherwise, so a hook bug can't block every command. Never throws.
+ */
+function internalErrorReply(stdin: string): string | null {
+  try {
+    const event: unknown = JSON.parse(stdin);
+    if (!isObject(event) || (event.tool_name !== 'Bash' && event.tool_name !== 'Monitor')) return null;
+    const command = isObject(event.tool_input) ? event.tool_input.command : undefined;
+    return typeof command === 'string' && mentionsGh(command) ? JSON.stringify(nudge('deny', INTERNAL_ERROR)) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * The protocol entry point: raw stdin in, raw stdout out (or null). Never throws. With GHX_HOOK_LOG set,
  * each Bash or Monitor command is also appended to that file (src/hook/log.ts); a failed write is
- * swallowed there and never changes the reply.
+ * swallowed there and never changes the reply. An internal error denies a command that mentions gh
+ * (internalErrorReply) and allows the rest. `decide` is for tests.
  */
-export function runHook(stdin: string, env: Readonly<Record<string, string | undefined>>, clock: Clock): string | null {
+export function runHook(
+  stdin: string,
+  env: Readonly<Record<string, string | undefined>>,
+  clock: Clock,
+  decide: typeof decideHookRule = decideHookRule,
+): string | null {
   try {
     const event: unknown = JSON.parse(stdin);
     const mode = hookMode(env);
@@ -515,11 +541,11 @@ export function runHook(stdin: string, env: Readonly<Record<string, string | und
       slugs ??= localRepoSlugs(isObject(event) ? event.cwd : undefined);
       return slugs.has(slug);
     };
-    const decision = decideHookRule(event, mode, enforce, { sameRepo });
+    const decision = decide(event, mode, enforce, { sameRepo });
     const logPath = env.GHX_HOOK_LOG;
     if (logPath) logHookEvent(logPath, event, decision, { mode, enforce, clock });
     return decision.out === null ? null : JSON.stringify(decision.out);
   } catch {
-    return null;
+    return internalErrorReply(stdin);
   }
 }

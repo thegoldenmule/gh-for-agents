@@ -5,8 +5,17 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
-import { fsRegistry } from '../../src/cli/registry.ts';
-import { decideHook, decideHookRule, type HookOutput, matchesPattern, REPLACES_TABLE } from '../../src/hook/rules.ts';
+import { fsRegistry, staticRegistry } from '../../src/cli/registry.ts';
+import claudePreToolUse from '../../src/commands/hook/claude-pretooluse.ts';
+import {
+  decideHook,
+  decideHookRule,
+  type HookOutput,
+  matchesPattern,
+  REPLACES_TABLE,
+  runHook,
+} from '../../src/hook/rules.ts';
+import { FakeClock } from '../helpers/fake-clock.ts';
 import { runInProcess, SRC_COMMANDS } from '../helpers/harness.ts';
 
 const FIX = join(import.meta.dirname, '..', 'fixtures', 'hook');
@@ -685,12 +694,88 @@ test('computed command names that cannot be a wrapped write are left alone', () 
   }
 });
 
-// A scanner exception made runHook fail open; e.g. 6000 nested "$( overflowed the stack on main.
-test('a command the scanner cannot read is denied, not allowed', async () => {
-  const deep = `${'"$('.repeat(6000)}x${')"'.repeat(6000)}; gh pr merge 1`;
-  for (const mode of MODES) assert.equal(rule(deep, mode).rule, 'wrapped-write', mode);
-  const { out } = await hook(JSON.stringify(bash(deep)), { GHX_HOOK_MODE: 'off' });
-  assert.equal(out?.hookSpecificOutput.permissionDecision, 'deny');
+// 6000 nested "$( overflowed the lexer's stack on main, and runHook took the throw as allow, so the
+// trailing merge ran in every mode. The lexer now stops reading past 64 levels and says so.
+test('nesting too deep to read is denied when it mentions gh, and allowed when it does not', async () => {
+  const nest = (n: number, inner: string): string => `${'"$('.repeat(n)}${inner}${')"'.repeat(n)}`;
+  const quote = (x: string): string => `'${x.replaceAll("'", `'\\''`)}'`;
+  const bashC = (n: number, inner: string): string => (n === 0 ? inner : `bash -c ${quote(bashC(n - 1, inner))}`);
+  const denied = [
+    `${nest(6000, 'x')}; gh pr merge 1`,
+    `${nest(100_000, 'x')}; gh pr merge 1`,
+    `echo ${nest(65, 'x')} && /usr/bin/gh pr merge 1`,
+    // A script in a script past MAX_DEPTH rescans: unread on main, so the merge ran.
+    `echo ${nest(4, 'gh pr merge 1')}`,
+    `echo ${nest(5, "g''h pr merge 1")}`,
+    bashC(4, 'gh pr merge 1'),
+  ];
+  for (const c of denied) {
+    for (const mode of MODES) {
+      const d = rule(c, mode);
+      assert.equal(d.rule, 'wrapped-write', `${mode}: ${c.slice(0, 80)}`);
+    }
+    const { out } = await hook(JSON.stringify(bash(c)), { GHX_HOOK_MODE: 'off' });
+    assert.equal(out?.hookSpecificOutput.permissionDecision, 'deny', c.slice(0, 80));
+  }
+  assert.match(reason(rule(denied[0] as string, 'deny').out), /nested deeper than the hook reads/);
+  for (const c of [
+    `${nest(6000, 'x')}; echo done`,
+    `echo ${nest(4, 'echo 1')}`,
+    `gh label list ${nest(4, 'echo 1')}`,
+    `echo ${nest(3, 'gh label list')}`,
+    bashC(3, 'gh label list'),
+  ]) {
+    for (const mode of MODES) assert.equal(rule(c, mode).rule, null, `${mode}: ${c.slice(0, 80)}`);
+  }
+});
+
+// runHook took any internal throw as allow. It now denies a command that mentions gh, and still allows the rest,
+// so a hook bug can't block every Bash call. `decide` stands in for a decideHookRule that throws.
+const boom = (): never => {
+  throw new RangeError('Maximum call stack size exceeded');
+};
+const BACKSTOP_DENIED = ['gh pr merge 1', 'echo hi && /usr/bin/gh pr view 1', "g''h pr merge 1", 'ghx pr status 1'];
+const BACKSTOP_ALLOWED = ['ls -la', 'git commit -m "fix: x"', 'npm test'];
+
+test('an internal error in the hook denies a command that mentions gh, in every mode', () => {
+  for (const mode of ['deny', 'ask', 'off']) {
+    for (const command of BACKSTOP_DENIED) {
+      for (const tool_name of ['Bash', 'Monitor']) {
+        const out = runHook(
+          JSON.stringify({ ...bash(command), tool_name, cwd: CONFIGURED }),
+          { GHX_HOOK_MODE: mode },
+          new FakeClock(),
+          boom,
+        );
+        const reply = JSON.parse(out ?? 'null') as HookOutput | null;
+        assert.equal(reply?.hookSpecificOutput?.permissionDecision, 'deny', `${mode} ${tool_name}: ${command}`);
+        assert.match(reply?.hookSpecificOutput?.permissionDecisionReason ?? '', /internal error/);
+      }
+    }
+    for (const command of BACKSTOP_ALLOWED) {
+      const out = runHook(JSON.stringify(bash(command)), { GHX_HOOK_MODE: mode }, new FakeClock(), boom);
+      assert.equal(out, null, `${mode}: ${command}`);
+    }
+  }
+  // Not a Bash or Monitor command, or no event at all: still nothing.
+  const read = { hook_event_name: 'PreToolUse', tool_name: 'Read', tool_input: { file_path: '/x/gh' } };
+  assert.equal(runHook(JSON.stringify(read), {}, new FakeClock(), boom), null);
+  assert.equal(runHook('not json gh pr merge 1', {}, new FakeClock(), boom), null);
+  assert.equal(runHook(JSON.stringify(bash(['gh'] as unknown as string)), {}, new FakeClock(), boom), null);
+});
+
+test('end to end under GHX_HOOK_MODE=off: an internal error denies gh and allows the rest', async () => {
+  const registry = staticRegistry([
+    { ...claudePreToolUse, protocol: (stdin, env, clock) => runHook(stdin, env, clock, boom) },
+  ]);
+  const run = async (command: string) => {
+    const stdin = JSON.stringify({ ...bash(command), cwd: CONFIGURED });
+    const r = await runInProcess(['hook', 'claude-pretooluse'], { stdin, env: { GHX_HOOK_MODE: 'off' }, registry });
+    assert.equal(r.exitCode, 0);
+    return r.stdout === '' ? null : (JSON.parse(r.stdout) as HookOutput);
+  };
+  for (const c of BACKSTOP_DENIED) assert.equal((await run(c))?.hookSpecificOutput?.permissionDecision, 'deny', c);
+  for (const c of BACKSTOP_ALLOWED) assert.equal(await run(c), null, c);
 });
 
 // --- gh api writes to wrapped endpoints, in every spelling (predates #21) ---

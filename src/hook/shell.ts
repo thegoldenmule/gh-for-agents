@@ -46,6 +46,19 @@ export interface ShellScan {
    * after it is unknown, so the hook fails closed.
    */
   uncertain: boolean;
+  /**
+   * A part that mentions gh nests deeper than the scanner reads: over MAX_DEPTH rescans (`bash -c` in a
+   * `$(…)` in …), or over LEX_DEPTH `"$(` inside each other. Unread, so the hook fails closed.
+   */
+  deep: boolean;
+}
+
+/**
+ * Could this text name gh: `gh` anywhere once quotes and backslashes are dropped (`g''h`, `/usr/bin/gh`,
+ * `ghx`, `GH_TOKEN` all count). A generous test for text the scanner did not read.
+ */
+export function mentionsGh(text: string): boolean {
+  return text.replace(/["'\\]/g, '').includes('gh');
 }
 
 interface Token {
@@ -145,6 +158,8 @@ const POLL_WORDS = new Set(['while', 'until']);
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const REDIRECT = /^\d*(>>?|<<?<?|>&|<&|&>>?)(.*)$/;
 const MAX_DEPTH = 3;
+/** `"$(` inside `"$(` past this many levels is not read: the lexer recurses once per level. */
+const LEX_DEPTH = 64;
 
 /**
  * Read the bodies of the pending heredocs from `p`, the start of the line after their operators, onto their
@@ -195,6 +210,8 @@ interface Lexed {
   pipe: boolean;
   end: number;
   uncertain: boolean;
+  /** Cut short: `"$(` nested past LEX_DEPTH. */
+  deep: boolean;
 }
 
 /** An open `$(`, backquote or `(`; a substitution keeps the command it is part of until it closes. */
@@ -231,7 +248,7 @@ function backquoteEnd(src: string, j: number): number {
  * it are listed after the command around it. `nested` lexes the inside of a `$(` from `start` and stops at
  * its unmatched `)`.
  */
-function segments(src: string, start = 0, nested = false): Lexed {
+function segments(src: string, start = 0, nested = false, level = 0): Lexed {
   const segs: Segment[] = [];
   const open: Level[] = [];
   let seg: Segment = { tokens: [], heredocs: [], expands: [] };
@@ -243,6 +260,7 @@ function segments(src: string, start = 0, nested = false): Lexed {
   let inToken = false;
   let pipe = false;
   let uncertain = false;
+  let deep = false;
   let pending: Heredoc[] = [];
   let tokStart = start;
   let tokEnd = start;
@@ -305,7 +323,7 @@ function segments(src: string, start = 0, nested = false): Lexed {
     inToken = true;
     literal = false;
   };
-  const lexed = (end: number): Lexed => ({ segs: segs.filter((x) => x.tokens.length > 0), pipe, end, uncertain });
+  const lexed = (end: number): Lexed => ({ segs: segs.filter((x) => x.tokens.length > 0), pipe, end, uncertain, deep });
   for (let i = start; i < src.length; i++) {
     // The token's source runs from the char that started it to the one that ends it.
     if (inToken) tokEnd = i;
@@ -344,7 +362,13 @@ function segments(src: string, start = 0, nested = false): Lexed {
         if (src[j] === '$' || src[j] === '`') literal = false;
         // "$(…)" and "`…`" run their script; its quotes and heredocs are its own.
         if (src[j] === '$' && src[j + 1] === '(' && src[j + 2] !== '(') {
-          const close = segments(src, j + 2, true).end;
+          // One stack frame per level: past LEX_DEPTH, stop reading and say so (never a stack overflow).
+          const inner = level < LEX_DEPTH ? segments(src, j + 2, true, level + 1) : undefined;
+          if (inner === undefined || inner.deep) {
+            deep = true;
+            return lexed(src.length);
+          }
+          const close = inner.end;
           subs.push(src.slice(j + 2, close));
           cur += src.slice(j, close + 1);
           j = close + 1;
@@ -561,17 +585,23 @@ export function scanShell(command: string, depth = 0): ShellScan {
     timeout: false,
     perlAlarm: false,
     uncertain: false,
+    deep: false,
   };
-  if (depth > MAX_DEPTH) return out;
+  if (depth > MAX_DEPTH) {
+    // A script inside too many others (bash -c in $(…) in bash -c …): unread, so fail closed if it names gh.
+    out.deep = mentionsGh(command);
+    return out;
+  }
   if (depth === 0) {
     braceWords = BRACE_SCAN_WORDS;
     braceBudget = { work: BRACE_WORK };
   }
   /** Brace-expanded words, mapped to the word as typed. */
   const origin = new Map<Token, Token>();
-  const { segs, pipe, uncertain } = segments(command);
+  const { segs, pipe, uncertain, deep } = segments(command);
   out.pipe = pipe;
   out.uncertain = uncertain;
+  out.deep = deep && mentionsGh(command);
   const merge = (inner: ShellScan): void => {
     out.invocations.push(...inner.invocations);
     out.pipe ||= inner.pipe;
@@ -580,6 +610,7 @@ export function scanShell(command: string, depth = 0): ShellScan {
     out.timeout ||= inner.timeout;
     out.perlAlarm ||= inner.perlAlarm;
     out.uncertain ||= inner.uncertain;
+    out.deep ||= inner.deep;
   };
   /** Scan one simple command. Returns the words it rescanned as scripts, whose substitutions that covered. */
   const scanSegment = (seg: Segment): ReadonlySet<Token> => {
