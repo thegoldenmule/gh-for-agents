@@ -14,7 +14,7 @@ import { tryParseTargetRef } from '../gh/refs.ts';
 import type { ResolvedRepo } from '../gh/repo.ts';
 import { DEFAULT_HOST, type RepoRef, repoArg, repoSlug, sameRepo } from '../gh/types.ts';
 import type { PassthroughPlan } from './policy.ts';
-import { firstPositional } from './policy.ts';
+import { escapeAlternatives, firstPositional } from './policy.ts';
 
 /** Room the envelope keeps for argv, stderr and keys under the bound. */
 export const ENVELOPE_RESERVE = 4_096;
@@ -181,6 +181,7 @@ export function passthroughSpec(name: readonly string[]): AnyCommandSpec {
           });
           return { passthrough: await buildEnvelope(['api', names.path], 0, names.text, '', cap, spill) };
         }
+        if (ESCAPE_REFUSAL.test(res.stderr)) throw escapesRefused(input, details, envelope.passthrough, e);
         throw new GhxError('GH_FAILED', e.message, {
           hint: `gh exited ${res.exitCode}; its stderr is in details.passthrough.stderr.`,
           details,
@@ -189,6 +190,35 @@ export function passthroughSpec(name: readonly string[]): AnyCommandSpec {
       }
     },
   });
+}
+
+/** gh 2.97.0+'s refusal to print output that holds terminal escape sequences (pr diff, api, …). */
+const ESCAPE_REFUSAL = /contains terminal escape sequences/;
+
+/**
+ * gh's refusal, without its "pass --allow-escape-sequences to output it anyway": passthrough refuses that
+ * flag, so the advice would only send the caller in a circle (or to raw gh). gh's stderr, which holds the
+ * advice, is left out of the envelope; the hint names what ghx offers instead.
+ */
+function escapesRefused(
+  input: { name: string[]; args: string[] },
+  details: ErrorDetails,
+  envelope: Envelope,
+  cause: unknown,
+): GhxError {
+  const name = input.name.join(' ');
+  const { stderr: _advice, ...passthrough } = envelope;
+  return new GhxError(
+    'GH_FAILED',
+    `gh ${name} refused to print its output because it contains terminal escape sequences.`,
+    {
+      hint:
+        escapeAlternatives(name, input.args.slice(input.name.length)) ??
+        'ghx never prints raw terminal escape sequences.',
+      details: { ...details, passthrough },
+      cause,
+    },
+  );
 }
 
 /** A SHA shorter than a full one: what an agent copies from `git log --oneline` or a PR page. */

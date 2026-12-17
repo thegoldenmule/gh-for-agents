@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { fsRegistry } from '../../src/cli/registry.ts';
-import { decideHook, type HookOutput, matchesPattern, REPLACES_TABLE } from '../../src/hook/rules.ts';
+import { decideHook, decideHookRule, type HookOutput, matchesPattern, REPLACES_TABLE } from '../../src/hook/rules.ts';
 import { runInProcess, SRC_COMMANDS } from '../helpers/harness.ts';
 
 const FIX = join(import.meta.dirname, '..', 'fixtures', 'hook');
@@ -390,6 +390,370 @@ test('gh pr create and gh pr edit point at ghx pr create --example, not the sche
   assert.match(edit, /ghx pr edit 12 --input patch\.json/);
   assert.match(edit, /`ghx pr create --example`/);
   assert.match(reason(decideHook(bash('gh -R o/r pr create --title x'), 'deny')), /--input pr\.json -R o\/r/);
+});
+
+// --- --allow-escape-sequences (gh 2.97.0+ on api, pr diff, gist view and release download) ---
+
+const MODES = ['deny', 'ask', 'off'] as const;
+const rule = (c: string, mode: (typeof MODES)[number]) => decideHookRule(bash(c), mode);
+
+// Regression (v0.3.0, #21): passthrough refused the flag before it classified gh api writes, so the hook
+// lost the wrapped-write deny: `replaces` (deny or ask by mode) and nothing at all under GHX_HOOK_MODE=off.
+test('a gh api merge with --allow-escape-sequences is still a wrapped write, denied in every mode', async () => {
+  for (const c of [
+    'gh api -X PUT repos/o/r/pulls/1/merge --allow-escape-sequences',
+    'gh api -X PUT repos/{owner}/{repo}/pulls/1/merge --allow-escape-sequences=true',
+    'gh api --allow-escape-sequences -X PUT repos/o/r/pulls/1/merge -f merge_method=squash',
+    'cd x && gh api repos/o/r/pulls/1/merge -X PUT --allow-escape-sequences=false',
+  ]) {
+    for (const mode of MODES) {
+      const d = rule(c, mode);
+      assert.equal(d.rule, 'wrapped-write', `${mode}: ${c}`);
+      assert.equal(d.out?.hookSpecificOutput.permissionDecision, 'deny', `${mode}: ${c}`);
+      assert.match(reason(d.out), /ghx pr merge/, `${mode}: ${c}`);
+    }
+  }
+  const { out } = await hook(JSON.stringify(bash('gh api -X PUT repos/o/r/pulls/1/merge --allow-escape-sequences')), {
+    GHX_HOOK_MODE: 'off',
+  });
+  assert.equal(out?.hookSpecificOutput.permissionDecision, 'deny');
+});
+
+test('a wrapped gh write that carries the flag still reports wrapped-write', () => {
+  for (const c of ['gh pr merge 1 --allow-escape-sequences', 'gh -R o/r run rerun 5 --allow-escape-sequences']) {
+    for (const mode of MODES) assert.equal(rule(c, mode).rule, 'wrapped-write', `${mode}: ${c}`);
+  }
+});
+
+// --- gh api writes to wrapped endpoints, in every spelling (predates #21) ---
+
+// The hook matched the replaces pattern `gh api -X PUT repos/{owner}/{repo}/pulls/{n}/merge` literally, so
+// only `-X PUT`/`-X=PUT` counted: `--method PUT`, `-XPUT` and the rest merged with no reply in any mode.
+// Methods and endpoints now go through apiShape/apiPath, the parser passthrough uses.
+const METHOD_SPELLINGS = (m: string): string[] => [
+  `-X ${m}`,
+  `-X${m}`,
+  `-X=${m}`,
+  `-iX${m}`,
+  `-X ${m.toLowerCase()}`,
+  `--method ${m}`,
+  `--method=${m}`,
+  `--method ${m.toLowerCase()}`,
+  `-X GET --method ${m}`, // the last one wins, as in pflag
+];
+const ENDPOINT_SPELLINGS = (path: string): string[] => [
+  `repos/o/r/${path}`,
+  `repos/{owner}/{repo}/${path}`,
+  `/repos/o/r/${path}`,
+  `https://api.github.com/repos/o/r/${path}`,
+  `https://ghe.example.com/api/v3/repos/o/r/${path}`,
+  `'repos/o/r/${path}?x=1'`,
+  `repos/o/r/${path}/`,
+  `repos/O/R/${path}`,
+];
+
+/** Every spelling of `method endpoint`, plus the implicit POST of fields and --input when `post`. */
+function apiWrites(method: string, path: string, post: boolean): string[] {
+  const out: string[] = [];
+  for (const e of ENDPOINT_SPELLINGS(path)) {
+    for (const m of METHOD_SPELLINGS(method)) out.push(`gh api ${m} ${e}`, `gh api ${e} ${m}`);
+  }
+  out.push(
+    `gh api -X ${method} -- repos/o/r/${path}`,
+    `gh api -iq repos/other/x -X ${method} repos/o/r/${path}`,
+    `gh api -H 'Accept: application/json' --method ${method} repos/o/r/${path} --allow-escape-sequences`,
+  );
+  if (post) {
+    for (const f of ['-f body=x', '-F body=x', '--field body=x', '--raw-field=body=x', '--input b.json', '-fbody=x']) {
+      out.push(`gh api repos/o/r/${path} ${f}`, `gh api ${f} /repos/{owner}/{repo}/${path}`);
+    }
+  }
+  return out;
+}
+
+test('a gh api merge is a wrapped write in every pflag spelling of PUT and of the endpoint, in every mode', () => {
+  const cases = [...apiWrites('PUT', 'pulls/1/merge', false), 'gh api repos/o/r/pulls/1/merge -f merge_method=squash'];
+  for (const c of cases) {
+    for (const mode of MODES) {
+      const d = rule(c, mode);
+      assert.equal(d.rule, 'wrapped-write', `${mode}: ${c}`);
+      assert.equal(d.out?.hookSpecificOutput.permissionDecision, 'deny', `${mode}: ${c}`);
+    }
+  }
+});
+
+test('a gh api comment (POST to issues or pulls comments) is a wrapped write in every spelling, in every mode', () => {
+  for (const path of ['issues/12/comments', 'pulls/12/comments']) {
+    for (const c of apiWrites('POST', path, true)) {
+      for (const mode of MODES) assert.equal(rule(c, mode).rule, 'wrapped-write', `${mode}: ${c}`);
+    }
+  }
+});
+
+test('reads of those endpoints stay reads; another endpoint or a foreign repo is not a wrapped write', () => {
+  for (const c of [
+    'gh api repos/o/r/pulls/1/merge',
+    'gh api -X GET repos/o/r/pulls/1/merge',
+    'gh api --method=get https://api.github.com/repos/o/r/pulls/1/merge',
+  ]) {
+    for (const mode of MODES) assert.deepEqual(rule(c, mode), { out: null, rule: null }, `${mode}: ${c}`);
+  }
+  // GET comments is still the pr feedback suggestion, by mode.
+  assert.equal(rule('gh api --method GET /repos/o/r/issues/12/comments', 'ask').rule, 'replaces');
+  assert.equal(rule('gh api -X PUT repos/o/r/pulls/1/merged', 'deny').rule, null);
+  const other = (slug: string) => slug === 'o/r';
+  for (const c of [
+    'gh api --method PUT repos/nodejs/node/pulls/1/merge',
+    'gh api -XPUT https://api.github.com/repos/nodejs/node/pulls/1/merge',
+  ]) {
+    assert.equal(decideHookRule(bash(c), 'deny', true, { sameRepo: other }).rule, null, c);
+  }
+});
+
+// A gh call naming another repo skips enforcement, so naming one must not be fakeable: a URL that is a
+// flag's value, or a -R that a URL selector overrides (gh prefers the URL), named a foreign repo while gh
+// wrote to this one.
+test('a decoy foreign repo in a flag value does not exempt a wrapped write', () => {
+  const sameRepo = (slug: string) => slug === 'o/r';
+  for (const c of [
+    'gh pr merge 1 --body https://github.com/nodejs/node/pull/2',
+    'gh pr merge 1 -t https://github.com/nodejs/node/pull/2',
+    'gh pr merge -dt https://github.com/nodejs/node/pull/2 1',
+    'gh pr merge --squash --subject https://github.com/nodejs/node/pull/2',
+    'gh pr comment 12 --body https://github.com/nodejs/node/issues/3',
+    'gh pr merge https://github.com/o/r/pull/1 -R nodejs/node',
+    'gh -R nodejs/node pr merge https://github.com/o/r/pull/1',
+    'gh api -iq repos/nodejs/node -X PUT repos/o/r/pulls/1/merge',
+    "gh api -H 'X-Repo: repos/nodejs/node' --method PUT repos/o/r/pulls/1/merge",
+    'gh api -X PUT repos/nodejs/node/x -- repos/o/r/pulls/1/merge',
+  ]) {
+    for (const mode of MODES) {
+      assert.equal(decideHookRule(bash(c), mode, true, { sameRepo }).rule, 'wrapped-write', `${mode}: ${c}`);
+    }
+  }
+  // A real foreign target is still out of scope.
+  for (const c of [
+    'gh pr merge 1 -R nodejs/node',
+    'gh pr merge https://github.com/nodejs/node/pull/1 --squash',
+    'gh pr merge https://github.com/nodejs/node/pull/1 -R o/r',
+    'gh api --method PUT repos/nodejs/node/pulls/1/merge',
+  ]) {
+    assert.equal(decideHookRule(bash(c), 'deny', true, { sameRepo }).rule, null, c);
+  }
+});
+
+// Review of #26: GitHub decodes escapes, resolves dot segments and reads a number with spaces around it,
+// so `pulls/1%20/merge` or `pulls/1/./merge` merges like `pulls/1/merge`. The endpoint is normalized the
+// same way (apiPath), and a path nothing can place (a `..` above the root) counts as a wrapped write.
+const ODD_MERGE_PATHS = [
+  'repos/o/r/pulls/1%20/merge',
+  'repos/o/r/pulls/%201/merge',
+  'repos/o/r/pulls/1%09/merge',
+  'repos/o/r/pulls/%0A1/merge',
+  'repos/o/r/pulls/1%0D%0A/merge',
+  "'repos/o/r/pulls/1 /merge'",
+  "'repos/o/r/pulls/ 1/merge'",
+  'repos/o/r/pulls/+1/merge',
+  'repos/o/r/pulls/%2B1/merge',
+  'repos/o/r/pulls/1/merge%20',
+  'repos/o/r/pulls/1/%6Derge',
+  'repos/o/r/pulls%2F1%2Fmerge',
+  'repos/o/r/./pulls/1/merge',
+  './repos/o/r/pulls/1/merge',
+  'repos/o/r/pulls/1/merge/.',
+  'repos/o/r/pulls/1/%2E/merge',
+  'repos/o/r/pulls/1/merge/%2e',
+  'repos/o/r/pulls/1/merge%2F.',
+  'repos/o/r/pulls/2/../1/merge',
+  'repos/o/r/x/../pulls/1/merge',
+  'repos/o/r/pulls/1/merge/x/%2E%2E',
+  'https://api.github.com/repos/o/r/./pulls/1%20/merge',
+  'repositories/123/pulls/1/merge',
+  '../repos/o/r/pulls/1/merge',
+  'repos/../../x',
+  'repos/o%2Fr/../o/r/pulls/1/merge',
+];
+
+test('an escaped, spaced or dotted gh api merge endpoint is still a wrapped write, in every mode', () => {
+  for (const p of ODD_MERGE_PATHS) {
+    for (const c of [`gh api -X PUT ${p}`, `gh api ${p} --method=put`, `gh api -XPUT ${p} -f merge_method=squash`]) {
+      for (const mode of MODES) {
+        const d = rule(c, mode);
+        assert.equal(d.rule, 'wrapped-write', `${mode}: ${c}`);
+        assert.equal(d.out?.hookSpecificOutput.permissionDecision, 'deny', `${mode}: ${c}`);
+      }
+    }
+  }
+  for (const c of [
+    'gh api repos/o/r/issues/1%20/comments -f body=x',
+    'gh api repos/o/r/issues/%091/comments -f body=x',
+    'gh api repos/o/r/./pulls/12/comments --input b.json',
+    'gh api -X POST repos/o/r/issues/12/x/../comments',
+  ]) {
+    for (const mode of MODES) assert.equal(rule(c, mode).rule, 'wrapped-write', `${mode}: ${c}`);
+  }
+  // Still reads: a GET, and an unplaceable path with no write method or fields.
+  for (const c of ['gh api repos/o/r/pulls/1%20/merge', 'gh api repos/o/r/./pulls/1/merge', 'gh api ../x']) {
+    for (const mode of MODES) assert.deepEqual(rule(c, mode), { out: null, rule: null }, `${mode}: ${c}`);
+  }
+});
+
+// Re-review of #26: the GHES /api/v3 prefix came off the raw URL before dots and escapes were resolved, so
+// `api/./v3`, `x/../api/v3` and `api%2Fv3` left an `api/v3/…` path that matched no pattern.
+const GHES_MERGE_URLS = [
+  'https://ghe.example.com/api/./v3/repos/o/r/pulls/1/merge',
+  'https://ghe.example.com/x/../api/v3/repos/o/r/pulls/1/merge',
+  'https://ghe.example.com/api%2Fv3/repos/o/r/pulls/1/merge',
+  'https://ghe.example.com/API/V3/repos/o/r/pulls/1/merge',
+  'https://ghe.example.com/api/v3/./repos/o/r/pulls/1/merge',
+];
+
+test('a GHES merge URL is a wrapped write however its /api/v3 prefix is spelled, in every mode', async () => {
+  const sameRepo = (slug: string) => slug === 'o/r';
+  for (const u of GHES_MERGE_URLS) {
+    for (const c of [`gh api -X PUT '${u}'`, `gh api ${u} --method=put`, `gh api ${u} -f merge_method=squash`]) {
+      for (const mode of MODES) {
+        const d = rule(c, mode);
+        assert.equal(d.rule, 'wrapped-write', `${mode}: ${c}`);
+        assert.equal(d.out?.hookSpecificOutput.permissionDecision, 'deny', `${mode}: ${c}`);
+      }
+    }
+  }
+  for (const c of [
+    'gh api -X PUT https://ghe.example.com/api/./v3/repos/nodejs/node/pulls/1/merge',
+    'gh api -X PUT https://ghe.example.com/api/v3/repos/nodejs/node/../../o/r/pulls/1/merge',
+  ]) {
+    for (const mode of MODES) {
+      assert.equal(decideHookRule(bash(c), mode, true, { sameRepo }).rule, 'wrapped-write', `${mode}: ${c}`);
+    }
+  }
+  const { out } = await hook(JSON.stringify(bash(`gh api -X PUT '${GHES_MERGE_URLS[0]}'`)), { GHX_HOOK_MODE: 'off' });
+  assert.equal(out?.hookSpecificOutput.permissionDecision, 'deny');
+  // An ordinary GHES read stays a read, and a plain GHES URL to another repo stays out of scope.
+  for (const mode of MODES) {
+    assert.deepEqual(rule('gh api https://ghe.example.com/api/v3/repos/o/r/pulls/1', mode), { out: null, rule: null });
+  }
+  const foreign = 'gh api -X PUT https://ghe.example.com/api/v3/repos/nodejs/node/pulls/1/merge';
+  assert.equal(decideHookRule(bash(foreign), 'deny', true, { sameRepo }).rule, null);
+});
+
+test('a `..` cannot climb from a decoy foreign repo into this one', () => {
+  const sameRepo = (slug: string) => slug === 'o/r';
+  for (const c of [
+    'gh api -X PUT repos/nodejs/node/../../o/r/pulls/1/merge',
+    'gh api -X PUT https://api.github.com/repos/nodejs/node/../../../repos/o/r/pulls/1/merge',
+    'gh api -X PUT https://github.com/nodejs/node/../../repos/o/r/pulls/1/merge',
+    'gh api -X PUT repos/nodejs%2Fnode/../o/r/pulls/1/merge',
+    'gh api -X PUT repos/nodejs/node/%2E%2E/%2E%2E/o/r/pulls/1/merge',
+    // Not plain, so not a foreign repo: it fails closed even when it really is one.
+    'gh api -X PUT repos/nodejs/node/./pulls/1/merge',
+    'gh api -X PUT repos/nodejs/node/pulls/1%20/merge',
+  ]) {
+    for (const mode of MODES) {
+      assert.equal(decideHookRule(bash(c), mode, true, { sameRepo }).rule, 'wrapped-write', `${mode}: ${c}`);
+    }
+  }
+  assert.equal(
+    decideHookRule(bash('gh api -X PUT /repos/nodejs/node/pulls/1/merge/'), 'deny', true, { sameRepo }).rule,
+    null,
+  );
+});
+
+// Review of #26: pflag gives a string flag the next word even when it starts with `-`, so in
+// `gh pr merge 1 -b -Revil/x` the -R is the body and gh merges in this repo. A -R names a repo only when
+// the word before it cannot be a flag still waiting for its value.
+test('a -R that another flag may take as its value does not exempt a wrapped write', () => {
+  const sameRepo = (slug: string) => slug === 'o/r';
+  for (const c of [
+    'gh pr merge 1 -b -Rnodejs/node',
+    'gh pr merge 1 -b -R nodejs/node',
+    'gh pr merge 1 --body -Rnodejs/node',
+    'gh pr merge 1 --body --repo=nodejs/node',
+    'gh pr merge 1 --subject --repo=nodejs/node',
+    'gh pr merge 1 -t -R nodejs/node',
+    'gh pr merge 1 -sb -Rnodejs/node',
+    'gh pr comment 12 -b --repo nodejs/node',
+    'gh pr merge 1 -R o/r -b -Rnodejs/node',
+    // A boolean flag before -R is denied too: without each command's flag table it could be a string one.
+    'gh pr merge 1 --squash -R nodejs/node',
+  ]) {
+    for (const mode of MODES) {
+      assert.equal(decideHookRule(bash(c), mode, true, { sameRepo }).rule, 'wrapped-write', `${mode}: ${c}`);
+    }
+  }
+  for (const c of [
+    'gh pr merge 1 -R nodejs/node',
+    'gh pr merge 1 -R nodejs/node --squash',
+    'gh pr merge 1 --body=x -R nodejs/node',
+    'gh pr merge 1 --repo=nodejs/node -b x',
+    'gh -R nodejs/node pr merge 1 --squash',
+    'gh pr merge 1 -R nodejs/node -- -b',
+  ]) {
+    assert.equal(decideHookRule(bash(c), 'deny', true, { sameRepo }).rule, null, c);
+  }
+});
+
+// Review of #26: the escape rule ran after the foreign-repo exemption, so naming another repo let the
+// flag through. The risk is to this transcript, whichever repo the bytes come from.
+test('--allow-escape-sequences is denied on a gh call to another repo too, in every mode', () => {
+  const sameRepo = (slug: string) => slug === 'o/r';
+  for (const c of [
+    'gh pr diff 1 -R nodejs/node --allow-escape-sequences',
+    'gh -R nodejs/node pr diff 1 --allow-escape-sequences',
+    'gh pr diff https://github.com/nodejs/node/pull/1 --allow-escape-sequences',
+    'gh api repos/nodejs/node/pulls/1 --allow-escape-sequences',
+    'gh api https://api.github.com/repos/nodejs/node/actions/jobs/1/logs --allow-escape-sequences',
+    'gh api /repos/nodejs/node/pulls/1 --allow-escape-sequences=true',
+    'gh release download v1 -R nodejs/node -O - --allow-escape-sequences',
+    'cd x && gh pr diff 1 --repo=nodejs/node --allow-escape-sequences',
+  ]) {
+    for (const mode of MODES) {
+      const d = decideHookRule(bash(c), mode, true, { sameRepo });
+      assert.equal(d.rule, 'escape-sequences', `${mode}: ${c}`);
+      assert.equal(d.out?.hookSpecificOutput.permissionDecision, 'deny', `${mode}: ${c}`);
+    }
+  }
+  // Scope: like every rule, only in a repo that opted in with .github/ghx.json.
+  assert.equal(decideHookRule(bash('gh pr diff 1 --allow-escape-sequences'), 'deny', false).rule, null);
+});
+
+test('gh with --allow-escape-sequences is denied in every mode, naming what ghx offers instead', async () => {
+  const cases: [string, RegExp][] = [
+    ['gh pr diff 1 --allow-escape-sequences', /ghx pr diff 1 --name-only\. .*git fetch origin pull\/1\/head/],
+    ['gh -R o/r pr diff 1 --allow-escape-sequences', /ghx pr diff 1 --name-only -R o\/r/],
+    ['gh pr diff --allow-escape-sequences=true 7 -R o/r', /ghx pr diff 7 --name-only -R o\/r/],
+    ['gh pr diff 1 --allow-escape-sequences > /tmp/d.patch', /--name-only/],
+    ['cd repo && gh pr diff 1 --allow-escape-sequences | less', /git fetch origin pull\/1\/head/],
+    ['git fetch && gh pr diff 1 --allow-escape-sequences && echo done', /ghx pr diff/],
+    ['gh api repos/o/r/pulls/1 --allow-escape-sequences', /JSON output never needs it/],
+    ['gh api repos/o/r/actions/jobs/1/logs --allow-escape-sequences', /ghx ci why job:<id>.*failing\.logPath/],
+    ['gh api repos/{owner}/{repo}/actions/jobs/1/logs --allow-escape-sequences | tail', /ghx ci why job:<id>/],
+    ['gh run view 1 --log --allow-escape-sequences', /ghx ci why job:<id>/],
+    ['gh gist view abc --allow-escape-sequences', /without the flag/],
+    ['gh release download v1 -p notes.txt -O - --allow-escape-sequences', /--output <file>.* -D <dir>/],
+  ];
+  for (const [c, re] of cases) {
+    for (const mode of MODES) {
+      for (const make of [bash, monitor]) {
+        const d = decideHookRule(make(c), mode);
+        assert.equal(d.rule, 'escape-sequences', `${mode}: ${c}`);
+        assert.equal(d.out?.hookSpecificOutput.permissionDecision, 'deny', `${mode}: ${c}`);
+        assert.match(reason(d.out), re, `${mode}: ${c}`);
+        assert.match(reason(d.out), /denied in every mode/, `${mode}: ${c}`);
+        assert.doesNotMatch(reason(d.out), /Raw gh writes/, `not a write: ${c}`);
+      }
+    }
+  }
+  const { out } = await hook(JSON.stringify(bash('gh api repos/o/r/actions/jobs/1/logs --allow-escape-sequences')), {
+    GHX_HOOK_MODE: 'off',
+  });
+  assert.equal(out?.hookSpecificOutput.permissionDecision, 'deny');
+});
+
+test('without the flag (or after --), gh pr diff is still allowed in every mode', () => {
+  for (const c of ['gh pr diff 1', 'gh -R o/r pr diff 1 --name-only', 'gh pr diff 1 -- --allow-escape-sequences']) {
+    for (const mode of MODES) assert.deepEqual(rule(c, mode), { out: null, rule: null }, `${mode}: ${c}`);
+  }
 });
 
 test('a foreground ghx ci wait chained with a raw write is denied, not rewritten', () => {

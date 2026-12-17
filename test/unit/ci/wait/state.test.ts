@@ -205,3 +205,17 @@ test('lease: past its until or a dead holder is broken (onStale lease: true); a 
   assert.ok(!('holder' in dead.s.lease('pr-9', dead.clock.now() + 60_000)), 'its holder pid is dead');
   assert.deepEqual(stale.at(-1), { pid: 999_999, reason: 'gone', lease: true });
 });
+
+test('a wait state round-trips with or without an approval cache', async () => {
+  const { clock, s } = await store();
+  s.save('pr-7', state(clock));
+  const old = s.load('pr-7', A);
+  assert.equal(old.kind, 'hit');
+  assert.ok(old.kind === 'hit' && old.state.approvals === undefined);
+  const approvals = {
+    '1': { waitingJobs: [11], fetchedAt: clock.now(), rows: null, reason: 'forbidden', emptyReads: 1 },
+  };
+  s.save('pr-7', state(clock, A, { approvals }));
+  const current = s.load('pr-7', A);
+  assert.deepEqual(current.kind === 'hit' && current.state.approvals, approvals);
+});

@@ -20,7 +20,7 @@ import {
   q1Reply,
   q2Reply,
 } from '../unit/pr/snapshot-fixture.ts';
-import { GitHubSim, type ProcResultLike, type SimJob, sha, wait } from './ci-wait-world.ts';
+import { GitHubSim, type ProcResultLike, reviewerDeployment, type SimJob, sha, wait } from './ci-wait-world.ts';
 
 const H = sha('a');
 const OLD = sha('b');
@@ -372,6 +372,23 @@ test('red CI not shared with main: red with CI_RED, and next points at ci why', 
   assert.equal(r.exitCode, EXIT.CI_RED, r.stdout);
   assert.deepEqual(r.json.results[0].merge.blockers, ['CI_RED']);
   assert.deepEqual(r.json.results[0].next, ['ghx ci why o/r#7', 'ghx pr status o/r#7']);
+});
+
+test('mergeable reports a gated red immediately or waits through approval for the merge gate', async () => {
+  const deploy = running(1, 'deploy', { status: 'waiting' });
+  const sim = world([deploy, done(running(2, 'test'), 0, 'failure')]);
+  sim.at(0, (s) => ({ ...s, deployments: { 600: [reviewerDeployment] } }));
+  change(sim, 3 * MIN, done(deploy, 3 * MIN));
+  mirrorPr(sim, () => ['MERGEABLE', 'UNSTABLE']);
+  const args = ['o/r#7', '--until', 'mergeable', '--no-diagnose'];
+  const gated = await wait(sim, args);
+  assert.equal(gated.exitCode, EXIT.CI_RED, gated.stdout);
+  assert.equal(gated.json.results[0].reason, 'red-while-gated');
+  assert.deepEqual(gated.json.results[0].next, ['ghx ci why o/r#7']);
+  const through = await wait(sim, [...args, '--through-approval'], { artifacts: gated.artifacts });
+  assert.equal(through.exitCode, EXIT.CI_RED, through.stdout);
+  assert.equal(through.json.results[0].reason, 'merge-blocked');
+  assert.deepEqual(through.json.results[0].merge.blockers, ['CI_RED']);
 });
 
 test('a workflow-scoped ignore clears the baseline on the first mergeable wait tick (#17)', async () => {

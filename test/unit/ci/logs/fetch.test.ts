@@ -161,3 +161,38 @@ test('gh 2.97.0+: a failure of the flagged call is not retried', async () => {
   assert.deepEqual(logCalls(env.fake.calls), [FLAGGED]);
   assert.deepEqual(jobFiles(env.artifacts.root), [], 'no partial file');
 });
+
+// pflag's own error, from a gh that does not know the flag (a fork, or a version probe that read high).
+// It names the flag but is no refusal of escape sequences: GH_FAILED with gh's stderr, not reworded or retried.
+const UNKNOWN_FLAG = {
+  exitCode: 1,
+  stdout: '',
+  stderr: 'unknown flag: --allow-escape-sequences\n\nUsage:  gh api <endpoint> [flags]\n',
+};
+
+test('gh 2.97.0+ and "unknown flag: --allow-escape-sequences": plain GH_FAILED with the real stderrTail', async () => {
+  const env = ciEnv('logs-api');
+  env.fake.on(['--version'], ghVersion('2.97.0'));
+  env.fake.on(FLAGGED, UNKNOWN_FLAG);
+  await assert.rejects(fetchJobLog({ gh: env.gh, artifacts: env.artifacts, repo: repoOf('o/r'), jobId: 9150 }), (e) => {
+    assert.ok(isGhxError(e, 'GH_FAILED'));
+    assert.doesNotMatch(e.message, /refused to output the log/);
+    assert.match(e.message, /unknown flag: --allow-escape-sequences/);
+    assert.match(String(e.details?.stderrTail), /^unknown flag: --allow-escape-sequences/);
+    return true;
+  });
+  assert.deepEqual(logCalls(env.fake.calls), [FLAGGED], 'not retried without the flag');
+  assert.deepEqual(jobFiles(env.artifacts.root), [], 'no partial file');
+});
+
+test('gh 2.96: a plain call failing with that stderr is not taken for a refusal, so no retry with the flag', async () => {
+  const env = ciEnv('logs-api');
+  env.fake.on(['--version'], ghVersion('2.96.0'));
+  env.fake.on(PLAIN, UNKNOWN_FLAG);
+  await assert.rejects(fetchJobLog({ gh: env.gh, artifacts: env.artifacts, repo: repoOf('o/r'), jobId: 9150 }), (e) => {
+    assert.ok(isGhxError(e, 'GH_FAILED'));
+    assert.match(String(e.details?.stderrTail), /unknown flag/);
+    return true;
+  });
+  assert.deepEqual(logCalls(env.fake.calls), [PLAIN]);
+});

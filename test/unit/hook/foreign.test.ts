@@ -53,7 +53,7 @@ test('remoteUrls reads only [remote "x"] url lines', () => {
   assert.deepEqual(remoteUrls(cfg), ['https://github.com/o/r.git', 'git@github.com:up/r.git']);
 });
 
-test('namedRepo: -R/--repo anywhere, a URL positional, a literal gh api repos path; else none', () => {
+test('namedRepo: -R/--repo anywhere, a URL selector, a gh api repos endpoint; else (or in doubt) none', () => {
   const cases: [string, string | undefined][] = [
     ['gh pr view 1 -R nodejs/node', 'nodejs/node'],
     ['gh -R nodejs/node pr view 1', 'nodejs/node'],
@@ -66,6 +66,36 @@ test('namedRepo: -R/--repo anywhere, a URL positional, a literal gh api repos pa
     ['gh api repos/:owner/:repo/pulls', undefined],
     ['gh api user', undefined],
     ['gh pr view 12', undefined],
+    // gh api: the endpoint as apiShape reads it, in any spelling; a flag value is never the endpoint.
+    ['gh api --method PUT https://api.github.com/repos/nodejs/node/pulls/1/merge', 'nodejs/node'],
+    ['gh api -XPUT https://ghe.example.com/api/v3/repos/nodejs/node/pulls/1/merge?x=1', 'nodejs/node'],
+    ['gh api -iq repos/nodejs/node -X PUT repos/o/r/pulls/1/merge', 'o/r'],
+    ["gh api -H 'X: repos/nodejs/node' repos/o/r/pulls/1", 'o/r'],
+    // An unclean parse names nothing (enforced as this repo).
+    ['gh api repos/nodejs/node/pulls/1 --frobnicate', undefined],
+    ['gh api -X PUT repos/nodejs/node/x -- repos/o/r/pulls/1/merge', undefined],
+    // A URL counts only as the selector, straight after the command words, and gh prefers it to -R.
+    ['gh pr merge 1 --body https://github.com/nodejs/node/pull/2', undefined],
+    ['gh pr merge -dt https://github.com/nodejs/node/pull/2 1', undefined],
+    ['gh pr merge https://github.com/o/r/pull/1 -R nodejs/node', 'o/r'],
+    ['gh -R nodejs/node pr merge https://github.com/o/r/pull/1', 'o/r'],
+    ['gh pr merge 1 --body https://github.com/o/r/pull/2 -R nodejs/node', 'nodejs/node'],
+    // Only a plain path names a repo: escapes, whitespace and dot segments can be read more than one way.
+    ['gh api repos/nodejs/node/../../o/r/pulls/1', undefined],
+    ['gh api repos/nodejs/node/./pulls/1', undefined],
+    ['gh api repos/nodejs%2Fnode/pulls/1', undefined],
+    ['gh api repos/nodejs/node%20/pulls/1', undefined],
+    ['gh api ../repos/nodejs/node/pulls/1', undefined],
+    // A -R names a repo only when no flag before it can take it as a value (pflag gives a string flag
+    // the next word, even one that starts with -).
+    ['gh pr merge 1 -b -Rnodejs/node', undefined],
+    ['gh pr merge 1 --subject --repo=nodejs/node', undefined],
+    ['gh pr merge 1 -t -R nodejs/node', undefined],
+    ['gh pr merge 1 --squash -R nodejs/node', undefined],
+    ['gh pr merge 1 -R o/r -b -Rnodejs/node', undefined],
+    ['gh pr merge 1 --body=x -R nodejs/node', 'nodejs/node'],
+    ['gh pr merge 1 -R nodejs/node --squash', 'nodejs/node'],
+    ['gh pr merge 1 -R nodejs/node -- -b -Ro/r', 'nodejs/node'],
   ];
   for (const [c, want] of cases) assert.equal(namedRepo(inv(c)), want, c);
 });

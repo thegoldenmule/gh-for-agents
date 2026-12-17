@@ -4,14 +4,24 @@
 // passthrough refusal table; spec `replaces` entries it doesn't cover come from replaces.generated.json
 // (pnpm docs:gen), so both follow the specs. No gh calls; runHook() never throws (fail open).
 // A raw gh write that ghx wraps is denied in every mode, wherever -R/--repo sits (04 final review):
-// permissions.deny prefix rules cannot match `gh -R o/r pr merge 1`. GHX_HOOK_MODE governs the rest.
+// permissions.deny prefix rules cannot match `gh -R o/r pr merge 1`. So is any gh call with
+// --allow-escape-sequences, which prints raw terminal escape sequences. GHX_HOOK_MODE governs the rest.
 // All of that enforcement applies only in a repo with .github/ghx.json (04 "enforcement scope"); elsewhere
 // the hook only places `ghx ci wait`: the main thread's in the background, a subagent's in the foreground
 // with --foreground and the 10-minute Bash timeout (src/hook/wait.ts). A gh call that names another repo (-R, a URL, a
 // literal gh api repos/o/r path) is judged by that repo, not the cwd: unless it is one of the checkout's
 // own remotes, it is out of scope too (src/hook/foreign.ts).
 import type { Clock } from '../core/clock.ts';
-import { decide, firstPositional, normalizeGhArgv, takeRepoFlag, WRAPPED_WRITES } from '../passthrough/policy.ts';
+import { apiPath, apiShape } from '../gh/guard.ts';
+import {
+  decide,
+  escapeAlternatives,
+  firstPositional,
+  hasAllowEscapes,
+  normalizeGhArgv,
+  takeRepoFlag,
+  WRAPPED_WRITES,
+} from '../passthrough/policy.ts';
 import { isForeign, localRepoSlugs } from './foreign.ts';
 import { logHookEvent } from './log.ts';
 import REPLACES from './replaces.generated.json' with { type: 'json' };
@@ -115,12 +125,19 @@ function ciWaitCommand(polls: readonly Invocation[]): string {
 
 const loopReason = (cmd: string, subagent: boolean): string => `Don't poll CI. ${runWaitAdvice(cmd, subagent)}`;
 
-/** Does a raw invocation match a spec `replaces` pattern? Placeholders ({x}, <x>) match one path segment. */
+/**
+ * Does a raw invocation match a spec `replaces` pattern? Placeholders ({x}, <x>) match one path segment.
+ * A `gh api` pattern is matched by meaning, not spelling (callsApiPattern).
+ */
 export function matchesPattern(pattern: string, argv: readonly string[]): boolean {
   const p = pattern.trim().split(/\s+/);
   if (p[0] !== 'gh' || base0(argv) !== 'gh') return false;
   const patArgs = p.slice(1);
   const args = argv.slice(1);
+  if (patArgs[0] === 'api') {
+    const pat = apiPattern(patArgs);
+    return args[0] === 'api' && pat !== undefined && callsApiPattern(pat, args, false);
+  }
   const patPos = positionals(patArgs);
   const argPos = positionals(args).map((a) => a.replace(/^\//, ''));
   if (patPos.length > argPos.length) return false;
@@ -146,12 +163,65 @@ function base0(argv: readonly string[]): string {
   return h.slice(h.lastIndexOf('/') + 1);
 }
 
-function segmentRegex(tok: string): RegExp {
+function segmentRegex(tok: string, flags = ''): RegExp {
   const src = tok
     .split(/(\{[^}]*\}|<[^>]*>)/)
-    .map((part, i) => (i % 2 === 1 ? '[^/\\s]+' : part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+    .map((part, i) => (i % 2 === 1 ? '[^/]+' : part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
     .join('');
-  return new RegExp(`^${src}$`);
+  return new RegExp(`^${src}$`, flags);
+}
+
+/** A `gh api` replaces pattern, read by the guard's own parser: its endpoint's segments, and its method if it names one. */
+interface ApiPattern {
+  segments: RegExp[];
+  method?: string;
+}
+
+function apiPattern(patArgs: readonly string[]): ApiPattern | undefined {
+  const shape = apiShape(patArgs);
+  if (shape.endpoint === undefined) return undefined;
+  const named = patArgs.some((a) => a === '--method' || a.startsWith('--method=') || /^-X/.test(a));
+  const path = apiPath(shape.endpoint);
+  if (path === undefined) return undefined;
+  return {
+    segments: path.split('/').map((t) => segmentRegex(t, 'i')),
+    ...(named ? { method: shape.method } : {}),
+  };
+}
+
+/**
+ * Does a `gh api` argv (without 'gh') call the pattern's endpoint, with the pattern's method unless
+ * `anyMethod`? Both sides go through apiShape, the parser passthrough's decideApi uses, so every pflag
+ * spelling counts (-X PUT, -XPUT, -X=PUT, -iXPUT, --method put, --method=PUT; the last one wins), and so
+ * does gh's implicit POST for -f/-F/--field/--raw-field/--input. Endpoints compare by apiPath: a leading
+ * /, a full https://api.github.com/… URL, a ?query, a trailing /, an escape, whitespace or a dot segment
+ * changes nothing, and a placeholder takes any one segment ({owner}, `1 `). When the parse is ambiguous,
+ * every positional is a candidate endpoint. GitHub also routes a repo by id, `repositories/123/…`, which
+ * stands for `repos/{owner}/{repo}/…`. `anyMethod` is the wrapped-write check, which fails closed: a path
+ * that cannot be placed (a `..` above the root) matches every pattern.
+ */
+function callsApiPattern(pat: ApiPattern, args: readonly string[], anyMethod: boolean): boolean {
+  const shape = apiShape(args);
+  const candidates = shape.ambiguous ? shape.positionals : shape.endpoint === undefined ? [] : [shape.endpoint];
+  const hit = candidates.some((e) => {
+    const path = apiPath(e);
+    if (path === undefined) return anyMethod;
+    const segs = path.replace(/^repositories\/([^/]+)(?=\/|$)/i, 'repos/$1/$1').split('/');
+    return segs.length === pat.segments.length && pat.segments.every((re, i) => re.test(segs[i] as string));
+  });
+  return hit && (anyMethod || pat.method === undefined || shape.method === pat.method);
+}
+
+let apiPatterns: ApiPattern[] | undefined;
+
+/** Every `gh api` endpoint a ghx command replaces (merge, comments, job logs, …), parsed once. */
+function wrappedApiPatterns(): ApiPattern[] {
+  apiPatterns ??= REPLACES_TABLE.flatMap((e) => {
+    const p = e.pattern.trim().split(/\s+/);
+    const pat = p[0] === 'gh' && p[1] === 'api' && !e.pattern.includes('&&') ? apiPattern(p.slice(1)) : undefined;
+    return pat === undefined ? [] : [pat];
+  });
+  return apiPatterns;
 }
 
 /** A bare `gh <group> <verb>` entry (gh run list) is an allowlisted read; it only counts inside a loop. */
@@ -192,17 +262,20 @@ function replacementReason(inv: Invocation): string | undefined {
   return undefined;
 }
 
-/** Is it a raw gh write that ghx wraps: a wrapped verb (pr merge, …) or a gh api write to a wrapped endpoint? */
+/**
+ * Is it a raw gh write that ghx wraps: a wrapped verb (pr merge, …) or a gh api write to an endpoint a
+ * ghx command replaces, with any method? A gh api call is a write unless it parses cleanly as a GET
+ * without fields, the same line decideApi draws.
+ */
 function isWrappedWrite(inv: Invocation): boolean {
   const raw = inv.argv.slice(1);
+  if (raw[0] === 'api') {
+    const shape = apiShape(raw);
+    const write = shape.ambiguous || shape.method !== 'GET' || shape.hasFields;
+    return write && wrappedApiPatterns().some((p) => callsApiPattern(p, raw, true));
+  }
   const d = decide(raw);
-  if (d.kind !== 'refuse') return false;
-  if (d.wrapped !== undefined) return WRAPPED_WRITES.has(d.wrapped);
-  return (
-    d.error.code === 'PASSTHROUGH_WRITE_REFUSED' &&
-    raw[0] === 'api' &&
-    REPLACES_TABLE.some((e) => !e.pattern.includes('&&') && matchesPattern(e.pattern, inv.argv))
-  );
+  return d.kind === 'refuse' && d.wrapped !== undefined && WRAPPED_WRITES.has(d.wrapped);
 }
 
 const WRITE_DENIED =
@@ -220,6 +293,30 @@ function compoundReason(gh: readonly Invocation[]): string | undefined {
   return undefined;
 }
 
+/**
+ * Why a gh call with --allow-escape-sequences is denied, and what to run instead. gh 2.97.0+ takes the flag
+ * on api, pr diff, gist view and release download; read from argv, not decide(), so gh verbs passthrough
+ * does not know (gist view, release download) are caught too.
+ */
+function escapesReason(inv: Invocation): string {
+  const raw = inv.argv.slice(1);
+  const [top, sub] = raw;
+  const shown = `gh ${raw.join(' ')}`.trim();
+  const head = `\`${shown}\` passes --allow-escape-sequences, which prints raw terminal escape sequences (cursor, screen and hyperlink control) into the transcript; it is denied in every mode.`;
+  let instead: string;
+  if (top === 'pr' && sub === 'diff') {
+    const { rest, repo } = takeRepoFlag(raw.slice(2));
+    instead = `Use ghx pr diff without the flag. ${escapeAlternatives('pr diff', rest, repo)}`;
+  } else if (top === 'api' || (top === 'run' && sub === 'view')) {
+    instead = `Run it without the flag (JSON output never needs it). ${escapeAlternatives('api', [])}`;
+  } else if (top === 'release' && sub === 'download') {
+    instead = 'Download the asset to a file instead, without the flag: --output <file> (not -O -) or -D <dir>.';
+  } else {
+    instead = 'Run it without the flag.';
+  }
+  return `${head} ${instead}`;
+}
+
 function nudge(mode: 'ask' | 'deny', reason: string): HookOutput {
   return {
     hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: mode, permissionDecisionReason: reason },
@@ -229,6 +326,7 @@ function nudge(mode: 'ask' | 'deny', reason: string): HookOutput {
 /** Which branch of decideHook produced the reply; null when there is none. Recorded in GHX_HOOK_LOG. */
 export type HookRule =
   | 'wrapped-write'
+  | 'escape-sequences'
   | 'ci-wait-background'
   | 'ci-wait-foreground'
   | 'monitor-ci-wait'
@@ -282,9 +380,10 @@ export function decideHookRule(event: unknown, mode: HookMode, enforce = true, o
   if (!enforce) return mode === 'off' || tool !== 'Bash' ? none : (rewriteWait(event, input) ?? none);
 
   const scan = scanShell(command);
-  // A gh call aimed at another repo is judged by that repo, which never opted into ghx here.
+  // A gh call aimed at another repo is judged by that repo, which never opted into ghx here. Judged on the
+  // argv as typed: normalizing moves -R, which would hide whether another flag could take it as a value.
   const sameRepo = opts.sameRepo ?? (() => true);
-  const invocations = scan.invocations.map(normalized).filter((inv) => !isGh(inv) || !isForeign(inv, sameRepo));
+  const invocations = scan.invocations.filter((inv) => !isGh(inv) || !isForeign(inv, sameRepo)).map(normalized);
   const gh = invocations.filter(isGh);
   const compound = compoundReason(gh);
   // Wrapped writes first and in every mode, so neither the rewrite nor GHX_HOOK_MODE=off lets one through.
@@ -294,6 +393,12 @@ export function decideHookRule(event: unknown, mode: HookMode, enforce = true, o
       out: nudge('deny', `${compound ?? replacementReason(write) ?? ''}${WRITE_DENIED}`.trim()),
       rule: 'wrapped-write',
     };
+  // Raw terminal escape sequences, in every mode too. After wrapped writes, so a wrapped write that also
+  // carries the flag still reports wrapped-write; its own rule, since it is not a write (GHX_HOOK_LOG). Any
+  // repo's gh call, foreign ones included: the risk is to this transcript, and hostile content is likelier
+  // to come from another repo.
+  const escapes = scan.invocations.map(normalized).find((inv) => isGh(inv) && hasAllowEscapes(inv.argv.slice(1)));
+  if (escapes) return { out: nudge('deny', escapesReason(escapes)), rule: 'escape-sequences' };
   if (mode === 'off') return none;
 
   const rewrite = tool === 'Bash' ? rewriteWait(event, input) : null;

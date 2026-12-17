@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { apiShape, isGraphqlMutation, isMutating, isReadAllowed } from '../../../src/gh/guard.ts';
+import { apiPath, apiShape, isGraphqlMutation, isMutating, isReadAllowed, readApiPath } from '../../../src/gh/guard.ts';
 
 const READS: string[][] = [
   ['pr', 'view', '1', '--json', 'title'],
@@ -130,6 +130,79 @@ test('apiShape finds endpoint, method, fields and headers', () => {
   assert.deepEqual(s.fields, { title: 't' });
   assert.deepEqual(s.headers, ['Accept: x']);
   assert.equal(apiShape(['api', 'x', '-f', 'a=b']).method, 'POST');
+});
+
+test('apiShape: the last method wins (pflag); positionals include extras and everything after --', () => {
+  assert.equal(apiShape(['api', '-X', 'GET', '--method=put', 'x']).method, 'PUT');
+  assert.equal(apiShape(['api', '-iXPUT', 'x']).method, 'PUT');
+  assert.deepEqual(apiShape(['api', '-H', 'h: v', 'x']).positionals, ['x']);
+  const s = apiShape(['api', 'a', 'b', '--', '-X', 'c']);
+  assert.ok(s.ambiguous);
+  assert.deepEqual(s.positionals, ['a', 'b', '-X', 'c']);
+});
+
+test('apiPath: one spelling per endpoint', () => {
+  const merge = 'repos/o/r/pulls/1/merge';
+  for (const e of [
+    merge,
+    `/${merge}`,
+    `//${merge}//`,
+    `${merge}?merge_method=squash`,
+    `${merge}#x`,
+    `https://api.github.com/${merge}`,
+    `HTTPS://api.github.com/${merge}/?a=b`,
+    `https://ghe.example.com/api/v3/${merge}`,
+    'repos/o/r/pulls/1/%6Derge',
+  ]) {
+    assert.equal(apiPath(e), merge, e);
+  }
+  assert.equal(apiPath('api/v3/repos/o/r'), 'api/v3/repos/o/r', 'only a URL drops /api/v3');
+  assert.equal(apiPath('repos/o/r/contents/%E0%A4%A'), 'repos/o/r/contents/%E0%A4%A', 'bad escapes stay');
+});
+
+test('readApiPath: escapes, whitespace and dot segments read the way GitHub routes them', () => {
+  const merge = 'repos/o/r/pulls/1/merge';
+  for (const e of [
+    'repos/o/r/pulls/1%20/merge',
+    'repos/o/r/pulls/%201/merge',
+    'repos/o/r/pulls/%091/merge',
+    'repos/o/r/pulls/1%0A/merge',
+    'repos/o/r/pulls/ 1 /merge',
+    'repos/o/r/pulls%2F1%2Fmerge',
+    'repos/o/r/./pulls/1/merge',
+    './repos/o/r/pulls/1/merge',
+    'repos/o/r/pulls/1/%2E/merge',
+    'repos/o/r/pulls/1/merge%2F.',
+    'repos/o/r/pulls/2/../1/merge',
+    'repos/o/r/pulls/2/%2E%2E/1/merge',
+    'repos/evil/x/../../o/r/pulls/1/merge',
+    'https://github.com/evil/x/../../repos/o/r/pulls/1/merge',
+  ]) {
+    assert.deepEqual(readApiPath(e), { path: merge, plain: false }, e);
+  }
+  for (const e of [merge, `/${merge}/`, `https://api.github.com/${merge}?a=b`, `${merge}#x`]) {
+    assert.deepEqual(readApiPath(e), { path: merge, plain: true }, e);
+  }
+  // GHES's api/v3 prefix comes off a full URL after dots and escapes are resolved, in any case.
+  for (const e of [
+    'https://ghe.example.com/api/./v3/repos/o/r/pulls/1/merge',
+    'https://ghe.example.com/x/../api/v3/repos/o/r/pulls/1/merge',
+    'https://ghe.example.com/api%2Fv3/repos/o/r/pulls/1/merge',
+    'https://ghe.example.com/api/v3/./repos/o/r/pulls/1/merge',
+  ]) {
+    assert.deepEqual(readApiPath(e), { path: merge, plain: false }, e);
+  }
+  assert.deepEqual(readApiPath(`https://ghe.example.com/API/V3/${merge}`), { path: merge, plain: true });
+  assert.deepEqual(readApiPath('https://ghe.example.com/api/v3/repos/o/r/pulls/1'), {
+    path: 'repos/o/r/pulls/1',
+    plain: true,
+  });
+  assert.equal(apiPath('api/./v3/repos/o/r'), 'api/v3/repos/o/r', 'only a URL drops api/v3');
+  // Nothing can say where these land.
+  for (const e of ['..', '../repos/o/r', 'repos/../../x', '%2E%2E/x', 'repos/evil%2Fx/../o/r/pulls/1/merge']) {
+    assert.deepEqual(readApiPath(e), { path: undefined, plain: false }, e);
+    assert.equal(apiPath(e), undefined, e);
+  }
 });
 
 test('isGraphqlMutation', () => {
