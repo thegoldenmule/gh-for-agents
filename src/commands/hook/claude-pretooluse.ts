@@ -29,7 +29,8 @@ export default defineCommand({
     'a raw gh write ghx wraps (gh pr merge, gh -R o/r pr create, …) gets permissionDecision deny in every ' +
     'mode, and a gh CI polling loop (Bash or Monitor) or a gh read ghx wraps gets permissionDecision deny ' +
     '(GHX_HOOK_MODE=deny|ask|off; default deny), each naming the ghx replacement. Elsewhere gh calls get no ' +
-    'output. Fails open: any error, unparseable stdin or a missing cwd exits 0 with no output. No gh calls. ' +
+    'output. Fails open (unparseable stdin or a missing cwd exits 0 with no output), except that an internal ' +
+    'error denies a Bash or Monitor command that could name gh. No gh calls. ' +
     'Register it with matcher Bash|Monitor (docs/agents/hooks.md).',
   kind: 'read',
   needs: { repo: 'none', config: 'none' },

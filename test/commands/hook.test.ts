@@ -5,8 +5,17 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
-import { fsRegistry } from '../../src/cli/registry.ts';
-import { decideHook, decideHookRule, type HookOutput, matchesPattern, REPLACES_TABLE } from '../../src/hook/rules.ts';
+import { fsRegistry, staticRegistry } from '../../src/cli/registry.ts';
+import claudePreToolUse from '../../src/commands/hook/claude-pretooluse.ts';
+import {
+  decideHook,
+  decideHookRule,
+  type HookOutput,
+  matchesPattern,
+  REPLACES_TABLE,
+  runHook,
+} from '../../src/hook/rules.ts';
+import { FakeClock } from '../helpers/fake-clock.ts';
 import { runInProcess, SRC_COMMANDS } from '../helpers/harness.ts';
 
 const FIX = join(import.meta.dirname, '..', 'fixtures', 'hook');
@@ -423,6 +432,710 @@ test('a wrapped gh write that carries the flag still reports wrapped-write', () 
   for (const c of ['gh pr merge 1 --allow-escape-sequences', 'gh -R o/r run rerun 5 --allow-escape-sequences']) {
     for (const mode of MODES) assert.equal(rule(c, mode).rule, 'wrapped-write', `${mode}: ${c}`);
   }
+});
+
+// --- bash brace expansion (src/hook/braces.ts) ---
+
+// The scanner took `{pr,merge,1}` as one word, but bash passes gh the words it expands to, so
+// `gh {pr,merge,1} --squash` merged with no reply in any mode, GHX_HOOK_MODE=deny included.
+const BRACED_WRITES = [
+  'gh {pr,merge,1} --squash',
+  'gh pr {merge,1} --squash',
+  'gh api -X PUT repos/o/r/pulls/1/{merge,}',
+  'gh pr merge {1..1}',
+  'gh pr merg{e,} 1',
+  'gh {pr,merge} 1',
+  '{gh,pr,merge,1}',
+  '{gh,} pr merge 1',
+  'gh -R o/r {pr,merge,1}',
+  'gh {-R,o/r,pr,merge,1}',
+  'gh {pr,{merge,1}}',
+  'gh pr {merge,}{,} 1',
+  'gh api -X PUT repos/o/r/pulls/{1..1}/merge',
+  'gh api -X {PUT,} repos/o/r/pulls/1/merge',
+  'gh api {-X,PUT} repos/o/r/pulls/1/merge',
+  'gh api -X PUT repos/o/r/pulls/1/m{e,}rge',
+  'gh {run,rerun,5}',
+  'gh pr {comment,1} --body x',
+  'gh pr {close,1}',
+  'echo ok && gh {pr,merge,1}',
+  'timeout 60 gh {pr,merge,1}',
+  'env X={a,b} gh {pr,merge,1}',
+  `bash -c 'gh {pr,merge,1}'`,
+  'eval gh {pr,merge,1}',
+  'echo "$(gh {pr,merge,1})"',
+];
+
+test('a wrapped write spelled with brace expansion is denied in every mode', () => {
+  for (const c of BRACED_WRITES) {
+    for (const mode of MODES) {
+      const d = rule(c, mode);
+      assert.equal(d.rule, 'wrapped-write', `${mode}: ${c}`);
+      assert.equal(d.out?.hookSpecificOutput.permissionDecision, 'deny', `${mode}: ${c}`);
+    }
+  }
+  assert.equal(
+    reason(rule('gh {pr,merge,1} --squash', 'off').out),
+    'Bash brace expansion turns `gh {pr,merge,1} --squash` into `gh pr merge 1 --squash`. ghx replaces `gh pr merge 1 --squash`. Use: ghx pr merge 1 (policy-checked, pinned to the head SHA).' +
+      ' Raw gh writes that ghx wraps are always denied: the ghx command checks policy, validates input and pins the head SHA (or the run, for run:<id>).',
+  );
+  assert.match(reason(rule('gh api -X PUT repos/o/r/pulls/1/{merge,}', 'deny').out), /use `ghx pr merge`/);
+});
+
+test('the hook binary denies a brace-expanded merge under GHX_HOOK_MODE=off', async () => {
+  for (const c of ['gh {pr,merge,1} --squash', 'gh api -X PUT repos/o/r/pulls/1/{merge,}']) {
+    const { out } = await hook(JSON.stringify(bash(c)), { GHX_HOOK_MODE: 'off' });
+    assert.equal(out?.hookSpecificOutput.permissionDecision, 'deny', c);
+    assert.match(reason(out), /^Bash brace expansion turns `gh /, c);
+  }
+});
+
+test('a brace-expanded gh call is judged as the words bash passes, in every mode', () => {
+  // Each pair: the same decision, rule and all. (gh issue delete is not a write ghx wraps.)
+  for (const [braced, plain] of [
+    ['gh {issue,delete,1} --yes', 'gh issue delete 1 --yes'],
+    ['gh pr {view,1}', 'gh pr view 1'],
+    ['gh {run,view,5} --log', 'gh run view 5 --log'],
+    ['gh pr view {1..1} -R o/r', 'gh pr view 1 -R o/r'],
+    ['gh pr list --state {open,}', 'gh pr list --state open'],
+    ['gh pr merge {1..1} -R nodejs/node', 'gh pr merge 1 -R nodejs/node'],
+  ] as const) {
+    for (const mode of MODES) {
+      const sameRepo = (slug: string) => slug === 'o/r';
+      const a = decideHookRule(bash(braced), mode, true, { sameRepo });
+      const b = decideHookRule(bash(plain), mode, true, { sameRepo });
+      assert.equal(a.rule, b.rule, `${mode}: ${braced}`);
+      assert.equal(a.out?.hookSpecificOutput.permissionDecision, b.out?.hookSpecificOutput.permissionDecision);
+    }
+  }
+});
+
+test('a brace expansion too large to follow, where it decides what runs, is denied in every mode', async () => {
+  const doubling = '{,}'.repeat(11);
+  for (const c of [
+    `gh pr${doubling} {view,merge} 1`,
+    `{gh,pr}${doubling} merge 1`,
+    `gh {pr,merge,1}{,}{,}{,} -R nodejs/node {1..5000}`,
+    'gh {Z..a} pr merge 1',
+  ]) {
+    for (const mode of MODES) {
+      const d = decideHookRule(bash(c), mode, true, { sameRepo: (slug) => slug === 'o/r' });
+      assert.equal(d.rule, 'wrapped-write', `${mode}: ${c}`);
+      assert.match(reason(d.out), /has a brace expansion the hook can't follow/, `${mode}: ${c}`);
+    }
+  }
+  // Not where it can't decide what runs: a long expansion in another command's arguments.
+  assert.equal(rule('echo {1..5000}', 'deny').rule, null);
+  // Without .github/ghx.json, still nothing.
+  assert.equal(decideHookRule(bash(`gh pr${doubling} merge 1`), 'deny', false).rule, null);
+});
+
+test('braces that bash does not expand leave ordinary commands as they were', () => {
+  for (const [c, expected] of [
+    [`gh pr view 1 --jq '{a: .b}'`, 'replaces'],
+    [`gh pr view 1 --json title --jq "{t: .title}"`, 'replaces'],
+    [`gh api graphql -f query='{ viewer { login } }'`, null],
+    [`gh api repos/o/r/pulls/1 --jq '{title: .title, n: .number}'`, null],
+    ['gh pr list --json number --jq .[]', null],
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: a shell parameter expansion
+    ['echo ${HOME} "${PATH}"', null],
+    ['find . -name "*.ts" -exec grep -l x {} \\;', null],
+    ['echo {a,b}', null],
+    ['mkdir -p x/{a,b}', null],
+    ['X={a,b} gh pr list', null],
+  ] as const) {
+    assert.equal(rule(c, 'deny').rule, expected, c);
+    assert.equal(rule(c, 'off').rule, null, c);
+  }
+});
+
+// --- heredocs and command words the shell computes (src/hook/heredoc.ts, src/hook/shell.ts) ---
+
+// Only a delimiter matching [A-Za-z_][\w.-]* was read as one. For any other, the body was lexed as shell
+// code, and an apostrophe in it (`it's`) swallowed the rest of the command, so the merge after it ran.
+const HEREDOC_DELIMS: [string, string][] = [
+  [`'E F'`, 'E F'],
+  [`'EOF!'`, 'EOF!'],
+  ['E+F', 'E+F'],
+  ['1', '1'],
+  [`'1'`, '1'],
+  ['\\$E', '$E'],
+  ['"$E"', '$E'],
+  ['E:F', 'E:F'],
+  ['é', 'é'],
+  [`$'E\\x4fF'`, 'EOF'],
+  [`"E\\F"`, 'E\\F'],
+  [`-'E F'`, 'E F'],
+];
+const heredocMerge = (word: string, end: string) => `cat <<${word}\nit's\n${end}\ngh pr merge 1 --squash #'`;
+
+test('a merge after a heredoc is denied in every mode, whatever the delimiter word', () => {
+  for (const [word, end] of HEREDOC_DELIMS) {
+    const c = heredocMerge(word, end);
+    for (const mode of MODES) {
+      const d = rule(c, mode);
+      assert.equal(d.rule, 'wrapped-write', `${mode}: ${c}`);
+      assert.match(reason(d.out), /ghx replaces `gh pr merge 1 --squash`/, `${mode}: ${c}`);
+    }
+  }
+});
+
+test('a heredoc ends only at a line that is exactly its delimiter, as in bash', () => {
+  for (const c of [
+    // Trailing blanks, or a `)` outside $(…), don't end it: bash reads on, so the merge runs.
+    "cat <<EOF\nEOF \nit's\nEOF\ngh pr merge 1 #'",
+    "cat <<EOF\nEOF)\nit's\nEOF\ngh pr merge 1 #'",
+    // With <<-, leading tabs are stripped from the delimiter line.
+    "cat <<-EOF\n\tit's\n\tEOF\ngh pr merge 1 #'",
+  ]) {
+    for (const mode of MODES) assert.equal(rule(c, mode).rule, 'wrapped-write', `${mode}: ${c}`);
+  }
+});
+
+test('an unquoted heredoc body runs its substitutions; a quoted one does not', () => {
+  for (const mode of MODES) {
+    assert.equal(rule('cat <<EOF\n$(gh pr merge 1)\nEOF', mode).rule, 'wrapped-write', mode);
+    assert.equal(rule('cat <<EOF\n`gh pr merge 1`\nEOF', mode).rule, 'wrapped-write', mode);
+    assert.equal(rule("cat <<'EOF'\n$(gh pr merge 1)\nEOF", mode).rule, null, mode);
+    assert.equal(rule('cat <<E"F"\n$(gh pr merge 1)\nEF', mode).rule, null, mode);
+  }
+});
+
+test('a heredoc the hook cannot read as bash does is denied in every mode', () => {
+  for (const c of [
+    "cat <<'EOF'\nit's\ngh pr merge 1 #'", // no delimiter line
+    'cat <<$(x)\nfoo\n$(x)\necho ok', // a substitution in the delimiter word
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: a shell parameter expansion
+    'cat <<${E}\nfoo\n${E}\necho ok',
+    'cat <<\necho ok', // no word
+  ]) {
+    for (const mode of MODES) {
+      const d = rule(c, mode);
+      assert.equal(d.rule, 'wrapped-write', `${mode}: ${c}`);
+      assert.match(reason(d.out), /heredoc the hook can't read/, `${mode}: ${c}`);
+    }
+  }
+});
+
+test('ordinary heredocs still parse', () => {
+  for (const [c, expected] of [
+    ['cat <<EOF\nhello $USER\nEOF', null],
+    ["cat <<'EOF'\nit's here\nEOF", null],
+    ['cat <<-EOF\n\tx\n\tEOF\necho done', null],
+    ['cat <<EOF\r\nx\r\nEOF\r\n', null],
+    ['cat <<EOF', null],
+    [`gh api graphql --input - <<'EOF'\n{"query": "query { viewer { login } }"}\nEOF`, null],
+    ["git commit -F - <<'EOF'\nfix: it's done\n\ngh pr merge is not run here\nEOF", null],
+    [`git commit -m "$(cat <<'EOF'\nfix: it's done\nEOF\n)"`, null],
+    [`git commit -m "$(cat <<'EOF'\nfix: it's done\nEOF)"`, null],
+    ["x=$(cat <<'EOF'\nit's\nEOF\n)\necho \"$x\"", null],
+    ['echo $((1 << 2)); ((x = 1 << 3)); cat <<< "$x"', null],
+    ["cat <<'EOF'\ngh pr merge 1\nEOF\ngh pr view 1", 'replaces'],
+  ] as const) {
+    assert.equal(rule(c, 'deny').rule, expected, c);
+    assert.equal(rule(c, 'off').rule, null, c);
+  }
+});
+
+// The scanner split words at an unquoted $(…) or backquote, so `g$(:)h` was the commands `g`, `:` and `h`;
+// and it compared a computed command name ($GH) with gh literally. Bash runs gh pr merge 1 for each.
+const COMPUTED_WRITES = [
+  'g`:`h pr merge 1',
+  'g$(:)h pr merge 1',
+  'GH=gh; $GH pr merge 1',
+  '"$GH" pr merge 1',
+  // biome-ignore lint/suspicious/noTemplateCurlyInString: a shell parameter expansion
+  '${GH} pr merge 1',
+  '$(echo gh) pr merge 1',
+  "$'gh' pr merge 1",
+  '/usr/bin/g? pr merge 1',
+  'gh pr $(echo merge) 1',
+  'gh pr m`:`erge 1',
+  'V=merge; gh pr "$V" 1',
+  'gh "$G" merge 1',
+  'gh run $V 5',
+];
+
+test('a command whose name or gh verb the shell computes is denied in every mode when it can be a wrapped write', () => {
+  for (const c of COMPUTED_WRITES) {
+    for (const mode of MODES) {
+      const d = rule(c, mode);
+      assert.equal(d.rule, 'wrapped-write', `${mode}: ${c}`);
+      assert.equal(d.out?.hookSpecificOutput.permissionDecision, 'deny', `${mode}: ${c}`);
+    }
+  }
+  assert.match(reason(rule('g$(:)h pr merge 1', 'deny').out), /^`g\$\(:\)h pr merge 1` runs a command whose name/);
+  assert.match(reason(rule('gh pr "$V" 1', 'deny').out), /the shell computes which gh command runs/);
+});
+
+test('the hook binary denies the heredoc and computed-name repros under GHX_HOOK_MODE=off', async () => {
+  for (const c of [heredocMerge(`'E F'`, 'E F'), 'g`:`h pr merge 1', 'g$(:)h pr merge 1']) {
+    const { out } = await hook(JSON.stringify(bash(c)), { GHX_HOOK_MODE: 'off' });
+    assert.equal(out?.hookSpecificOutput.permissionDecision, 'deny', c);
+  }
+});
+
+test('computed command names that cannot be a wrapped write are left alone', () => {
+  for (const [c, expected] of [
+    ['"$EDITOR" file', null],
+    ['$PYTHON script.py', null],
+    ['$PYTHON $SCRIPT --flag', null],
+    ['"$(npm prefix -g)/bin/ghx" pr merge 12', null],
+    ['$HOME/.local/bin/ghx pr status 1', null],
+    ['gh api "repos/$REPO/pulls" --jq ".[].number"', null],
+    ['gh pr view "$PR" --json title', 'replaces'],
+    ['gh pr view $(git branch --show-current)', 'replaces'],
+    ['gh pr diff "$(gh pr list --json number -q .[0].number)"', null],
+    ['gh run view "$RUN" --log-failed', 'replaces'],
+    ['for f in *.ts; do echo "$f"; done', null],
+    ['echo "$(date)" `whoami`', null],
+  ] as const) {
+    assert.equal(rule(c, 'deny').rule, expected, c);
+  }
+});
+
+// 6000 nested "$( overflowed the lexer's stack on main, and runHook took the throw as allow, so the
+// trailing merge ran in every mode. The lexer now stops reading past 64 levels and says so.
+test('nesting too deep to read is denied when it may name gh, and allowed when it cannot', async () => {
+  const nest = (n: number, inner: string): string => `${'"$('.repeat(n)}${inner}${')"'.repeat(n)}`;
+  const quote = (x: string): string => `'${x.replaceAll("'", `'\\''`)}'`;
+  const bashC = (n: number, inner: string): string => (n === 0 ? inner : `bash -c ${quote(bashC(n - 1, inner))}`);
+  const denied = [
+    `${nest(6000, 'x')}; gh pr merge 1`,
+    `${nest(100_000, 'x')}; gh pr merge 1`,
+    // Past 64 levels the unread text always holds `$(`, which can build a command word: denied with or
+    // without gh, on purpose (no real command nests that deep).
+    `${nest(6000, 'x')}; echo done`,
+    `echo ${nest(65, 'x')} && /usr/bin/gh pr merge 1`,
+    // A script in a script past MAX_DEPTH rescans: unread on main, so the merge ran.
+    `echo ${nest(4, 'gh pr merge 1')}`,
+    `echo ${nest(5, "g''h pr merge 1")}`,
+    bashC(4, 'gh pr merge 1'),
+    // Past the limit, anything that can build a command word fails closed too, not only a literal gh.
+    `echo ${nest(4, "g$'h' pr merge 1 --squash")}`,
+    bashC(4, "g$'h' pr merge 1"),
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: the shell's ${u}, not a template placeholder
+    `echo ${nest(4, 'g${u}h pr merge 1')}`,
+    `echo ${nest(4, "$'\\x67h' pr merge 1")}`,
+    `echo ${nest(4, 'g$(:)h pr merge 1')}`,
+    `echo ${nest(4, 'g`:`h pr merge 1')}`,
+  ];
+  for (const c of denied) {
+    for (const mode of MODES) {
+      const d = rule(c, mode);
+      assert.equal(d.rule, 'wrapped-write', `${mode}: ${c.slice(0, 80)}`);
+    }
+    const { out } = await hook(JSON.stringify(bash(c)), { GHX_HOOK_MODE: 'off' });
+    assert.equal(out?.hookSpecificOutput.permissionDecision, 'deny', c.slice(0, 80));
+  }
+  assert.match(reason(rule(denied[0] as string, 'deny').out), /nested deeper than the hook reads/);
+  for (const c of [
+    `echo ${nest(4, 'echo 1')}`,
+    `gh label list ${nest(4, 'echo 1')}`,
+    `echo ${nest(3, 'gh label list')}`,
+    bashC(3, 'gh label list'),
+  ]) {
+    for (const mode of MODES) assert.equal(rule(c, mode).rule, null, `${mode}: ${c.slice(0, 80)}`);
+  }
+});
+
+// runHook took any internal throw as allow. It now denies a command that mentions gh, and still allows the rest,
+// so a hook bug can't block every Bash call. `decide` stands in for a decideHookRule that throws.
+const boom = (): never => {
+  throw new RangeError('Maximum call stack size exceeded');
+};
+// Any text that could build gh counts: `$`, a backquote, a backslash, a glob character or `{`.
+const BACKSTOP_DENIED = [
+  'gh pr merge 1',
+  'echo hi && /usr/bin/gh pr view 1',
+  "g''h pr merge 1",
+  'ghx pr status 1',
+  "g$'h' pr merge 1",
+  '$GH pr merge 1',
+  'g`:`h pr merge 1',
+  'g\\h pr merge 1',
+  '/usr/bin/g? pr merge 1',
+  'g{h,} pr merge 1',
+];
+const BACKSTOP_ALLOWED = ['ls -la', 'git commit -m "fix: x"', 'npm test'];
+
+test('an internal error in the hook denies a command that mentions gh, in every mode', () => {
+  for (const mode of ['deny', 'ask', 'off']) {
+    for (const command of BACKSTOP_DENIED) {
+      for (const tool_name of ['Bash', 'Monitor']) {
+        const out = runHook(
+          JSON.stringify({ ...bash(command), tool_name, cwd: CONFIGURED }),
+          { GHX_HOOK_MODE: mode },
+          new FakeClock(),
+          boom,
+        );
+        const reply = JSON.parse(out ?? 'null') as HookOutput | null;
+        assert.equal(reply?.hookSpecificOutput?.permissionDecision, 'deny', `${mode} ${tool_name}: ${command}`);
+        assert.match(reply?.hookSpecificOutput?.permissionDecisionReason ?? '', /internal error/);
+      }
+    }
+    for (const command of BACKSTOP_ALLOWED) {
+      const out = runHook(JSON.stringify(bash(command)), { GHX_HOOK_MODE: mode }, new FakeClock(), boom);
+      assert.equal(out, null, `${mode}: ${command}`);
+    }
+  }
+  // Not a Bash or Monitor command, or no event at all: still nothing.
+  const read = { hook_event_name: 'PreToolUse', tool_name: 'Read', tool_input: { file_path: '/x/gh' } };
+  assert.equal(runHook(JSON.stringify(read), {}, new FakeClock(), boom), null);
+  assert.equal(runHook('not json gh pr merge 1', {}, new FakeClock(), boom), null);
+  assert.equal(runHook(JSON.stringify(bash(['gh'] as unknown as string)), {}, new FakeClock(), boom), null);
+});
+
+test('end to end under GHX_HOOK_MODE=off: an internal error denies gh and allows the rest', async () => {
+  const registry = staticRegistry([
+    { ...claudePreToolUse, protocol: (stdin, env, clock) => runHook(stdin, env, clock, boom) },
+  ]);
+  const run = async (command: string) => {
+    const stdin = JSON.stringify({ ...bash(command), cwd: CONFIGURED });
+    const r = await runInProcess(['hook', 'claude-pretooluse'], { stdin, env: { GHX_HOOK_MODE: 'off' }, registry });
+    assert.equal(r.exitCode, 0);
+    return r.stdout === '' ? null : (JSON.parse(r.stdout) as HookOutput);
+  };
+  for (const c of BACKSTOP_DENIED) assert.equal((await run(c))?.hookSpecificOutput?.permissionDecision, 'deny', c);
+  for (const c of BACKSTOP_ALLOWED) assert.equal(await run(c), null, c);
+});
+
+// --- gh run by another command: wrappers, gh among other words, words fed from input ---
+
+// On main the scanner stripped a fixed list of wrappers, and nice/sudo without their value flags: each of
+// these ran the merge in every mode.
+const WRAPPED_RUNS = [
+  'nice -n 5 gh pr merge 1',
+  'nice --adjustment 5 gh pr merge 1',
+  'stdbuf -oL gh pr merge 1',
+  'stdbuf -o L -e L gh pr merge 1',
+  'parallel gh pr merge ::: 1',
+  'parallel -j 2 gh pr merge ::: 1 2',
+  "parallel 'gh pr merge {}' ::: 1",
+  "parallel ::: 'gh pr merge 1'",
+  "env -S 'gh pr merge 1'",
+  "env -S 'gh pr' merge 1",
+  "env --split-string='gh pr merge 1'",
+  "env -iS'gh pr merge 1'",
+  'find . -exec gh pr merge 1 \\;',
+  'find . -name x -execdir gh pr merge 1 {} +',
+  'sudo -u bob gh pr merge 1',
+  // Wrappers the scanner doesn't know, and gh among any command's words.
+  'ionice -c3 gh pr merge 1',
+  'chrt -i 0 /usr/bin/gh api -X PUT repos/o/r/pulls/1/merge',
+  'echo gh pr merge 1',
+  // A word that holds a command line, split on blanks and operators.
+  "ssh host 'gh pr merge 1'",
+  "su -c 'cd x && gh pr merge 1'",
+  "su -c 'cd x;gh pr merge 1'",
+];
+
+test('gh run by another command is judged as the gh call it runs, in every mode', async () => {
+  for (const c of WRAPPED_RUNS) {
+    for (const mode of MODES) assert.equal(rule(c, mode).rule, 'wrapped-write', `${mode}: ${c}`);
+    const { out } = await hook(JSON.stringify(bash(c)), { GHX_HOOK_MODE: 'off' });
+    assert.equal(out?.hookSpecificOutput.permissionDecision, 'deny', c);
+  }
+  assert.match(reason(rule("ssh host 'gh pr merge 1'", 'deny').out), /inside another command's words.*ghx pr merge 1/);
+});
+
+// xargs (and parallel, find -exec) put their input into the gh call, so `echo merge 1 | xargs gh pr` merged.
+const FED_WRITES = [
+  'echo merge 1 | xargs gh pr',
+  'echo pr merge 1 | xargs gh',
+  'echo repos/o/r/pulls/1/merge | xargs gh api',
+  'echo -X PUT | xargs gh api repos/o/r/pulls/1/merge',
+  'xargs -n 2 -P 4 gh pr',
+  'xargs -I{} gh pr {} 1',
+  'xargs -I X gh X merge 1',
+  'find . -exec gh pr {} 1 \\;',
+  'echo merge | parallel gh pr',
+  'parallel gh pr {} 1 ::: merge',
+];
+
+test('a gh call whose command words xargs, parallel or find fill in is denied in every mode', async () => {
+  for (const c of FED_WRITES) {
+    for (const mode of MODES) assert.equal(rule(c, mode).rule, 'wrapped-write', `${mode}: ${c}`);
+    const { out } = await hook(JSON.stringify(bash(c)), { GHX_HOOK_MODE: 'off' });
+    assert.equal(out?.hookSpecificOutput.permissionDecision, 'deny', c);
+  }
+  assert.match(
+    reason(rule('echo merge 1 | xargs gh pr', 'deny').out),
+    /^`xargs gh pr`: xargs supplies gh's command words/,
+  );
+});
+
+// `function NAME` put the name at command position, so the body after it was never read as commands.
+test('the body of `function NAME { … }` is scanned like `NAME() { … }`', () => {
+  for (const c of [
+    'function g { gh "$@"; }; g pr merge 1 --squash',
+    'function g { gh $G merge 1; }; g',
+    'function g { $GH pr merge 1; }; g',
+    'function g() { gh pr merge 1; }; g',
+    'function g {\n  gh pr merge "$1"\n}\ng 1',
+  ]) {
+    for (const mode of MODES) assert.equal(rule(c, mode).rule, 'wrapped-write', `${mode}: ${c}`);
+  }
+  for (const c of ['function g { ls -la; }; g', 'function build { pnpm build; }; build']) {
+    for (const mode of MODES) assert.equal(rule(c, mode).rule, null, `${mode}: ${c}`);
+  }
+});
+
+// Whether or not a call throws inside the hook (on this branch, `g$'h' constructor` did), each of these
+// runs a merge with no literal gh in it, so it is denied.
+test('a throw beside a gh spelled without the letters gh is still denied', async () => {
+  for (const c of ["g$'h' constructor; g$'h' pr merge 1 --squash", '$GH constructor; $GH pr merge 1']) {
+    for (const mode of MODES) {
+      const { out } = await hook(JSON.stringify(bash(c)), { GHX_HOOK_MODE: mode });
+      assert.equal(out?.hookSpecificOutput.permissionDecision, 'deny', `${mode}: ${c}`);
+    }
+  }
+});
+
+// Package runners that run a command (npx, npm exec, pnpm dlx, bun x, …) are wrappers, and their shell-mode
+// strings are scripts. Their script and test forms (npm test, pnpm run x, vitest -t) stay text.
+const RUNNER_WRITES = [
+  'npx gh pr merge 1',
+  'npm exec -- gh pr merge 1',
+  'pnpm dlx gh pr merge 1',
+  'yarn dlx gh pr merge 1',
+  'bun x gh pr merge 1',
+  "bun exec 'gh pr merge 1'",
+  "bun x sh -ec 'gh pr merge 1'",
+  "bunx bash -lc 'gh pr merge 1'",
+  "pnpm exec sh -ec 'gh pr merge 1'",
+  "pnpm --filter app exec bash -lc 'gh pr merge 1'",
+  "pnpm -C dir exec bash -lc 'gh pr merge 1'",
+  "pnpm -c exec 'gh pr merge 1'",
+  "pnpm --shell-mode exec 'gh pr merge 1'",
+  "pnpm exec --shell-mode 'gh pr merge 1'",
+  "yarn exec bash -lc 'gh pr merge 1'",
+  "npx -c 'gh pr merge 1'",
+  "npm exec --call='cd x && gh pr merge 1'",
+  "npm --prefix x exec -- bash -lc 'gh pr merge 1'",
+  "npx concurrently 'npm:build' 'gh pr merge 1'",
+  "npx nodemon --exec 'gh pr merge 1'",
+  "npx bash -lc 'g$(:)h pr merge 1'",
+];
+
+test('package runners that run a command are wrappers, in every mode', async () => {
+  for (const c of RUNNER_WRITES) {
+    for (const mode of MODES) assert.equal(rule(c, mode).rule, 'wrapped-write', `${mode}: ${c}`);
+    const { out } = await hook(JSON.stringify(bash(c)), { GHX_HOOK_MODE: 'off' });
+    assert.equal(out?.hookSpecificOutput.permissionDecision, 'deny', c);
+  }
+  for (const c of [
+    'npm test -- -t "denies gh pr merge"',
+    'npm run test -- -t "gh pr merge"',
+    'pnpm test --grep "gh pr merge"',
+    'pnpm run build',
+    'pnpm -r --filter ./packages/a build',
+    'yarn test -t "gh pr merge"',
+    'bun run test -t "gh pr merge"',
+    'npx vitest -t "gh pr merge"',
+    'bunx vitest -t "gh pr merge"',
+    'npm exec -- vitest -t "gh pr merge"',
+    'pnpm exec tsc --noEmit',
+    'npx prettier --write "src/**/*.ts"',
+    'pnpm dlx create-vite app',
+    'npx concurrently "npm run a" "npm run b"',
+    "bash -lc 'nvm use 24 && node -v'",
+  ]) {
+    for (const mode of MODES) assert.equal(rule(c, mode).rule, null, `${mode}: ${c}`);
+  }
+});
+
+// A shell's options may hold values (`-euo pipefail`: the `o` takes `pipefail`) before the `c` that marks the
+// command string. Reading `pipefail` as the operand dropped the script, so computed and fed gh calls ran.
+const SHELL_OPTION_WRITES = [
+  'bash -euo pipefail -c "g\\$\'h\' pr merge 1"',
+  "bash -euo pipefail -c '$GH pr merge 1'",
+  "bash -euo pipefail -c 'gh $G merge 1'",
+  // biome-ignore lint/suspicious/noTemplateCurlyInString: the shell's ${u}, not a template placeholder
+  "bash -euxo pipefail -c 'g${u}h pr merge 1'",
+  "bash -eo pipefail -c 'g`:`h pr merge 1'",
+  'sh -eo pipefail -c "g\\$\'h\' pr merge 1"',
+  "bash -Eeuo pipefail -c 'gh {pr,merge,1}'",
+  'bash -euo pipefail -c \'f() { gh "$@"; }; f pr merge 1\'',
+  "bash -euo pipefail -c 'echo merge 1 | xargs gh pr'",
+  'bash -euo pipefail -c "bash -c \'gh pr merge 1\'"',
+  'bash -co pipefail "$GH pr merge 1"',
+  'bash -oc pipefail "$GH pr merge 1"',
+  'bash -o errexit -o nounset -c "$GH pr merge 1"',
+  'bash -c -O extglob "$GH pr merge 1"',
+  'bash -c - "$GH pr merge 1"',
+  "bash -c - 'gh pr merge 1'",
+  'bash -c -- "$GH pr merge 1"',
+];
+
+test('a shell command string after option values is still read as a script', async () => {
+  for (const c of SHELL_OPTION_WRITES) {
+    for (const mode of MODES) assert.equal(rule(c, mode).rule, 'wrapped-write', `${mode}: ${c}`);
+    const { out } = await hook(JSON.stringify(bash(c)), { GHX_HOOK_MODE: 'off' });
+    assert.equal(out?.hookSpecificOutput.permissionDecision, 'deny', c);
+  }
+  assert.equal(rule("bash -euo pipefail -c 'gh pr view 1'", 'deny').rule, 'replaces');
+  assert.equal(rule("bash -euo pipefail -c 'while true; do gh pr checks 1; sleep 5; done'", 'deny').rule, 'poll-loop');
+  for (const c of [
+    "bash -euo pipefail -c 'npm ci && npm test'",
+    'bash -o pipefail script.sh',
+    'bash -eux ci.sh',
+    'bash scripts/check.sh -c config.yml',
+    'dash script.sh -c',
+    'bash -s -- arg < x.sh',
+    'sh -c \'echo "$1"\' sh arg',
+  ]) {
+    for (const mode of MODES) assert.equal(rule(c, mode).rule, null, `${mode}: ${c}`);
+  }
+});
+
+// A runner flag the stripper didn't know (pnpm's boolean -w, --reporter silent, npm --omit dev) or a form
+// like `yarn workspace x exec` hid the subcommand, so the command after it was never read.
+const RUNNER_FLAG_WRITES = [
+  "pnpm -w exec sh -ec '$GH pr merge 1'",
+  "pnpm --workspace-root exec sh -ec '$GH pr merge 1'",
+  "pnpm --reporter silent exec sh -ec '$GH pr merge 1'",
+  "pnpm --workspace-concurrency 1 -r exec sh -ec '$GH pr merge 1'",
+  "pnpm --test-pattern x exec sh -ec '$GH pr merge 1'",
+  "npm --omit dev exec -- bash -lc '$GH pr merge 1'",
+  "npm --globalconfig x exec -- sh -ec '$GH pr merge 1'",
+  "yarn workspace x exec sh -ec '$GH pr merge 1'",
+  "yarn workspaces foreach -A exec sh -ec '$GH pr merge 1'",
+  "bun --env-file .env x sh -ec '$GH pr merge 1'",
+  "npx --shell bash -c '$GH pr merge 1'",
+  "npm exec -c 'echo hi' -- sh -ec '$GH pr merge 1'",
+];
+
+test('runner flags the stripper does not know still reach the command', async () => {
+  for (const c of RUNNER_FLAG_WRITES) {
+    for (const mode of MODES) assert.equal(rule(c, mode).rule, 'wrapped-write', `${mode}: ${c}`);
+    const { out } = await hook(JSON.stringify(bash(c)), { GHX_HOOK_MODE: 'off' });
+    assert.equal(out?.hookSpecificOutput.permissionDecision, 'deny', c);
+  }
+  for (const c of [
+    'pnpm -r exec tsc --noEmit',
+    'pnpm --filter app exec vitest -t "gh pr merge"',
+    'yarn workspace app add lodash',
+    'npm -w pkg run build',
+    'pnpm -r --parallel run dev',
+    'npm run test -- --grep exec',
+    'bun x vitest run -t "gh pr merge"',
+  ]) {
+    for (const mode of MODES) assert.equal(rule(c, mode).rule, null, `${mode}: ${c}`);
+  }
+});
+
+// Commands an agent runs, from the security review of #41's corpus: each decides as on main. The
+// intended changes are elsewhere in this file (`echo gh pr merge 1`, `ssh host gh pr merge 1`).
+const CORPUS_STEERED: ReadonlyArray<readonly [string, string]> = [
+  ['gh pr view 12 --json state,mergeable', 'replaces'],
+  ['gh pr checks 12', 'replaces'],
+  ['gh run view 123 --log-failed', 'replaces'],
+  ['watch -n 5 "gh pr checks 12"', 'poll-loop'],
+  ['gh pr view 1 --json body -q .body | grep "gh pr merge"', 'replaces'],
+];
+const CORPUS_ALLOWED = [
+  'git add -A && git commit -m "fix: handle gh auth token refresh"',
+  'git commit -m "deny gh pr merge"',
+  'git commit -m "$(printf "deny gh pr merge")"',
+  "git commit -F - <<'EOF'\nfeat: add gh pr merge wrapper\n\nThe hook now denies raw `gh pr merge`.\nEOF",
+  'git commit -m "$(cat <<\'EOF\'\nfix: deny gh pr merge via xargs\n\nDetails here.\nEOF\n)"',
+  'git grep -n "gh pr merge"',
+  'git diff --name-only origin/main...HEAD | xargs wc -l',
+  'git branch --merged | grep -v main | xargs git branch -d',
+  'npm test -- -t "denies gh pr merge"',
+  'pnpm test --grep "gh pr merge"',
+  'npx vitest -t "gh pr merge"',
+  'node --test --test-name-pattern="gh pr merge" tests/',
+  'pnpm exec tsc --noEmit',
+  'node -e "console.log(\'gh pr merge 1\')"',
+  'python3 -c "print(\'gh pr merge\')"',
+  'echo "gh pr merge is denied by the hook"',
+  "echo 'use ghx pr merge instead of gh pr merge'",
+  'echo "- gh pr merge is blocked" >> NOTES.md',
+  "printf '%s\\n' 'gh pr create --fill' >> cheatsheet.txt",
+  'printf "next: gh pr merge\\n"',
+  'grep -rn "gh pr merge" src/',
+  'rg "gh api" src',
+  "sed -i 's/gh pr merge/ghx pr merge/g' README.md",
+  "awk -F: '/gh/ {print $2}' log.txt",
+  'jq -r \'.[] | select(.state=="OPEN") | .number\' prs.json',
+  'find . -type f -name "*.md" | xargs grep -l "gh pr"',
+  'find src -name "*.test.ts" -exec wc -l {} \\;',
+  'find . -name "*.ts" -exec grep -l "gh" {} +',
+  'mkdir -p src/{hook,cli,util}/__tests__',
+  'cp src/hook/shell.ts{,.orig}',
+  'for i in {1..5}; do echo $i; done',
+  'diff src/a.ts{.orig,}',
+  "cat > notes.md <<'EOF'\n# Notes\nUse `gh pr view` to check status, then `ghx pr merge`.\nEOF",
+  "tee -a NOTES.md <<'EOF'\n- gh pr merge is blocked\nEOF",
+  "python3 - <<'PY'\nimport json\nprint(json.dumps({'gh': 1}))\nPY",
+  'cat <<-EOF\n\tindented\n\tEOF',
+  'cat files.txt | xargs -I{} cp {} backup/',
+  'parallel -j4 "convert {} {.}.png" ::: *.svg',
+  'seq 10 | parallel echo {}',
+  'ls | xargs -P4 -I% sh -c "echo %"',
+  'curl -s https://api.github.com/repos/cli/cli/releases/latest | jq -r .tag_name',
+  'curl -d \'{"body":"please gh pr merge"}\' http://localhost/x',
+  'ssh host "cd /srv/app && git pull && npm ci"',
+  "ssh host 'gh pr view 1'",
+  'docker run --rm -it -v "$PWD:/app" node:24 bash',
+  'sudo -u postgres psql -c "select 1"',
+  'nice -n 10 make -j4',
+  'stdbuf -oL tail -f x.log',
+  'env NODE_ENV=test node t.js',
+  'timeout 60 npm test',
+  'gh pr list --state open',
+  "gh api graphql -f query='query { viewer { login } }'",
+  'GH_PAGER=cat gh pr list',
+  'ghx pr merge 12 --squash',
+  'ghx pr comment 12 --body "LGTM, gh pr merge next"',
+  'echo "$(date) $(whoami)"',
+  'x=$(git rev-parse HEAD); echo "$x"',
+  'diff <(sort a) <(sort b)',
+  'echo ghost > ghost.txt && cat ghost.txt',
+  'docker pull ghcr.io/owner/img:latest',
+  'bash -lc "nvm use 24 && node -v"',
+];
+
+test('a corpus of ordinary agent commands decides as on main', () => {
+  for (const [c, expected] of CORPUS_STEERED) assert.equal(rule(c, 'deny').rule, expected, c);
+  for (const c of CORPUS_ALLOWED) {
+    for (const mode of MODES) assert.equal(rule(c, mode).rule, null, `${mode}: ${c}`);
+  }
+});
+
+test('ordinary wrapped commands, and gh quoted as text, are left alone', () => {
+  for (const c of [
+    'xargs -I{} gh pr diff {}',
+    "find . -name '*.ts' -exec grep -l x {} +",
+    'find . -exec echo {} \\;',
+    'nice make',
+    'nice -n 5 make',
+    'stdbuf -oL make test',
+    "env -S 'make -j4'",
+    'parallel echo ::: a b',
+    "ssh host 'ls -la'",
+    'git commit -m "fix: gh pr merge 1 is denied now"',
+    "grep 'gh pr merge' docs/agents/hooks.md",
+    "rg -n 'gh pr merge 1' docs",
+    'xargs gh --help',
+    'xargs gh pr -h',
+    'ls | xargs gh issue',
+    'echo x | xargs gh api repos/o/r/issues',
+    'echo hi gh pr view 1',
+  ]) {
+    for (const mode of MODES) assert.equal(rule(c, mode).rule, null, `${mode}: ${c}`);
+  }
+});
+
+test('gh among other words is bounded: past 256 calls or 128 words each, it fails closed', () => {
+  assert.equal(rule(`echo ${'gh label list '.repeat(300)}`, 'off').rule, 'wrapped-write');
+  assert.equal(rule(`echo gh label list ${'x '.repeat(200)}`, 'off').rule, 'wrapped-write');
+  assert.equal(rule(`echo ${'gh label list; '.repeat(100)}`, 'off').rule, null);
+  const t = Date.now();
+  rule(`echo ${'gh '.repeat(200_000)}`, 'off');
+  assert.ok(Date.now() - t < 2000, `${Date.now() - t} ms`);
 });
 
 // --- gh api writes to wrapped endpoints, in every spelling (predates #21) ---
