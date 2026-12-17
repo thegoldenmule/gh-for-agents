@@ -230,8 +230,9 @@ export interface IgnoredNotSelected {
 /**
  * Rebuild each rerunnable run from its job list, by job id: `red` is every red job of the latest attempt,
  * `ignored` those ci.ignore matches, `matched` the considered ones --job selects. A run whose list holds no
- * candidate (the rollup was stale) is dropped. A list cut at the page bound may miss an ignored red job
- * the rollup saw: it is added to `ignored` (by job id), so the default never widens to it unwarned. With
+ * candidate (the rollup was stale) is dropped. A list cut at the page bound may miss red jobs the rollup
+ * saw: they are added by job id, ignored ones to `ignored` (so the default never widens to them unwarned)
+ * and considered ones to the candidates (so a hidden failure is neither dropped nor left red unsaid). With
  * --job, also the ignored red jobs it matched (never selected): from the job lists of the runs read, from
  * the rollup for the others.
  */
@@ -247,14 +248,13 @@ export function runJobGroups(
     if (!list) throw new GhxError('INTERNAL', `ci rerun: the jobs of run ${g.runId} were not read.`);
     const red = list.checks.filter(isRedJob).filter((c) => c.runId === g.runId);
     const listed = new Set(red.map((c) => c.jobId));
-    const ignored = [
-      ...red.filter((c) => ignoreRuleFor(c, i.ignore) !== undefined),
-      // Past the page bound: the rollup's ignored red jobs of this run that the list does not hold.
-      ...(list.complete
-        ? []
-        : i.ignoredChecks.filter(isRedJob).filter((c) => c.runId === g.runId && !listed.has(c.jobId))),
-    ];
-    const considered = red.filter((c) => !ignored.includes(c));
+    // Past the page bound: the rollup's red jobs of this run that the list does not hold, by job id. For
+    // run:<id> the rollup is the same cut list, so nothing is added.
+    const hidden = (checks: readonly Check[]) =>
+      list.complete ? [] : checks.filter(isRedJob).filter((c) => c.runId === g.runId && !listed.has(c.jobId));
+    const listedIgnored = red.filter((c) => ignoreRuleFor(c, i.ignore) !== undefined);
+    const ignored = [...listedIgnored, ...hidden(i.ignoredChecks)];
+    const considered = [...red.filter((c) => !listedIgnored.includes(c)), ...hidden(i.checks)];
     const matched = considered.filter((c) => matchesJob(c, i.jobPatterns));
     if (i.jobPatterns.length > 0) notSelected.push(...ignored.filter((c) => matchesJob(c, i.jobPatterns)));
     if (matched.length === 0) continue;
@@ -423,7 +423,7 @@ export interface Widened {
  * rerun a subset of a run. Without them, the only extra jobs are ci.ignore'd ones: the run is rerun as a
  * whole, and rerunning one job at a time by run is the way to leave them red.
  */
-export function widenedMessage(w: Widened, filtered: boolean, repo: RepoRef): string {
+export function widenedMessage(w: Widened, filtered: boolean, ref: string): string {
   const list = w.ignored.join(', ');
   const isAre = w.ignored.length === 1 ? 'is' : 'are';
   if (filtered || w.ignored.length === 0) {
@@ -438,11 +438,14 @@ export function widenedMessage(w: Widened, filtered: boolean, repo: RepoRef): st
   }
   const them = w.ignored.length === 1 ? 'it' : 'them';
   const first = w.selected.slice(0, 1);
+  // The PR target, not run:<id>: run:<id> applies no ci.ignore, so its plain rerun would rerun them unwarned.
+  const byJob = first.map((n) => shellWord(`--job=${n}`)).join(' ');
   return (
     `Run ${w.runId}: its failed jobs are rerun as a whole, so ${list}, which ci.ignore ignores, ${isAre} rerun too ` +
     `(GitHub cannot rerun a subset of a run). To leave ${them} red, rerun one job at a time instead: ` +
-    `${runRerunCommand(repo, w.runId, first)}, then the next once run ${w.runId} completes ` +
-    `(each is another attempt of run ${w.runId} and counts against ci.maxRerunAttempts)${globNote(first)}.`
+    `ghx ci rerun ${ref} ${byJob}, then, once run ${w.runId} completes, ghx ci rerun ${ref} again, which reruns ` +
+    `the one considered failure left alone (with more left, name the next with --job). Each is another attempt ` +
+    `of run ${w.runId} and counts against ci.maxRerunAttempts${globNote(first)}.`
   );
 }
 

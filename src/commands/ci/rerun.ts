@@ -9,7 +9,7 @@
 import { z } from 'zod';
 import { createDiagnoser, DIAGNOSIS_BUDGET_MS, DIAGNOSIS_MAX_JOBS } from '../../ci/diagnose.ts';
 import { wildcard } from '../../ci/flake.ts';
-import { type ActionsRun, fetchRun, listRunJobsBounded } from '../../ci/github.ts';
+import { type ActionsRun, fetchRun, listRunJobsBounded, RUN_JOBS_MAX_PAGES } from '../../ci/github.ts';
 import { assertExpectHead, parseCommandOverrides } from '../../ci/rerun/overrides.ts';
 import {
   classifyRuns,
@@ -103,7 +103,8 @@ export default defineCommand({
     'run widen to all its failed jobs (RERUN_WIDENED), as GitHub cannot rerun a subset. ' +
     '--flaky only jobs with flake evidence (NO_FLAKY_CANDIDATES if none), never widening to a real failure: ' +
     'one job per run at a time, the rest DEFERRED until that run completes (each later rerun is another attempt). ' +
-    "A run's failed jobs are read from the run (by job id), not the check rollup. On a PR, a job ci.ignore " +
+    "A run's failed jobs are read from the run (by job id), not the check rollup; a list cut at the page bound " +
+    "adds the rollup's red jobs and warns RUN_JOBS_TRUNCATED. On a PR, a job ci.ignore " +
     'ignores is never selected, but an ignored failure in the same run still counts: with one other failed job, ' +
     'that job is rerun alone; with two or more, or when --job widens, the ignored one is rerun too ' +
     '(one RERUN_WIDENED per run names it in extra and ignored). --job matching an ignored job in a run not rerun whole warns ' +
@@ -222,8 +223,19 @@ export default defineCommand({
     for (const w of selection.widened) {
       ctx.warn({
         code: 'RERUN_WIDENED',
-        message: widenedMessage(w, filtered, repo),
+        message: widenedMessage(w, filtered, ref),
         details: { runId: w.runId, selected: w.selected, extra: w.extra, ignored: w.ignored },
+      });
+    }
+    // A job list cut at the page bound: `jobs` holds the failed jobs read plus those the rollup shows.
+    const cut = new Set(rerunnable.filter((g) => !g.complete).map((g) => g.runId));
+    for (const a of selection.actions.filter((x) => cut.has(x.runId))) {
+      ctx.warn({
+        code: 'RUN_JOBS_TRUNCATED',
+        message:
+          `Run ${a.runId} has more jobs than ghx reads (${RUN_JOBS_MAX_PAGES * 100}): its failed jobs are those read ` +
+          'plus those the check rollup shows, so jobs may be incomplete.',
+        details: { runId: a.runId },
       });
     }
     // After selection: a run that widens to rerun-failed-jobs reruns its ignored jobs (RERUN_WIDENED's `ignored`).
