@@ -26,7 +26,7 @@ import { isForeign, localRepoSlugs } from './foreign.ts';
 import { logHookEvent } from './log.ts';
 import REPLACES from './replaces.generated.json' with { type: 'json' };
 import { ghxConfigured } from './repo.ts';
-import { type Invocation, isCiWait, isGh, isGhx, scanShell } from './shell.ts';
+import { type Invocation, isCiWait, isGh, isGhx, type ShellScan, scanShell } from './shell.ts';
 import { isSubagent, runWaitAdvice, waitRewrite } from './wait.ts';
 
 export type HookMode = 'ask' | 'deny' | 'off';
@@ -296,6 +296,42 @@ function uncertainReason(inv: Invocation): string {
   return `\`${clip(inv.typed ?? inv.argv)}\` has a brace expansion the hook can't follow (over 1024 words, or a form it does not model), so it can't tell whether bash runs a raw gh write that ghx wraps; it is denied in every mode. Write the words out without braces.`;
 }
 
+const UNREADABLE =
+  'The hook could not read this command, so it cannot tell whether it runs a raw gh write that ghx wraps; it is denied in every mode. Split it into simpler commands.';
+
+const HEREDOC_UNREADABLE =
+  "The command has a heredoc the hook can't read as bash does (a delimiter word with a substitution, a parameter expansion or an odd escape, or a body with no delimiter line), so it can't tell what runs after it; it is denied in every mode. End each heredoc with a line that is exactly its delimiter, such as <<'EOF' … EOF.";
+
+/**
+ * The invocation as gh, when its command name is one the shell computes (`$GH`, `g$(:)h`, `` g`:`h ``, a
+ * glob) and isn't gh or ghx by its last path segment already. Undefined otherwise.
+ */
+function computedGh(inv: Invocation): Invocation | undefined {
+  const head = inv.argv[0];
+  if (head === undefined || isGh(inv) || isGhx(inv) || inv.expanded?.includes(head) !== true) return undefined;
+  return { ...inv, argv: ['gh', ...inv.argv.slice(1)] };
+}
+
+function computedReason(inv: Invocation): string {
+  return `\`${clip(inv.argv)}\` runs a command whose name the shell computes ($…, $(…), a backquote or a glob). If that is gh, it is a raw gh write that ghx wraps, so it is denied in every mode. Name gh or ghx directly.${WRITE_DENIED}`;
+}
+
+/** The groups whose verbs ghx wraps (pr, run): which verb runs decides whether it is a wrapped write. */
+const WRAPPED_GROUPS = new Set([...WRAPPED_WRITES].map((w) => w.split(' ')[0] as string));
+
+/** A gh call whose group, or verb in a wrapped group, the shell computes (`gh pr $V 1`, `gh $G merge 1`). */
+function computedVerb(inv: Invocation): boolean {
+  if (inv.expanded === undefined) return false;
+  const [group, verb] = positionals(inv.argv.slice(1));
+  if (group === undefined) return false;
+  if (inv.expanded.includes(group)) return true;
+  return WRAPPED_GROUPS.has(group) && verb !== undefined && inv.expanded.includes(verb);
+}
+
+function computedVerbReason(inv: Invocation): string {
+  return `\`${clip(inv.argv)}\`: the shell computes which gh command runs ($…, $(…) or a backquote), so the hook can't tell whether it is a raw gh write that ghx wraps; it is denied in every mode. Spell the gh command words out.`;
+}
+
 const WRITE_DENIED =
   ' Raw gh writes that ghx wraps are always denied: the ghx command checks policy, validates input and pins the head SHA (or the run, for run:<id>).';
 
@@ -397,7 +433,13 @@ export function decideHookRule(event: unknown, mode: HookMode, enforce = true, o
 
   if (!enforce) return mode === 'off' || tool !== 'Bash' ? none : (rewriteWait(event, input) ?? none);
 
-  const scan = scanShell(command);
+  let scan: ShellScan;
+  try {
+    scan = scanShell(command);
+  } catch {
+    // The scanner gave up (a stack overflow on deep nesting, say): runHook would fail open, so deny here.
+    return { out: nudge('deny', UNREADABLE), rule: 'wrapped-write' };
+  }
   // A gh call aimed at another repo is judged by that repo, which never opted into ghx here. Judged on the
   // argv as typed: normalizing moves -R, which would hide whether another flag could take it as a value.
   const sameRepo = opts.sameRepo ?? (() => true);
@@ -415,6 +457,17 @@ export function decideHookRule(event: unknown, mode: HookMode, enforce = true, o
   // be a wrapped write, so it is denied the same way, whichever repo it names.
   const unsure = scan.invocations.find((inv) => inv.uncertain);
   if (unsure) return { out: nudge('deny', uncertainReason(unsure)), rule: 'wrapped-write' };
+  // A heredoc the scanner can't read as bash does (src/hook/heredoc.ts): what runs after it is unknown.
+  if (scan.uncertain) return { out: nudge('deny', HEREDOC_UNREADABLE), rule: 'wrapped-write' };
+  // A command name the shell computes (`$GH`, g$(:)h, a backquote, a glob) may be gh: judged as gh.
+  const computed = scan.invocations.find((inv) => {
+    const asGh = computedGh(inv);
+    return asGh !== undefined && !isForeign(asGh, sameRepo) && isWrappedWrite(normalized(asGh));
+  });
+  if (computed) return { out: nudge('deny', computedReason(computed)), rule: 'wrapped-write' };
+  // A gh call whose group or pr/run verb the shell computes (`gh pr $V 1`): which command runs is unknown.
+  const verb = gh.find(computedVerb);
+  if (verb) return { out: nudge('deny', computedVerbReason(verb)), rule: 'wrapped-write' };
   // Raw terminal escape sequences, in every mode too. After wrapped writes, so a wrapped write that also
   // carries the flag still reports wrapped-write; its own rule, since it is not a write (GHX_HOOK_LOG). Any
   // repo's gh call, foreign ones included: the risk is to this transcript, and hostile content is likelier

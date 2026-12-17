@@ -540,6 +540,159 @@ test('braces that bash does not expand leave ordinary commands as they were', ()
   }
 });
 
+// --- heredocs and command words the shell computes (src/hook/heredoc.ts, src/hook/shell.ts) ---
+
+// Only a delimiter matching [A-Za-z_][\w.-]* was read as one. For any other, the body was lexed as shell
+// code, and an apostrophe in it (`it's`) swallowed the rest of the command, so the merge after it ran.
+const HEREDOC_DELIMS: [string, string][] = [
+  [`'E F'`, 'E F'],
+  [`'EOF!'`, 'EOF!'],
+  ['E+F', 'E+F'],
+  ['1', '1'],
+  [`'1'`, '1'],
+  ['\\$E', '$E'],
+  ['"$E"', '$E'],
+  ['E:F', 'E:F'],
+  ['é', 'é'],
+  [`$'E\\x4fF'`, 'EOF'],
+  [`"E\\F"`, 'E\\F'],
+  [`-'E F'`, 'E F'],
+];
+const heredocMerge = (word: string, end: string) => `cat <<${word}\nit's\n${end}\ngh pr merge 1 --squash #'`;
+
+test('a merge after a heredoc is denied in every mode, whatever the delimiter word', () => {
+  for (const [word, end] of HEREDOC_DELIMS) {
+    const c = heredocMerge(word, end);
+    for (const mode of MODES) {
+      const d = rule(c, mode);
+      assert.equal(d.rule, 'wrapped-write', `${mode}: ${c}`);
+      assert.match(reason(d.out), /ghx replaces `gh pr merge 1 --squash`/, `${mode}: ${c}`);
+    }
+  }
+});
+
+test('a heredoc ends only at a line that is exactly its delimiter, as in bash', () => {
+  for (const c of [
+    // Trailing blanks, or a `)` outside $(…), don't end it: bash reads on, so the merge runs.
+    "cat <<EOF\nEOF \nit's\nEOF\ngh pr merge 1 #'",
+    "cat <<EOF\nEOF)\nit's\nEOF\ngh pr merge 1 #'",
+    // With <<-, leading tabs are stripped from the delimiter line.
+    "cat <<-EOF\n\tit's\n\tEOF\ngh pr merge 1 #'",
+  ]) {
+    for (const mode of MODES) assert.equal(rule(c, mode).rule, 'wrapped-write', `${mode}: ${c}`);
+  }
+});
+
+test('an unquoted heredoc body runs its substitutions; a quoted one does not', () => {
+  for (const mode of MODES) {
+    assert.equal(rule('cat <<EOF\n$(gh pr merge 1)\nEOF', mode).rule, 'wrapped-write', mode);
+    assert.equal(rule('cat <<EOF\n`gh pr merge 1`\nEOF', mode).rule, 'wrapped-write', mode);
+    assert.equal(rule("cat <<'EOF'\n$(gh pr merge 1)\nEOF", mode).rule, null, mode);
+    assert.equal(rule('cat <<E"F"\n$(gh pr merge 1)\nEF', mode).rule, null, mode);
+  }
+});
+
+test('a heredoc the hook cannot read as bash does is denied in every mode', () => {
+  for (const c of [
+    "cat <<'EOF'\nit's\ngh pr merge 1 #'", // no delimiter line
+    'cat <<$(x)\nfoo\n$(x)\necho ok', // a substitution in the delimiter word
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: a shell parameter expansion
+    'cat <<${E}\nfoo\n${E}\necho ok',
+    'cat <<\necho ok', // no word
+  ]) {
+    for (const mode of MODES) {
+      const d = rule(c, mode);
+      assert.equal(d.rule, 'wrapped-write', `${mode}: ${c}`);
+      assert.match(reason(d.out), /heredoc the hook can't read/, `${mode}: ${c}`);
+    }
+  }
+});
+
+test('ordinary heredocs still parse', () => {
+  for (const [c, expected] of [
+    ['cat <<EOF\nhello $USER\nEOF', null],
+    ["cat <<'EOF'\nit's here\nEOF", null],
+    ['cat <<-EOF\n\tx\n\tEOF\necho done', null],
+    ['cat <<EOF\r\nx\r\nEOF\r\n', null],
+    ['cat <<EOF', null],
+    [`gh api graphql --input - <<'EOF'\n{"query": "query { viewer { login } }"}\nEOF`, null],
+    ["git commit -F - <<'EOF'\nfix: it's done\n\ngh pr merge is not run here\nEOF", null],
+    [`git commit -m "$(cat <<'EOF'\nfix: it's done\nEOF\n)"`, null],
+    [`git commit -m "$(cat <<'EOF'\nfix: it's done\nEOF)"`, null],
+    ["x=$(cat <<'EOF'\nit's\nEOF\n)\necho \"$x\"", null],
+    ['echo $((1 << 2)); ((x = 1 << 3)); cat <<< "$x"', null],
+    ["cat <<'EOF'\ngh pr merge 1\nEOF\ngh pr view 1", 'replaces'],
+  ] as const) {
+    assert.equal(rule(c, 'deny').rule, expected, c);
+    assert.equal(rule(c, 'off').rule, null, c);
+  }
+});
+
+// The scanner split words at an unquoted $(…) or backquote, so `g$(:)h` was the commands `g`, `:` and `h`;
+// and it compared a computed command name ($GH) with gh literally. Bash runs gh pr merge 1 for each.
+const COMPUTED_WRITES = [
+  'g`:`h pr merge 1',
+  'g$(:)h pr merge 1',
+  'GH=gh; $GH pr merge 1',
+  '"$GH" pr merge 1',
+  // biome-ignore lint/suspicious/noTemplateCurlyInString: a shell parameter expansion
+  '${GH} pr merge 1',
+  '$(echo gh) pr merge 1',
+  "$'gh' pr merge 1",
+  '/usr/bin/g? pr merge 1',
+  'gh pr $(echo merge) 1',
+  'gh pr m`:`erge 1',
+  'V=merge; gh pr "$V" 1',
+  'gh "$G" merge 1',
+  'gh run $V 5',
+];
+
+test('a command whose name or gh verb the shell computes is denied in every mode when it can be a wrapped write', () => {
+  for (const c of COMPUTED_WRITES) {
+    for (const mode of MODES) {
+      const d = rule(c, mode);
+      assert.equal(d.rule, 'wrapped-write', `${mode}: ${c}`);
+      assert.equal(d.out?.hookSpecificOutput.permissionDecision, 'deny', `${mode}: ${c}`);
+    }
+  }
+  assert.match(reason(rule('g$(:)h pr merge 1', 'deny').out), /^`g\$\(:\)h pr merge 1` runs a command whose name/);
+  assert.match(reason(rule('gh pr "$V" 1', 'deny').out), /the shell computes which gh command runs/);
+});
+
+test('the hook binary denies the heredoc and computed-name repros under GHX_HOOK_MODE=off', async () => {
+  for (const c of [heredocMerge(`'E F'`, 'E F'), 'g`:`h pr merge 1', 'g$(:)h pr merge 1']) {
+    const { out } = await hook(JSON.stringify(bash(c)), { GHX_HOOK_MODE: 'off' });
+    assert.equal(out?.hookSpecificOutput.permissionDecision, 'deny', c);
+  }
+});
+
+test('computed command names that cannot be a wrapped write are left alone', () => {
+  for (const [c, expected] of [
+    ['"$EDITOR" file', null],
+    ['$PYTHON script.py', null],
+    ['$PYTHON $SCRIPT --flag', null],
+    ['"$(npm prefix -g)/bin/ghx" pr merge 12', null],
+    ['$HOME/.local/bin/ghx pr status 1', null],
+    ['gh api "repos/$REPO/pulls" --jq ".[].number"', null],
+    ['gh pr view "$PR" --json title', 'replaces'],
+    ['gh pr view $(git branch --show-current)', 'replaces'],
+    ['gh pr diff "$(gh pr list --json number -q .[0].number)"', null],
+    ['gh run view "$RUN" --log-failed', 'replaces'],
+    ['for f in *.ts; do echo "$f"; done', null],
+    ['echo "$(date)" `whoami`', null],
+  ] as const) {
+    assert.equal(rule(c, 'deny').rule, expected, c);
+  }
+});
+
+// A scanner exception made runHook fail open; e.g. 6000 nested "$( overflowed the stack on main.
+test('a command the scanner cannot read is denied, not allowed', async () => {
+  const deep = `${'"$('.repeat(6000)}x${')"'.repeat(6000)}; gh pr merge 1`;
+  for (const mode of MODES) assert.equal(rule(deep, mode).rule, 'wrapped-write', mode);
+  const { out } = await hook(JSON.stringify(bash(deep)), { GHX_HOOK_MODE: 'off' });
+  assert.equal(out?.hookSpecificOutput.permissionDecision, 'deny');
+});
+
 // --- gh api writes to wrapped endpoints, in every spelling (predates #21) ---
 
 // The hook matched the replaces pattern `gh api -X PUT repos/{owner}/{repo}/pulls/{n}/merge` literally, so
