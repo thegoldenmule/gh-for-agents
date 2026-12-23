@@ -1045,3 +1045,90 @@ test('"$@", "${a[@]}" and xargs split into more arguments too, so they hide the 
   }
   assert.ok(performance.now() - t < 2000, `${Math.round(performance.now() - t)} ms`);
 });
+
+// --- With the brace-expanding scanner (#41) ---
+
+test("$'…' is decoded before brace expansion and before the gh words are read", () => {
+  assertStopped("gh {issue,$'delete',1}", {}, /gh issue delete/);
+  assertStopped("gh issue $'\\x64elete' 1", {}, /gh issue delete/);
+  assertWrapped("gh api graphql -f query={$'mutation{mergePullRequest(input:{}){x}}',x}", {}, /ghx pr merge/);
+  // Quoted, `$'…'` braces are text: bash passes `{issue,delete,1}`, which gh does not know.
+  assertSilent("gh $'{issue,delete,1}'");
+  // `$'a\''` is `a'`, so the braces after it are unquoted and do expand.
+  assert.deepEqual(scanShell("gh $'a\\''{x,y}").invocations[0]?.argv, ['gh', "a'x", "a'y"]);
+  // A NUL makes the decoding uncertain: the brace word is not followed, and a gh call fails closed.
+  assert.equal(scanShell("gh $'\\0'{pr,merge,1}").invocations[0]?.uncertain, true);
+});
+
+test('a word brace expansion made counts as split; gh placeholders do not', () => {
+  const inv = scanShell('gh api graphql -F {owner=x,--input=b.json} -f query=q').invocations[0];
+  assert.deepEqual(inv?.split, ['owner=x', '--input=b.json']);
+  assertStopped(`gh api graphql -F {owner=x,--input=b.json} -f query='query{a}'`, {}, /--input/);
+  assert.equal(scanShell('gh api repos/{owner}/{repo}/pulls').invocations[0]?.split, undefined);
+  assertStopped('gh {issue,delete,1}', {}, /brace expansion turns/);
+  assertSilent('gh issue {view,1}');
+  assertSilent('gh {issue,delete,1} -R other/x', { sameRepo: (s) => s === 'o/r' });
+});
+
+test('a command name the shell computes is judged as gh by the unlisted-write rule too', () => {
+  for (const c of [
+    '$GH issue delete 1',
+    '"$GH" issue close 1',
+    'g$(:)h issue delete 1',
+    '$GH api -X DELETE repos/o/r/x',
+  ]) {
+    assertStopped(c, {}, /name the shell computes/);
+  }
+  assertStopped('$GH run cancel 5', { allow: [] });
+  assertSilent('$GH run cancel 5', { allow: ['gh run cancel'] });
+  for (const c of ['$GH issue view 1', '$PYTHON $SCRIPT --flag', '"$EDITOR" file', '[ "$(git rev-parse HEAD)" = x ]']) {
+    assertSilent(c);
+  }
+  assertSilent('$GH issue delete 1 -R other/x', { sameRepo: (s) => s === 'o/r' });
+});
+
+test('a verb the shell computes under issue or workflow is a write the hook cannot read', () => {
+  for (const c of ['gh issue $V 1', 'gh issue "$V" 1', 'gh issue $(echo delete) 1', 'gh workflow `echo run` ci.yml']) {
+    assertStopped(
+      c,
+      { allow: ['gh issue delete', 'gh workflow run'] },
+      /verb the shell computes.*No hook\.allowWrites entry/,
+    );
+  }
+  assertSilent('gh issue $V --help');
+  assertSilent('gh issue view "$N"');
+});
+
+test('words xargs, parallel or find -exec feed in are read as a shell expansion', () => {
+  for (const c of [
+    'echo delete 1 | xargs gh issue',
+    'xargs -I{} gh issue {} 1',
+    'xargs -I list gh issue list',
+    'parallel gh issue {} 1 ::: close',
+    'find . -exec gh issue {} \\;',
+    'echo x | xargs gh api repos/o/r/issues',
+    'xargs -I{} gh api graphql -f query={}',
+  ]) {
+    assertStopped(c, {}, /from its input/);
+  }
+  for (const c of [
+    'xargs -n1 gh issue view',
+    'xargs -I{} gh issue view {}',
+    'xargs -I{} gh api repos/o/r/pulls/{}',
+    'parallel gh issue view {} ::: 1 2',
+    "find . -name '*.ts' -exec grep -l gh {} +",
+  ]) {
+    assertSilent(c);
+  }
+  assertSilent('xargs gh issue -R other/x', { sameRepo: (s) => s === 'o/r' });
+  // An allowlisted verb still runs when only its arguments come from input.
+  assertSilent('xargs gh run cancel', { allow: ['gh run cancel'] });
+});
+
+test('gh among another command’s words: only a write the hook can name is stopped', () => {
+  assertStopped("ssh host 'gh issue delete 1'", {}, /another command's words/);
+  assertStopped('ionice -c3 gh api -X DELETE repos/o/r/issues/1', {}, /another command's words/);
+  assertSilent(`curl -d '{"body":"please gh issue delete"}' http://localhost/x`);
+  assertSilent("ssh host 'gh issue view 1'");
+  assertSilent("ssh host 'gh issue delete 1 -R other/x'", { sameRepo: (s) => s === 'o/r' });
+});
