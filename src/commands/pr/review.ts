@@ -82,7 +82,11 @@ export default defineCommand({
   positionals: ['pr'],
   needs: { repo: 'inferred', config: 'none' },
   jsonInput: 'required',
-  replaces: ['gh pr review'],
+  replaces: [
+    'gh pr review',
+    'gh api -X POST repos/{o}/{r}/pulls/{n}/reviews',
+    'gh api -X POST repos/{o}/{r}/pulls/{n}/comments',
+  ],
   examples: [
     {
       argv: 'ghx pr review octo/demo#7 --input -',

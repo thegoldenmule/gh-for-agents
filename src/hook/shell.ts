@@ -18,10 +18,19 @@ export interface Invocation {
   /** The words as typed, when brace expansion changed them: ['gh', '{pr,merge,1}', '--squash']. */
   typed?: string[];
   /**
-   * The words (as in argv) the shell still rewrites: a `$`, backquote or `$(…)` outside single quotes, or an
-   * unquoted glob character. Their argv text is not what the program receives. Absent when there are none.
+   * The words (as in argv) the shell still rewrites: a `$`, backquote or `$(…)` outside single quotes, a `\`
+   * inside double quotes that bash keeps, an unquoted glob character or a leading tilde. Their argv text is
+   * not what the program receives. Absent when there are none.
    */
   expanded?: string[];
+  /**
+   * The words (as in argv) the shell may split into several, or into none: an unquoted `$` expansion,
+   * `$(…)` or backquote, an unquoted glob (`*`, `?`, `[`), a word brace expansion made (`{a,b}`, `{1..3}`),
+   * or `"$@"` and a `"${…}"` that starts with `!` or holds an `@` (`"${a[@]}"`, `"${!y}"`), which may split
+   * even in double quotes. `X='o --input b.json'` makes `-F owner=$X` three words. Absent when there are
+   * none. Words a wrapper feeds in (`fed`) show in no word here.
+   */
+  split?: string[];
   /**
    * A brace expansion in it was too large or too odd to follow, and it is a gh call, a shell or eval, or the
    * expansion is in the words that pick its command: argv may not be what bash runs. The hook fails closed.
@@ -96,6 +105,8 @@ interface Token {
   readonly rawSize: number;
   /** Nothing in it is left for the shell to expand: no `$`, backquote, `$(…)` or glob outside single quotes. */
   literal: boolean;
+  /** The shell may make several words of it, or none (Invocation.split). */
+  splits: boolean;
 }
 
 /** A token that slices its source text only when it is read. */
@@ -105,6 +116,7 @@ class SourceToken implements Token {
   readonly lead: string;
   readonly subs: string[];
   readonly literal: boolean;
+  readonly splits: boolean;
   readonly #src: string;
   readonly #from: number;
   readonly #to: number;
@@ -114,6 +126,7 @@ class SourceToken implements Token {
     lead: string,
     subs: string[],
     literal: boolean,
+    splits: boolean,
     src: string,
     from: number,
     to: number,
@@ -123,6 +136,7 @@ class SourceToken implements Token {
     this.lead = lead;
     this.subs = subs;
     this.literal = literal;
+    this.splits = splits;
     this.#src = src;
     this.#from = from;
     this.#to = to;
@@ -264,13 +278,126 @@ function backquoteEnd(src: string, j: number): number {
   return Math.min(k, src.length);
 }
 
+const SIMPLE_ESCAPES: Readonly<Record<string, string>> = {
+  a: '\x07',
+  b: '\b',
+  e: '\x1b',
+  E: '\x1b',
+  f: '\f',
+  n: '\n',
+  r: '\r',
+  t: '\t',
+  v: '\v',
+  '\\': '\\',
+  "'": "'",
+  '"': '"',
+  '?': '?',
+};
+
+/**
+ * The body of a bash `$'…'` word from `start` (just past the opening quote) to its closing quote, decoded
+ * as bash does. Like bash, it finds the word's end first (a backslash skips the next character; the first
+ * other `'` closes it), then decodes that body: \a \b \e \E \f \n \r \t \v \\ \' \" \?, \NNN octal,
+ * \xHH, \uHHHH, \UHHHHHHHH and \cX; any other backslash stays. `end` is the closing quote's index (or
+ * src.length when there is none). `certain` is false when the result depends on the shell (a NUL, which
+ * ends the word in bash, or a code point out of range), so the caller treats the word as one the shell
+ * rewrites.
+ */
+export function ansiC(src: string, start: number): { text: string; end: number; certain: boolean } {
+  let end = start;
+  while (end < src.length && src[end] !== "'") end += src[end] === '\\' ? 2 : 1;
+  end = Math.min(end, src.length);
+  const body = src.slice(start, end);
+  let text = '';
+  let certain = true;
+  let i = 0;
+  const hex = (from: number, max: number): string => {
+    let j = from;
+    while (j < from + max && j < body.length && /[0-9A-Fa-f]/.test(body[j] as string)) j++;
+    return body.slice(from, j);
+  };
+  while (i < body.length) {
+    const c = body[i] as string;
+    if (c !== '\\' || i + 1 >= body.length) {
+      text += c;
+      i++;
+      continue;
+    }
+    const e = body[i + 1] as string;
+    let code: number | undefined;
+    let used = 2;
+    if (Object.hasOwn(SIMPLE_ESCAPES, e)) {
+      text += SIMPLE_ESCAPES[e];
+      i += 2;
+      continue;
+    }
+    if (/[0-7]/.test(e)) {
+      let j = i + 1;
+      while (j < i + 4 && j < body.length && /[0-7]/.test(body[j] as string)) j++;
+      code = Number.parseInt(body.slice(i + 1, j), 8) & 0xff;
+      used = j - i;
+    } else if (e === 'x' || e === 'u' || e === 'U') {
+      const digits = hex(i + 2, e === 'x' ? 2 : e === 'u' ? 4 : 8);
+      if (digits !== '') {
+        code = Number.parseInt(digits, 16);
+        used = 2 + digits.length;
+      }
+    } else if (e === 'c' && i + 2 < body.length) {
+      // \cX is control-X; \c? is DEL; \c\\ is control-backslash and takes both backslashes. A \c that
+      // ends the body stays as written.
+      const x = body[i + 2] as string;
+      code = x === '?' ? 0x7f : x.toUpperCase().charCodeAt(0) & 0x1f;
+      used = x === '\\' && body[i + 3] === '\\' ? 4 : 3;
+    }
+    if (code === undefined) {
+      text += c + e;
+      i += 2;
+      continue;
+    }
+    if (code === 0 || code > 0x10ffff) certain = false;
+    else text += String.fromCodePoint(code);
+    i += used;
+  }
+  return { text, end, certain };
+}
+
+/**
+ * A test for the `$` at `j`, inside double quotes: does it still expand to several words? `"$@"` does, and
+ * so may any `${…}` that starts with `!` (indirection: `y='a[@]'; "${!y}"`) or holds an `@` before its
+ * closing `}` (`"${@:1}"`, `"${a[@]}"`, `"${!prefix@}"`), whatever the name's length. `"$*"`, `"${a[*]}"`
+ * and `"$x"` join into one. Over-matching is fine. The next `}` and `@` are cached, so every `${` in
+ * `src` together costs one pass.
+ */
+function quotedSplitter(src: string): (j: number) => boolean {
+  let close = -2;
+  let at = -2;
+  const next = (cached: number, ch: string, from: number): number => {
+    if (cached === -1 || cached >= from) return cached;
+    return src.indexOf(ch, from);
+  };
+  return (j) => {
+    if (src[j + 1] === '@') return true;
+    if (src[j + 1] !== '{') return false;
+    if (src[j + 2] === '!') return true;
+    close = next(close, '}', j + 2);
+    at = next(at, '@', j + 2);
+    return at !== -1 && (close === -1 || at < close);
+  };
+}
+
 /**
  * Split into simple commands, noting pipes. Heredoc bodies are data on the command they feed, not commands.
  * An unquoted `$(…)` or backquote stays part of the word that holds it (`g$(:)h`), and the commands inside
  * it are listed after the command around it. `nested` lexes the inside of a `$(` from `start` and stops at
  * its unmatched `)`.
  */
-function segments(src: string, start = 0, nested = false, level = 0): Lexed {
+function segments(
+  src: string,
+  start = 0,
+  nested = false,
+  level = 0,
+  splitsInQuotes: (j: number) => boolean = quotedSplitter(src),
+): Lexed {
   const segs: Segment[] = [];
   const open: Level[] = [];
   let seg: Segment = { tokens: [], heredocs: [], expands: [] };
@@ -279,8 +406,53 @@ function segments(src: string, start = 0, nested = false, level = 0): Lexed {
   let subs: string[] = [];
   let quoted = false;
   let literal = true;
+  let splits = false;
   let inToken = false;
   let pipe = false;
+  /** The last bracket scan: from `scanFrom`, it reached `scanTo`, which closes a bracket when `scanHit`. */
+  let scanFrom = -1;
+  let scanTo = -1;
+  let scanHit = false;
+  /**
+   * Does the unquoted `[` at `i` start a glob bracket expression: an unquoted `]` after it in the word, past a
+   * leading `!`/`^` and a first `]` (which bash reads as a member)? `labels[]=x` and `labels[]="$X"` are not
+   * one. A `$` (but `$'…'`) or backquote on the way counts as one (the word splits anyway). Scans are reused while `i`
+   * moves forward within one, so every `[` of a word together costs one pass.
+   */
+  const bracketGlob = (i: number): boolean => {
+    let j = i + 1;
+    if (src[j] === '!' || src[j] === '^') j++;
+    if (src[j] === ']') j++;
+    if (j >= scanFrom && j <= scanTo) return scanHit;
+    scanFrom = j;
+    let k = j;
+    for (;;) {
+      const ch = src[k];
+      if (ch === undefined || /[\s;|&()<>]/.test(ch)) {
+        scanHit = false;
+        break;
+      }
+      if (ch === '$' && src[k + 1] === "'") {
+        k = ansiC(src, k + 2).end + 1;
+        continue;
+      }
+      if (ch === ']' || ch === '$' || ch === '`') {
+        scanHit = true;
+        break;
+      }
+      if (ch === '\\') k += 2;
+      else if (ch === "'") {
+        const e = src.indexOf("'", k + 1);
+        k = e === -1 ? src.length : e + 1;
+      } else if (ch === '"') {
+        k++;
+        while (k < src.length && src[k] !== '"') k += src[k] === '\\' ? 2 : 1;
+        k++;
+      } else k++;
+    }
+    scanTo = Math.min(k, src.length);
+    return scanHit;
+  };
   let uncertain = false;
   let deep = false;
   let pending: Heredoc[] = [];
@@ -293,13 +465,14 @@ function segments(src: string, start = 0, nested = false, level = 0): Lexed {
   };
   const endToken = (): void => {
     if (inToken) {
-      seg.tokens.push(new SourceToken(cur, quoted, quoted ? lead : cur, subs, literal, src, tokStart, tokEnd));
+      seg.tokens.push(new SourceToken(cur, quoted, quoted ? lead : cur, subs, literal, splits, src, tokStart, tokEnd));
     }
     cur = '';
     lead = '';
     subs = [];
     quoted = false;
     literal = true;
+    splits = false;
     inToken = false;
   };
   const endSeg = (): void => {
@@ -325,6 +498,7 @@ function segments(src: string, start = 0, nested = false, level = 0): Lexed {
     subs = [];
     quoted = false;
     literal = true;
+    splits = false;
     inToken = false;
   };
   /** Close the substitution `level` at `at`: back in the word around it, which now holds its text. */
@@ -344,6 +518,8 @@ function segments(src: string, start = 0, nested = false, level = 0): Lexed {
     tokStart = o.inToken ? o.tokStart : level.start;
     inToken = true;
     literal = false;
+    // Unquoted, its output is split into words (and globbed).
+    splits = true;
   };
   const lexed = (end: number): Lexed => ({ segs: segs.filter((x) => x.tokens.length > 0), pipe, end, uncertain, deep });
   for (let i = start; i < src.length; i++) {
@@ -364,6 +540,16 @@ function segments(src: string, start = 0, nested = false, level = 0): Lexed {
       }
       continue;
     }
+    if (c === '$' && next === "'") {
+      // ANSI-C quoting: bash decodes it as it reads the word, so the word stays literal once decoded,
+      // unless the decoding is uncertain.
+      const q = ansiC(src, i + 2);
+      quote();
+      cur += q.text;
+      if (!q.certain) literal = false;
+      i = q.end;
+      continue;
+    }
     if (c === "'") {
       const end = src.indexOf("'", i + 1);
       const stop = end === -1 ? src.length : end;
@@ -377,15 +563,19 @@ function segments(src: string, start = 0, nested = false, level = 0): Lexed {
       let j = i + 1;
       while (j < src.length && src[j] !== '"') {
         if (src[j] === '\\' && j + 1 < src.length) {
+          // bash drops the backslash only before $ ` " \ and a newline; this scanner always does.
+          if (!'$`"\\\n'.includes(src[j + 1] as string)) literal = false;
           cur += src[j + 1];
           j += 2;
           continue;
         }
         if (src[j] === '$' || src[j] === '`') literal = false;
+        if (src[j] === '$' && splitsInQuotes(j)) splits = true;
         // "$(…)" and "`…`" run their script; its quotes and heredocs are its own.
         if (src[j] === '$' && src[j + 1] === '(' && src[j + 2] !== '(') {
           // One stack frame per level: past LEX_DEPTH, stop reading and say so (never a stack overflow).
-          const inner = level < LEX_DEPTH ? segments(src, j + 2, true, level + 1) : undefined;
+          // The same splitter: positions only move forward, through the substitution and on past it.
+          const inner = level < LEX_DEPTH ? segments(src, j + 2, true, level + 1, splitsInQuotes) : undefined;
           if (inner === undefined || inner.deep) {
             deep = true;
             return lexed(src.length);
@@ -485,8 +675,11 @@ function segments(src: string, start = 0, nested = false, level = 0): Lexed {
       endSeg();
       continue;
     }
-    // Unquoted: parameter expansion and globs are the shell's to rewrite.
-    if (c === '$' || c === '*' || c === '?' || c === '[') literal = false;
+    // Unquoted: parameter expansion and globs are the shell's to rewrite and split; a leading tilde, to rewrite.
+    if (c === '$' || c === '*' || c === '?' || c === '[') {
+      literal = false;
+      if (!splits) splits = c !== '[' || bracketGlob(i);
+    } else if (c === '~' && !inToken) literal = false;
     cur += c;
     inToken = true;
   }
@@ -544,6 +737,36 @@ function relex(word: string): Token[] | undefined {
 }
 
 /**
+ * A word's source text with each `$'…'` outside other quotes replaced by the single-quoted text it decodes
+ * to, as bash's parser does before any expansion: `$'a\\'{b,c}'` is all quoted, so no brace expands in
+ * it. `$(…)` and backquotes are left as they are (brace expansion skips them). Undefined when a decoding
+ * is uncertain (ansiC).
+ */
+function ansiQuoted(raw: string): string | undefined {
+  let out = '';
+  let from = 0;
+  let double = false;
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw[i];
+    if (c === '\\') i++;
+    else if (c === '"') double = !double;
+    else if (c === "'" && !double) {
+      const end = raw.indexOf("'", i + 1);
+      i = end === -1 ? raw.length : end;
+    } else if (c === '`') i = backquoteEnd(raw, i);
+    else if (c === '$' && raw[i + 1] === '(') i = segments(raw, i + 2, true).end;
+    else if (c === '$' && raw[i + 1] === "'" && !double) {
+      const q = ansiC(raw, i + 2);
+      if (!q.certain) return undefined;
+      out += `${raw.slice(from, i)}'${q.text.replaceAll("'", "'\\''")}'`;
+      i = q.end;
+      from = i + 1;
+    }
+  }
+  return from === 0 ? raw : out + raw.slice(from);
+}
+
+/**
  * A word after bash's brace expansion (src/hook/braces.ts): the word itself when nothing expands, else one
  * token per word bash makes of it (an empty one makes none). `sure` is false when the expansion was cut
  * short or not modeled; the tokens are then the first words, or the word as typed.
@@ -554,8 +777,11 @@ function braced(t: Token): { tokens: Token[]; sure: boolean } {
   braceBudget.work -= t.rawSize;
   if (braceBudget.work < 0) return { tokens: [t], sure: false };
   // bash removes line continuations first; only trailing ones are modeled.
-  const raw = t.raw.replace(/(?:\\\n)+$/, '');
-  if (raw.includes('\\\n')) return { tokens: [t], sure: false };
+  const typed = t.raw.replace(/(?:\\\n)+$/, '');
+  if (typed.includes('\\\n')) return { tokens: [t], sure: false };
+  // `$'…'` is decoded first: bash brace-expands the quoted text it stands for.
+  const raw = typed.includes("$'") ? ansiQuoted(typed) : typed;
+  if (raw === undefined) return { tokens: [t], sure: false };
   const cap = Math.max(1, Math.min(BRACE_WORDS, braceWords));
   const r = braceExpand(raw, cap, braceBudget, (text, from) => segments(text, from, true).end);
   braceWords -= r.words.length;
@@ -1026,6 +1252,9 @@ export function scanShell(command: string, depth = 0): ShellScan {
     if (origin.size > 0 && rest.some((t) => origin.has(t))) inv.typed = typed(rest);
     const expanded = rest.filter((t) => !t.literal).map((t) => t.text);
     if (expanded.length > 0) inv.expanded = expanded;
+    // A word brace expansion made splits too: the hook reads the words bash passes, but not as typed.
+    const split = rest.filter((t) => t.splits || origin.has(t)).map((t) => t.text);
+    if (split.length > 0) inv.split = split;
     if (fed !== undefined) inv.fed = fed;
     out.invocations.push(inv);
     let covered = NONE;

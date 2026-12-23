@@ -9,6 +9,7 @@ import { CiSection } from './sections/ci.ts';
 import { ComponentsRecord, ComponentsSection } from './sections/components.ts';
 import { CreateSection } from './sections/create.ts';
 import { DataSection } from './sections/data.ts';
+import { HookSection } from './sections/hook.ts';
 import { MergeSection } from './sections/merge.ts';
 import { RenderSection } from './sections/render.ts';
 import { TitleSection } from './sections/title.ts';
@@ -29,6 +30,7 @@ export const ConfigSchema = z.strictObject({
   ci: CiSection,
   trust: TrustSection,
   bots: BotsSection,
+  hook: HookSection.optional(),
 });
 
 export type GhxConfig = z.output<typeof ConfigSchema>;

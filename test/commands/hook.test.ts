@@ -278,7 +278,7 @@ test('bash-gh-pr-view.json: deny, quoting the exact replacement', async () => {
 });
 
 /** The wrapped gh writes (hooks.md deny list) and gh api writes to a wrapped endpoint. */
-const WRITE = /gh (pr (create|edit|ready|merge|comment|review|close)|run rerun|api -X PUT)\b/;
+const WRITE = /gh (pr (create|edit|ready|merge|comment|review|close)|run rerun|api -X (PUT|POST|PATCH))\b/;
 
 test('wrapped gh commands, including piped and chained ones, name their replacement', () => {
   const cases: [string, RegExp][] = [
@@ -624,7 +624,8 @@ test('ordinary heredocs still parse', () => {
     ['cat <<-EOF\n\tx\n\tEOF\necho done', null],
     ['cat <<EOF\r\nx\r\nEOF\r\n', null],
     ['cat <<EOF', null],
-    [`gh api graphql --input - <<'EOF'\n{"query": "query { viewer { login } }"}\nEOF`, null],
+    // A GraphQL body from --input is not provably a query: the unlisted-write rule, by mode.
+    [`gh api graphql --input - <<'EOF'\n{"query": "query { viewer { login } }"}\nEOF`, 'unwrapped-write'],
     ["git commit -F - <<'EOF'\nfix: it's done\n\ngh pr merge is not run here\nEOF", null],
     [`git commit -m "$(cat <<'EOF'\nfix: it's done\nEOF\n)"`, null],
     [`git commit -m "$(cat <<'EOF'\nfix: it's done\nEOF)"`, null],
@@ -1121,11 +1122,14 @@ test('ordinary wrapped commands, and gh quoted as text, are left alone', () => {
     "rg -n 'gh pr merge 1' docs",
     'xargs gh --help',
     'xargs gh pr -h',
-    'ls | xargs gh issue',
-    'echo x | xargs gh api repos/o/r/issues',
     'echo hi gh pr view 1',
   ]) {
     for (const mode of MODES) assert.equal(rule(c, mode).rule, null, `${mode}: ${c}`);
+  }
+  // Not wrapped writes, but input can make them writes (a verb, `-X DELETE`): the unlisted-write rule, by mode.
+  for (const c of ['ls | xargs gh issue', 'echo x | xargs gh api repos/o/r/issues']) {
+    assert.equal(rule(c, 'deny').rule, 'unwrapped-write', c);
+    assert.equal(rule(c, 'off').rule, null, c);
   }
 });
 
@@ -1213,7 +1217,9 @@ test('reads of those endpoints stay reads; another endpoint or a foreign repo is
   }
   // GET comments is still the pr feedback suggestion, by mode.
   assert.equal(rule('gh api --method GET /repos/o/r/issues/12/comments', 'ask').rule, 'replaces');
-  assert.equal(rule('gh api -X PUT repos/o/r/pulls/1/merged', 'deny').rule, null);
+  // Another endpoint is not a wrapped write, but every gh api write is stopped by mode (unwrapped-write).
+  assert.equal(rule('gh api -X PUT repos/o/r/pulls/1/merged', 'deny').rule, 'unwrapped-write');
+  assert.equal(rule('gh api -X PUT repos/o/r/pulls/1/merged', 'off').rule, null);
   const other = (slug: string) => slug === 'o/r';
   for (const c of [
     'gh api --method PUT repos/nodejs/node/pulls/1/merge',

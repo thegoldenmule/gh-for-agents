@@ -150,3 +150,42 @@ test('component aliases: optional, scope tokens, unique across components, never
   ]);
   assert.equal(parse({ a: { aliases: ['Not A Token'] } }).success, false);
 });
+
+test('hook.allowWrites takes the hook grammar, as strings or { write, reason }, and names a bad entry', () => {
+  const text = (hook: unknown) => JSON.stringify({ version: 1, components: { x: {} }, hook });
+  const c = parseConfigText(
+    text({
+      allowWrites: [
+        'PUT repos/{owner}/{repo}/pulls/{number}/update-branch',
+        'mutation addLabelsToLabelable',
+        { write: 'gh run cancel', reason: 'stale runs on old heads' },
+      ],
+    }),
+    { kind: 'default' },
+  );
+  assert.equal(c.hook?.allowWrites?.length, 3);
+  assert.equal(defaultConfig().hook, undefined, 'optional, no default');
+  for (const [entry, re] of [
+    ['GET repos/o/r', /METHOD/],
+    ['POST graphql', /mutation name/],
+    ['gh pr merge', /ghx wraps/],
+    ['gh pr view', /only reads/],
+    ['gh pr co', /gh pr checkout only reads/],
+    ['mutation mergePullRequest', /ghx wraps/],
+    ['POST repositories/{id}/issues', /could never match/],
+    ['POST repos/o/r/../x', /`\.\.`/],
+    [{ write: 'mutation x' }, /.+/],
+  ] as const) {
+    assert.throws(
+      () => parseConfigText(text({ allowWrites: [entry] }), { kind: 'default' }),
+      (e: GhxError) => {
+        assert.ok(isGhxError(e, 'CONFIG_INVALID'));
+        assert.match(e.message, /hook\.allowWrites\[0\]/);
+        assert.match(e.message, re);
+        return true;
+      },
+      JSON.stringify(entry),
+    );
+  }
+  assert.throws(() => parseConfigText(text({ allow: [] }), { kind: 'default' }), /hook\.allow/);
+});

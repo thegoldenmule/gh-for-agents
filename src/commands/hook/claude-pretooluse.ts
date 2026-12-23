@@ -26,9 +26,11 @@ export default defineCommand({
     'prints a hook reply or nothing. A Bash `ghx ci wait` without run_in_background gets updatedInput with ' +
     'run_in_background: true and no permission decision, in any repo. The rest applies only when the ' +
     "event's cwd is in a checkout with .github/ghx.json (found by walking up to .git; no gh or git spawn): " +
-    'a raw gh write ghx wraps (gh pr merge, gh -R o/r pr create, …) gets permissionDecision deny in every ' +
-    'mode, and a gh CI polling loop (Bash or Monitor) or a gh read ghx wraps gets permissionDecision deny ' +
-    '(GHX_HOOK_MODE=deny|ask|off; default deny), each naming the ghx replacement. Elsewhere gh calls get no ' +
+    'a raw gh write ghx wraps (gh pr merge, gh -R o/r pr create, its gh api REST or GraphQL form, …) gets ' +
+    'permissionDecision deny in every mode; any other raw GitHub write (a gh api write, a GraphQL request not ' +
+    'provably a query, any other gh pr/issue/run/workflow command that does not only read, …) not listed in hook.allowWrites, a gh CI polling ' +
+    'loop (Bash or Monitor) and a gh read ghx wraps get permissionDecision deny (GHX_HOOK_MODE=deny|ask|off; ' +
+    'default deny), each naming the ghx replacement or the allowWrites entry. Elsewhere gh calls get no ' +
     'output. Fails open (unparseable stdin or a missing cwd exits 0 with no output), except that an internal ' +
     'error denies a Bash or Monitor command that could name gh. No gh calls. ' +
     'Register it with matcher Bash|Monitor (docs/agents/hooks.md).',

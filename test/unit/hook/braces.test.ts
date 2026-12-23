@@ -149,6 +149,8 @@ test('a word that expands keeps what was typed; one that does not is left as it 
     argv: ['gh', 'pr', 'merge', '1', '--squash'],
     wrappers: [],
     typed: ['gh', '{pr,merge,1}', '--squash'],
+    // Words brace expansion made are words the shell split (Invocation.split).
+    split: ['pr', 'merge', '1'],
   });
   assert.deepEqual(inv(`gh 'a b' "c"{d,e}`).typed, ['gh', `'a b'`, '"c"{d,e}']);
   for (const command of [
