@@ -783,7 +783,8 @@ test('scanShell marks the words the shell would still rewrite', () => {
     [`gh api graphql -f query="a \\n b"`, ['query=a n b']],
     ['gh api graphql -f query=$Q', ['query=$Q']],
     ['gh api graphql -f query=${Q}', ['query=${Q}']],
-    ['gh api repos/{owner}/{repo}/pulls -f x=*', ['repos/{owner}/{repo}/pulls', 'x=*']],
+    // gh's {owner} and {repo} are no brace expansion: bash passes them as typed.
+    ['gh api repos/{owner}/{repo}/pulls -f x=*', ['x=*']],
     ['gh api ~/x', ['~/x']],
     // ANSI-C quoting is static: decoded as bash does, and literal unless a NUL makes it uncertain.
     ["gh api graphql -f query=$'mutation'", undefined],
@@ -982,7 +983,8 @@ test('an unquoted expansion may split into more arguments, so it hides the docum
   const inv = (c: string) => scanShell(c).invocations[0];
   assert.deepEqual(inv('gh api graphql -F owner=$X -F a="$Y" -F b={x,y} -F c={owner} --jq .[0]')?.split, [
     'owner=$X',
-    'b={x,y}',
+    'b=x',
+    'b=y',
     '.[0]',
   ]);
   assert.equal(inv('gh api graphql -F a="$Y" -F c={owner}')?.split, undefined);

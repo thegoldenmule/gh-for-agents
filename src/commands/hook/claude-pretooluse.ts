@@ -31,7 +31,8 @@ export default defineCommand({
     'provably a query, any other gh pr/issue/run/workflow command that does not only read, …) not listed in hook.allowWrites, a gh CI polling ' +
     'loop (Bash or Monitor) and a gh read ghx wraps get permissionDecision deny (GHX_HOOK_MODE=deny|ask|off; ' +
     'default deny), each naming the ghx replacement or the allowWrites entry. Elsewhere gh calls get no ' +
-    'output. Fails open: any error, unparseable stdin or a missing cwd exits 0 with no output. No gh calls. ' +
+    'output. Fails open (unparseable stdin or a missing cwd exits 0 with no output), except that an internal ' +
+    'error denies a Bash or Monitor command that could name gh. No gh calls. ' +
     'Register it with matcher Bash|Monitor (docs/agents/hooks.md).',
   kind: 'read',
   needs: { repo: 'none', config: 'none' },

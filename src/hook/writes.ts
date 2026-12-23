@@ -61,7 +61,7 @@ function restEntry(method: string, path: string): string {
   return `${method} ${out.join('/')}`;
 }
 
-/** What the shell scanner knows of an invocation's words (Invocation.expanded and .split). */
+/** What the shell scanner knows of an invocation's words (Invocation.expanded, .split and .fed). */
 export interface ShellWords {
   /** Words the shell still rewrites. */
   expanded?: readonly string[];
@@ -69,6 +69,8 @@ export interface ShellWords {
   split?: readonly string[];
   /** Wrappers in front of it: `xargs` appends words from stdin. */
   wrappers?: readonly string[];
+  /** A wrapper (xargs, parallel, find -exec) fills in words from its input. */
+  fed?: unknown;
 }
 
 /**
@@ -92,7 +94,8 @@ export function apiWrite(
     // An endpoint the hook cannot place, or one the shell still rewrites ("$EP"), may be graphql.
     const endpointHidden = shape.endpoint !== undefined && rewritten.has(shape.endpoint);
     const unplaced = shape.ambiguous || endpointPath === undefined || endpointHidden;
-    const split = (words.split?.length ?? 0) > 0 || words.wrappers?.includes('xargs') === true;
+    const split =
+      (words.split?.length ?? 0) > 0 || words.fed !== undefined || words.wrappers?.includes('xargs') === true;
     const hidden = (graphql || unplaced) && (endpointHidden || split || documentHidden(raw, shape, rewritten));
     const wrapped = wrappedInRequest(shape, hidden ? script : '');
     if (wrapped !== undefined) return wrapped;
@@ -326,9 +329,19 @@ function asksHelp(args: readonly string[]): boolean {
  * merge, …) are the wrapped-write rule's, which runs first. pr reopen is here: its replacement, ghx ci
  * retrigger, closes and reopens to fire CI, which is not every reopen.
  */
-export function ghWrite(raw: readonly string[], allow: Allowlist): WriteFinding | undefined {
+export function ghWrite(raw: readonly string[], allow: Allowlist, words: ShellWords = {}): WriteFinding | undefined {
   const call = ghCall(raw);
   if (call === undefined || !STOPPED_GH_GROUPS.has(call.top)) return undefined;
+  // A verb the shell computes (`gh issue $V 1`) may be any verb, whatever its text reads as.
+  if (words.expanded?.includes(call.sub) === true) {
+    if (asksHelp(raw)) return undefined;
+    return {
+      what: `gh ${call.top} with a verb the shell computes`,
+      entries: [],
+      why: 'its verb is a shell expansion',
+      unread: true,
+    };
+  }
   const name = `${call.top} ${call.sub}`;
   if (WRAPPED_WRITES.has(name) || ghVerbReads(call.top, call.sub)) return undefined;
   if (asksHelp(raw) || allow.gh(name)) return undefined;
@@ -371,5 +384,5 @@ export function stoppedWrite(
   words: ShellWords = {},
   script = '',
 ): WriteFinding | undefined {
-  return raw[0] === 'api' ? apiWrite(withoutEscapes(raw), allow, words, script) : ghWrite(raw, allow);
+  return raw[0] === 'api' ? apiWrite(withoutEscapes(raw), allow, words, script) : ghWrite(raw, allow, words);
 }
