@@ -1132,3 +1132,35 @@ test('gh among another command’s words: only a write the hook can name is stop
   assertSilent("ssh host 'gh issue view 1'");
   assertSilent("ssh host 'gh issue delete 1 -R other/x'", { sameRepo: (s) => s === 'o/r' });
 });
+
+test('a write an entry allows is stopped when a word of it may split', () => {
+  const allow = ['mutation addLabelsToLabelable', 'POST repos/{owner}/{repo}/issues/*/labels'];
+  const m = `-f query='mutation{addLabelsToLabelable(input:{labelableId:"x"}){clientMutationId}}'`;
+  for (const w of ['$X', '$(printf %s "x --input b.json")', '`echo x --input b.json`', '$((1))', '*']) {
+    assertStopped(
+      `gh api graphql -F owner=${w} ${m}`,
+      { allow },
+      /No hook\.allowWrites entry can allow it: the shell may split/,
+    );
+    assertStopped(`gh api repos/o/r/issues/1/labels -f labels[]=x -f note=${w}`, { allow }, /may split/);
+  }
+  // A brace expansion that makes two clean fields (-Fowner=a -Fx=b) is split too.
+  assertStopped(`gh api graphql -F{owner=a,x=b} ${m}`, { allow }, /may split/);
+  // One word each: quoted expansions, a placeholder input fills in, `labels[]` (no bracket glob), `$'…'`.
+  for (const c of [
+    `gh api graphql -F owner="$X" ${m}`,
+    `gh api graphql -F owner="$(cat o)" ${m}`,
+    `xargs -I{} gh api graphql ${m} -f x={}`,
+    `find . -exec gh api graphql ${m} -f x={} \\;`,
+    'gh api repos/o/r/issues/1/labels -f labels[]=x',
+    `gh api repos/o/r/issues/1/labels -f labels[]="$L"`,
+    "gh api repos/o/r/issues/1/labels -f labels[]=$'bug'",
+  ]) {
+    assertSilent(c, { allow });
+  }
+  // Without an entry nothing changes: reads still run, and unlisted writes are stopped as before.
+  assertSilent('gh api -X GET repos/o/r/issues -F per_page=$N', { allow });
+  assertStopped("gh api graphql -F owner=$X -f query='mutation{addStar(input:{}){x}}'", { allow }, /mutation addStar/);
+  assert.equal(scanShell('gh api x -f labels[]=x').invocations[0]?.split, undefined);
+  assert.deepEqual(scanShell('gh api x -f a[bc]=x -f b[]]=y').invocations[0]?.split, ['a[bc]=x', 'b[]]=y']);
+});

@@ -409,6 +409,50 @@ function segments(
   let splits = false;
   let inToken = false;
   let pipe = false;
+  /** The last bracket scan: from `scanFrom`, it reached `scanTo`, which closes a bracket when `scanHit`. */
+  let scanFrom = -1;
+  let scanTo = -1;
+  let scanHit = false;
+  /**
+   * Does the unquoted `[` at `i` start a glob bracket expression: an unquoted `]` after it in the word, past a
+   * leading `!`/`^` and a first `]` (which bash reads as a member)? `labels[]=x` and `labels[]="$X"` are not
+   * one. A `$` (but `$'…'`) or backquote on the way counts as one (the word splits anyway). Scans are reused while `i`
+   * moves forward within one, so every `[` of a word together costs one pass.
+   */
+  const bracketGlob = (i: number): boolean => {
+    let j = i + 1;
+    if (src[j] === '!' || src[j] === '^') j++;
+    if (src[j] === ']') j++;
+    if (j >= scanFrom && j <= scanTo) return scanHit;
+    scanFrom = j;
+    let k = j;
+    for (;;) {
+      const ch = src[k];
+      if (ch === undefined || /[\s;|&()<>]/.test(ch)) {
+        scanHit = false;
+        break;
+      }
+      if (ch === '$' && src[k + 1] === "'") {
+        k = ansiC(src, k + 2).end + 1;
+        continue;
+      }
+      if (ch === ']' || ch === '$' || ch === '`') {
+        scanHit = true;
+        break;
+      }
+      if (ch === '\\') k += 2;
+      else if (ch === "'") {
+        const e = src.indexOf("'", k + 1);
+        k = e === -1 ? src.length : e + 1;
+      } else if (ch === '"') {
+        k++;
+        while (k < src.length && src[k] !== '"') k += src[k] === '\\' ? 2 : 1;
+        k++;
+      } else k++;
+    }
+    scanTo = Math.min(k, src.length);
+    return scanHit;
+  };
   let uncertain = false;
   let deep = false;
   let pending: Heredoc[] = [];
@@ -634,7 +678,7 @@ function segments(
     // Unquoted: parameter expansion and globs are the shell's to rewrite and split; a leading tilde, to rewrite.
     if (c === '$' || c === '*' || c === '?' || c === '[') {
       literal = false;
-      splits = true;
+      if (!splits) splits = c !== '[' || bracketGlob(i);
     } else if (c === '~' && !inToken) literal = false;
     cur += c;
     inToken = true;

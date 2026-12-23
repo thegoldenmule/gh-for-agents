@@ -111,17 +111,34 @@ export function apiWrite(
   const endpoint = shape.endpoint;
   const read = readApiPath(endpoint);
   const path = read.path === undefined ? undefined : byId(read.path);
-  if (path !== undefined && isGraphqlPath(path)) return graphqlWrite(raw, shape, allow, expanded);
+  // Allowed only by an entry, a word the shell may split could add arguments the entry doesn't cover.
+  const splitWords = words.split ?? [];
+  if (path !== undefined && isGraphqlPath(path)) return graphqlWrite(raw, shape, allow, expanded, splitWords);
   const override = overridesMethod(shape);
   if (SAFE_METHODS.has(shape.method) && !override) return undefined;
   const what = `${override ? `${shape.method} (with a method override)` : shape.method} ${read.path ?? endpoint}`;
   if (override) return { what, entries: [], why: 'a method override header or _method field' };
   if (path === undefined) return { what, entries: [], why: 'its path cannot be placed (a `..` above the root)' };
-  if (allow.rest(shape.method, path)) return undefined;
+  if (allow.rest(shape.method, path)) return splitWords.length === 0 ? undefined : splitPastEntry(what, splitWords);
   if (!path.split('/').every((seg) => PLAIN_SEGMENT.test(seg))) {
     return { what, entries: [], why: 'a path segment holds characters other than letters, digits, `_`, `.` and `-`' };
   }
   return { what, entries: [restEntry(shape.method, path)] };
+}
+
+/**
+ * A write that a hook.allowWrites entry would allow, but with a word the shell may split (`-F owner=$X`,
+ * `$(…)`, a backquote, `$((…))`, a glob, a brace expansion): split, it can add `--input b.json` or another
+ * flag, so the request gh sends may not be the one the entry allows. No entry can allow it.
+ */
+function splitPastEntry(what: string, splitWords: readonly string[]): WriteFinding {
+  const shown = splitWords[0] as string;
+  return {
+    what,
+    entries: [],
+    unread: true,
+    why: `the shell may split \`${shown.length > 80 ? `${shown.slice(0, 79)}…` : shown}\` into more arguments (such as --input), which the entry does not cover; quote it ("$X") or spell it out`,
+  };
 }
 
 /** The first mutation ghx wraps named in a GraphQL document: any name token, or any word if it does not lex. */
@@ -262,6 +279,7 @@ function graphqlWrite(
   shape: ApiCallShape,
   allow: Allowlist,
   expanded: readonly string[],
+  splitWords: readonly string[],
 ): WriteFinding | undefined {
   const endpoint = shape.endpoint as string;
   const unknown = (why: string): WriteFinding => ({
@@ -301,7 +319,10 @@ function graphqlWrite(
     return isGraphqlMutation(q.value) ? unknown('it names `mutation` or `subscription` outside a string') : undefined;
   }
   const missing = names.filter((n) => !allow.mutation(n));
-  if (missing.length === 0) return undefined;
+  if (missing.length === 0) {
+    if (splitWords.length === 0) return undefined;
+    return splitPastEntry(`GraphQL mutation${names.length === 1 ? '' : 's'} ${names.join(', ')}`, splitWords);
+  }
   return {
     what: `GraphQL mutation${missing.length === 1 ? '' : 's'} ${missing.join(', ')}`,
     entries: missing.map((n) => `mutation ${n}`),
