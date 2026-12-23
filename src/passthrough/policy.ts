@@ -46,16 +46,16 @@ const VERB_ALIASES: Readonly<Record<string, Readonly<Record<string, string>>>> =
   codespace: { ls: 'list' },
 };
 
-/** Top-level aliases: `gh co` is `gh pr checkout`, `gh cs` is `gh codespace`. */
-const TOP_ALIASES: Readonly<Record<string, readonly string[]>> = { co: ['pr', 'checkout'], cs: ['codespace'] };
-
 /**
- * `table[key]` for an own key only. The keys come from argv, and `gh toString` or `gh __proto__` must not
- * reach Object.prototype: a throw there makes the hook fail open for the whole command.
+ * table[key] by own key only. The tables are plain objects, so a gh word such as `toString` or
+ * `__proto__` would otherwise reach Object.prototype, and the throw that follows fails the hook open.
  */
 function own<T>(table: Readonly<Record<string, T>>, key: string): T | undefined {
   return Object.hasOwn(table, key) ? table[key] : undefined;
 }
+
+/** Top-level aliases: `gh co` is `gh pr checkout`, `gh cs` is `gh codespace`. */
+const TOP_ALIASES: Readonly<Record<string, readonly string[]>> = { co: ['pr', 'checkout'], cs: ['codespace'] };
 
 /**
  * gh subcommands that change GitHub, local git or gh's own state (gh 2.86 command tree). Wrapped
